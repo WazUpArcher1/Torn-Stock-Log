@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.1.0
+// @version      1.1.1
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -81,11 +81,24 @@
   const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const now = () => Date.now() / 1000;
   const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+  // Cell-sized countdown: "14:02" under an hour, "2h41" over.
+  const short = s => { s = Math.max(0, Math.round(s)); return s >= 3600 ? Math.floor(s / 3600) + "h" + String(Math.floor(s % 3600 / 60)).padStart(2, "0") : mmss(s); };
   const mmss = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); };
   const SHORT = { "united kingdom": "UK", "cayman islands": "Cayman", "south africa": "S. Africa", "switzerland": "Switz.", "united arab emirates": "UAE" };
   const CODE = { mexico: "MEX", "cayman islands": "CAY", canada: "CAN", hawaii: "HAW", "united kingdom": "UK", argentina: "ARG", switzerland: "SWI", japan: "JPN", china: "CHN", "united arab emirates": "UAE", uae: "UAE", "south africa": "SA", torn: "Torn" };
-  const placeRaw = desc => String(desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").trim();
-  const place = desc => { const p = String(desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").trim(); return SHORT[p.toLowerCase()] || p; };
+  // Where a traveling/abroad player is, from Torn's wording ("Traveling from Torn to Mexico",
+  // "Traveling from Mexico to Torn", "Returning to Torn from Mexico", "In Japan"): { dir: "to"|"home"|"in", at }.
+  function trip(desc) {
+    const d = String(desc || "").trim(); let m;
+    if ((m = /^Traveling from (.+?) to (.+)$/i.exec(d))) return /^torn$/i.test(m[2].trim()) ? { dir: "home", at: m[1].trim() } : { dir: "to", at: m[2].trim() };
+    if ((m = /^Returning to Torn from (.+)$/i.exec(d))) return { dir: "home", at: m[1].trim() };
+    if ((m = /^Traveling to (.+)$/i.exec(d))) return { dir: "to", at: m[1].trim() };
+    if ((m = /^In (.+)$/i.exec(d))) return { dir: "in", at: m[1].trim() };
+    return { dir: "", at: d };
+  }
+  const code3 = at => CODE[String(at).toLowerCase()] || String(at).slice(0, 3).toUpperCase();
+  const placeRaw = desc => trip(desc).at;
+  const place = desc => { const p = trip(desc).at; return SHORT[p.toLowerCase()] || p; };
   const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
   const qp = (name, src) => { const m = new RegExp("[?&#]" + name + "=(\\d+)", "i").exec(src || location.href); return m ? Number(m[1]) : 0; };
@@ -192,8 +205,8 @@
     .twr-o .t.h,.twr-bar .t.h{background:#3a2326;color:#ff9a9a} .twr-o .t.hot,.twr-bar .t.hot{background:#c62828;color:#fff}
     .twr-o .t.ok,.twr-bar .t.ok{background:transparent;color:#7ddc8f} .twr-o .t.away,.twr-bar .t.away{background:transparent;color:#9cc4ff} .twr-o .t.j,.twr-bar .t.j{background:#3a3323;color:#f0c46a}
     .twr-bar .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
-    .twr-o .twr-s{flex:none;font-size:13px;padding:0 1px}
-    .twr-o .t{padding:2px 3px}
+    .twr-o .twr-s{flex:none;font-size:13px;padding:0 2px 0 0}
+    .twr-o .t{padding:2px 3px;text-overflow:clip}
     .twr-s{border:0;background:none;padding:0 2px;font-size:15px;line-height:1;color:#9aa4b2;cursor:pointer}
     .twr-s.on{color:#f5c542}
     .twr-bar{margin:8px 0;padding:8px 10px;border:1px solid #333a44;border-radius:8px;background:#1d2127;color:#d8dee6;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
@@ -217,15 +230,16 @@
     let tag;
     if (m.state === "Hospital" && m.until > t) {
       const left = m.until - t;
-      tag = `<span class="t h${left < 60 ? " hot" : ""}" title="Out at ${clock(m.until)}">${long ? "🏥 " : ""}${mmss(left)}</span>${long && m.early ? '<span class="t x">may leave early</span>' : ""}${long && m.rev ? '<span class="t x">revivable</span>' : ""}`;
-    } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">${long ? "⛓ " : "J "}${mmss(m.until - t)}</span>`;
+      tag = `<span class="t h${left < 60 ? " hot" : ""}" title="Out at ${clock(m.until)}">${long ? "🏥 " + mmss(left) : short(left)}</span>${long && m.early ? '<span class="t x">may leave early</span>' : ""}${long && m.rev ? '<span class="t x">revivable</span>' : ""}`;
+    } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">${long ? "⛓ " + mmss(m.until - t) : "J " + short(m.until - t)}</span>`;
     else if (m.state === "Traveling" || m.state === "Abroad") {
-      const icon = /^Returning/i.test(m.desc) ? "↩" : m.state === "Abroad" ? "📍" : "✈", where = long ? place(m.desc) : CODE[placeRaw(m.desc).toLowerCase()] || place(m.desc);
-      tag = `<span class="t away" title="${esc(m.desc)}">${icon}${long ? " " : ""}${esc(where || m.state)}</span>`;
+      const tp = trip(m.desc), dir = tp.dir || (m.state === "Abroad" ? "in" : "to");
+      tag = long ? `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩ flying home from" : dir === "in" ? "📍 in" : "✈ flying to"} ${esc(place(m.desc) || m.state)}</span>`
+        : `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩" : dir === "in" ? "in " : "✈"}${esc(code3(tp.at) || m.state)}</span>`;
     }
     else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
     else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
-    return tag + star;
+    return long ? tag + star : star + tag;
   }
   const inOurs = el => el.closest(".twr-o, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
   const STATUS_WORDS = /^(Okay|Hospital|Traveling|Abroad|Jail|Federal|Fallen)$/i;
