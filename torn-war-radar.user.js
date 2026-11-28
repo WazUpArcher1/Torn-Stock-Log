@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.1.1
+// @version      1.1.2
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -199,14 +199,15 @@
   // ---------- Overlay ----------
   const css = document.createElement("style");
   css.textContent = `
-    .twr-o{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;gap:2px;overflow:hidden;background:#232323;
+    .twr-o{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:flex-start;gap:3px;padding-left:4px;overflow:hidden;background:#232323;
       font:700 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap}
     .twr-o .t,.twr-bar .t{padding:2px 4px;border-radius:4px;background:#2a2f37;color:#cfd6df;overflow:hidden;text-overflow:ellipsis;min-width:0}
     .twr-o .t.h,.twr-bar .t.h{background:#3a2326;color:#ff9a9a} .twr-o .t.hot,.twr-bar .t.hot{background:#c62828;color:#fff}
     .twr-o .t.ok,.twr-bar .t.ok{background:transparent;color:#7ddc8f} .twr-o .t.away,.twr-bar .t.away{background:transparent;color:#9cc4ff} .twr-o .t.j,.twr-bar .t.j{background:#3a3323;color:#f0c46a}
     .twr-bar .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
-    .twr-o .twr-s{flex:none;font-size:13px;padding:0 2px 0 0}
-    .twr-o .t{padding:2px 3px;text-overflow:clip}
+    .twr-o .twr-s{flex:none;width:16px;text-align:center;font-size:13px;padding:0}
+    .twr-o .t,.twr-o .t.h,.twr-o .t.j{background:transparent;padding:1px 3px;border-radius:3px;text-overflow:clip;font-variant-numeric:tabular-nums}
+    .twr-o .t.hot{background:#c62828;color:#fff}
     .twr-s{border:0;background:none;padding:0 2px;font-size:15px;line-height:1;color:#9aa4b2;cursor:pointer}
     .twr-s.on{color:#f5c542}
     .twr-bar{margin:8px 0;padding:8px 10px;border:1px solid #333a44;border-radius:8px;background:#1d2127;color:#d8dee6;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
@@ -235,7 +236,7 @@
     else if (m.state === "Traveling" || m.state === "Abroad") {
       const tp = trip(m.desc), dir = tp.dir || (m.state === "Abroad" ? "in" : "to");
       tag = long ? `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩ flying home from" : dir === "in" ? "📍 in" : "✈ flying to"} ${esc(place(m.desc) || m.state)}</span>`
-        : `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩" : dir === "in" ? "in " : "✈"}${esc(code3(tp.at) || m.state)}</span>`;
+        : `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩\uFE0E" : dir === "in" ? "in " : "✈\uFE0E"}${esc(code3(tp.at) || m.state)}</span>`;
     }
     else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
     else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
