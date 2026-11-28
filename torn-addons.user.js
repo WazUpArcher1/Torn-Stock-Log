@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.30.1
+// @version      1.31.1
 // @description  Torn tools in one: merit tracker, travel planner, war radar and happy jump coach. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -1953,7 +1953,7 @@
         if (window.__ttpLoaded) return;
         window.__ttpLoaded = true;
 
-        const VERSION = "1.30.1";
+        const VERSION = "1.31.1";
         const PDA_KEY = HUB.PDA_KEY;
         const LS = {
           get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -2087,6 +2087,7 @@
           yata = { fetched: Date.now(), stocks, next: Object.assign(keep, m.next), src: m.src, ok };
           LS.set("ttp_yata", yata);
           recordStock(yata);
+          notePrombot(m.next);
           try { departTick(); } catch (e) {}
         }
         // Community restock model: per item, a restock interval and the last restock seen, plus an average sell
@@ -3371,7 +3372,10 @@
           const boxes = [...document.querySelectorAll(QTY_SEL)];
           const info = { script: "Torn Travel Planner " + VERSION, path: location.pathname + location.search + location.hash, body: Object.assign({}, document.body.dataset), width: innerWidth,
             inputs: boxes.length, inputsVisible: boxes.filter(vis).length, inputSeen: boxes.slice(0, 6).map(b => ({ visible: vis(b), chain: chain(b), html: cut(b, 300) })),
-            forms: [...document.querySelectorAll("form[id]")].slice(0, 10).map(f => f.id), cap: capLeft(), plan: p.main.map(x => x.it.name), items: hits };
+            forms: [...document.querySelectorAll("form[id]")].slice(0, 10).map(f => f.id), cap: capLeft(), plan: p.main.map(x => x.it.name), items: hits,
+            // The carry-slot grid at the top of the page (to count free slots on Torn's newer layout).
+            slots: [...document.querySelectorAll("[class*='slot' i], [class*='inventory' i], [class*='carry' i], [class*='capacity' i], [class*='grid' i]")].filter(e => !e.closest(".ttp, #ttp-shopbar") && e.children.length >= 4).slice(0, 3)
+              .map(e => ({ chain: chain(e), kids: e.children.length, withImg: [...e.children].filter(c => c.querySelector("img")).length, html: cut(e, 1500) })) };
           const txt = JSON.stringify(info, null, 1);
           const done = () => { btn.textContent = "Copied"; };
           (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject()).then(done).catch(() => {
@@ -3521,15 +3525,86 @@
         // When an item is next expected to restock: { min (from now), due, src } or null if nothing is known.
         // Sold out: from your log (usual wait after selling out) or the outside sources. In stock: when it
         // should sell out plus the usual wait, or the outside sources' next restock.
-        function nextRestock(code, it) {
-          const tr = trend(code, it.id), x = outside(code, it.id), now = minNow(), own = !!tr && tr.wait != null;
-          if (it.qty <= 0) {
-            if (own && tr.emptySince != null) { const r = nextTick(tr.emptySince + tr.wait) - now; return { min: Math.max(0, r), due: r < 0, src: "your log" }; }
-            return x && x.next != null ? { min: x.next, src: x.src } : null;
+        // ---- #90/#94 Prediction scorecard ----
+        // Every restock the log has seen is checked against what each source would have said beforehand:
+        //  - your log: the item's usual wait after selling out (leaving that restock out of the average),
+        //  - Prombot: the restock time it gave before the restock happened (kept as they come in),
+        //  - the community model: its restock rhythm (last restock + interval).
+        // Each item then uses whichever source has been closest for it, once it has 2+ checked restocks.
+        let preds = LS.get("ttp_preds", null); if (!preds || preds.v !== 1) preds = { v: 1, p: {} };
+        function notePrombot(next) {
+          if (!next) return;
+          const nowM = Math.round(Date.now() / 60000); let ch = false;
+          Object.entries(next).forEach(([k, t]) => {
+            const pm = Math.round(t / 60); if (!(pm > nowM)) return;
+            const a = preds.p[k] || (preds.p[k] = []), last = a[a.length - 1];
+            if (last && Math.abs(last[1] - pm) <= 2) return;
+            a.push([nowM, pm]); if (a.length > 80) a.splice(0, a.length - 80); ch = true;
+          });
+          if (!ch) return;
+          Object.keys(preds.p).forEach(k => { preds.p[k] = preds.p[k].filter(x => x[0] > nowM - KEEP_MIN); if (!preds.p[k].length) delete preds.p[k]; });
+          LS.set("ttp_preds", preds);
+        }
+        // Restocks the log has seen (absolute minutes), with when it sold out before each one if that's known.
+        function restocksOf(k) {
+          const a = hist.s[k] || [], out = []; let zero = null;
+          for (let i = 2; i + 1 < a.length; i += 2) {
+            const t0 = a[i - 2], q0 = a[i - 1], t1 = a[i], q1 = a[i + 1], close = t1 - t0 <= 90;
+            if (q0 > 0 && q1 === 0) zero = close ? hist.base + (t0 + t1) / 2 : null;
+            else if (q0 === 0 && q1 === 0 && !close) zero = null;
+            else if (q0 === 0 && rise(q0, q1)) { if (close) out.push({ at: hist.base + Math.min(nextTick(t0), t1), zero }); zero = null; }
           }
-          const rate = (tr && tr.rate) || (x && x.rate) || null;
-          if (own && rate) return { min: nextTick(now + Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait) - now, src: "your log" };
-          return x && x.next != null ? { min: x.next, src: x.src } : null;
+          return out;
+        }
+        const absTick = m => Math.ceil(m / 15) * 15;
+        const scoreCache = new Map();
+        function score(code, id) {
+          const k = code + ":" + id, a = hist.s[k] || [], pp = preds.p[k] || [];
+          const mi = model && model.items && model.items[k];
+          const key = a.length + ":" + (a.length ? a[a.length - 2] : 0) + ":" + pp.length + ":" + (mi ? mi[1] : 0);
+          const c = scoreCache.get(k); if (c && c.key === key) return c.r;
+          const rs = restocksOf(k), errs = { own: [], prom: [], model: [] };
+          const waits = rs.filter(r => r.zero != null).map(r => r.at - r.zero);
+          rs.forEach((r, i) => {
+            if (r.zero != null) {
+              const others = waits.slice(); others.splice(others.indexOf(r.at - r.zero), 1);
+              if (others.length >= 2) errs.own.push(Math.abs(absTick(r.zero + median(others)) - r.at));
+            }
+            if (mi && mi[0] > 0) { const I = mi[0] / 60, L = mi[1] / 60; errs.model.push(Math.abs(L + Math.round((r.at - L) / I) * I - r.at)); }
+            const prev = i ? rs[i - 1].at : -Infinity, made = pp.filter(x => x[0] <= r.at - 5 && x[0] > prev);
+            if (made.length) errs.prom.push(Math.abs(made[made.length - 1][1] - r.at));
+          });
+          const sum = e => e.length ? { n: e.length, err: median(e.slice(-10)), all: e } : null;
+          const r = { own: sum(errs.own), prom: sum(errs.prom), model: sum(errs.model) };
+          scoreCache.set(k, { key, r });
+          return r;
+        }
+        const SRC_NAME = { own: "your log", prom: "Prombot", model: "community model" };
+        function nextRestock(code, it) {
+          const tr = trend(code, it.id), now = minNow(), own = !!tr && tr.wait != null, k = code + ":" + it.id, nowS = Date.now() / 1000;
+          const cand = {};
+          if (own) {
+            if (it.qty <= 0) { if (tr.emptySince != null) { const r = nextTick(tr.emptySince + tr.wait) - now; cand.own = { min: Math.max(0, r), due: r < 0 }; } }
+            else { const rate = tr.rate || ((outside(code, it.id) || {}).rate) || null; if (rate) cand.own = { min: nextTick(now + Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait) - now }; }
+          }
+          if (cfg.outside) {
+            const pn = yata && yata.next && yata.next[k]; if (pn > nowS) cand.prom = { min: (pn - nowS) / 60 };
+            const m = model && Date.now() - model.ts < 24 * 36e5 && model.items && model.items[k];
+            if (m && m[0]) { const since = nowS - m[1]; let left = since < 0 ? -since : m[0] - (since % m[0]); if (left <= 0) left = m[0]; if (left < 48 * 3600) cand.model = { min: left / 60 }; }
+          }
+          const keys = Object.keys(cand); if (!keys.length) return null;
+          const sc = score(code, it.id), rated = keys.filter(x => sc[x] && sc[x].n >= 2).sort((a, b) => sc[a].err - sc[b].err);
+          // Best-scoring source; until there's a score: your log, then the sooner of Prombot and the model (as before).
+          const pick = rated[0] || (cand.own ? "own" : cand.prom && (!cand.model || cand.prom.min <= cand.model.min) ? "prom" : "model");
+          const c = cand[pick];
+          return { min: c.min, due: !!c.due, src: SRC_NAME[pick], err: sc[pick] ? sc[pick].err : null, n: sc[pick] ? sc[pick].n : 0 };
+        }
+        // All items: how close each source has been, over every restock checked.
+        function scoreSummary() {
+          const all = { own: [], prom: [], model: [] };
+          Object.keys(hist.s).forEach(k => { const [code, id] = k.split(":"); if (!COUNTRIES[code]) return; const r = score(code, Number(id)); ["own", "prom", "model"].forEach(x => { if (r[x]) all[x].push(...r[x].all); }) });
+          const parts = ["own", "prom", "model"].filter(x => all[x].length >= 3).map(x => `${SRC_NAME[x]} usually within ${dur(Math.max(5, median(all[x])))} (${all[x].length} checked)`);
+          return parts.length ? `Restock predictions checked against what happened: ${parts.join(", ")}. Each item uses whichever has been closest for it.` : "";
         }
         // Short clock for table cells: 3:45a / 3:45p (Torn time stays 24-hour).
         const clockS = ts => cfg.tct ? clock(ts) : clock(ts).replace(" AM", "a").replace(" PM", "p");
@@ -3552,7 +3627,8 @@
             reg = spread <= 0.3 ? "steady" : spread <= 0.6 ? "fairly steady" : "irregular";
           } else reg = tr && tr.restocks ? "too few restocks to tell how steady" : "";
           const line = [cyc ? `Restocks about every ${dur(cyc)}${src === "community model" ? " (community model)" : ""}` : "No restock pattern yet",
-            L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ");
+            L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ")
+            + (() => { const nr = nextRestock(code, it); return nr && nr.err != null ? `. Next restock from ${nr.src}, usually within ${dur(Math.max(5, nr.err))} (${nr.n} checked)` : ""; })();
           if (pts.length < 2) return `<div class="chart"><p class="msg">No logged stock for ${esc(it.name)} in the last 36 hours yet.</p><p class="msg">${line}.</p></div>`;
           const W = 340, H = 70, top = 8, X = t => ((t - from) / (nowM - from)) * W, max = Math.max(1, ...pts.map(p => p[1]));
           const Y = q => top + (H - top) * (1 - q / max);
@@ -3584,7 +3660,7 @@
               const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
               return `<tr class="h${dim}"><td colspan="6"><span class="hl"><span class="n"><a href="${marketLink(it.id)}"${planned.has(it.id) ? ' class="pl"' : ""}>${esc(it.name)}</a></span><span class="ld">${load}${ea}<button type="button" class="x" data-a="${hid ? "unhide" : "hide"}" data-id="${it.id}">${hid ? "unhide" : "hide"}</button></span></span></td></tr>
-                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
+                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src + (rs.err != null ? ", usually within " + dur(Math.max(5, rs.err)) : "")) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
                 <td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td><td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
                 <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
                 ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
@@ -3662,6 +3738,20 @@
           return `<div class="bk good" data-stop="1" style="margin-top:6px"><button type="button" class="pri" style="float:right;margin:0 0 4px 8px" data-a="takesafer" data-code="${b.l.code}" data-n="${b.n}" data-mins="${b.mins}">Switch</button><b>Safer option:</b> ${flagName(b.l.code)}${b.n > 1 ? ` × ${b.n}` : ""}: ${loadText(b.l)}${b.n > 1 ? " each trip" : ""}. About <b>${short(b.total)}</b> expected, home ${clock(x.leave + b.mins * 60)}, against ${short(a.floor)} from the backup here. ${r.why === "prior" ? `${esc(r.top.it.name)}'s stock is still being learned, so its ${Math.round(r.p * 100)}% chance is a guess for a ${dur(oneWay(b.l.code, s))} flight.` : `${esc(r.top.it.name)} has a ${Math.round(r.p * 100)}% chance of being there.`}</div>`;
         }
 
+        // #108 Why each backup item is expected to be there when you land.
+        function backupWhy(code, b, landAt) {
+          const odds = b.odds && b.odds.length ? b.odds : b.picks.map(p => ({ p, c: 1 }));
+          const nowS = Date.now() / 1000;
+          return odds.map(({ p, c }) => {
+            const it = p.it, nr = nextRestock(code, it), pct = Math.round(c * 100);
+            let why;
+            if (it.qty <= 0) why = nr ? `restocks about ${clock(nowS + nr.min * 60)}, ${nowS + nr.min * 60 <= landAt ? "before" : "after"} you land` : "sold out now";
+            else { const tr = trend(code, it.id), x = outside(code, it.id), rate = (tr && tr.rate) || (x && x.rate);
+              const outAt = rate ? nowS + (it.qty / rate) * 60 : null;
+              why = outAt && outAt < landAt ? `${it.qty.toLocaleString()} in stock, may run out about ${clock(outAt)}` : `${it.qty.toLocaleString()} in stock${rate ? ", should last past your landing" : ""}`; }
+            return `${esc(it.name)}: ${why}${pct < 95 ? ` (${pct}% likely)` : ""}.`;
+          }).join(" ");
+        }
         function planHTML(s) {
           const p = plan(s);
           const hrs = (p.end - p.shownStart) / 3600;
@@ -3684,7 +3774,7 @@
               <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
               <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}
               <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), x.l.mins)}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
-              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}${b.exp < b.net - 1 ? " (allowing for its own stock)" : ""}.` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
+              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}. ${backupWhy(x.code, b, x.abroad)}` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
               ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
               ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}</div>` : ""}
               ${x.fixed ? `<div class="bk" data-stop="1">Timed to land ${gapWord((x.abroad - x.fixed.restock) / 60)} the ${esc(x.fixed.it.name)} restock expected about <b>${clock(x.fixed.restock)}</b>. The other trips are planned around it; the time moves if the prediction does. <button type="button" data-a="depart" data-code="${x.code}" data-id="${x.fixed.it.id}" style="margin-left:6px">Remove</button></div>` : ""}
@@ -3754,7 +3844,7 @@
               <label for="ttp-outside">Outside restock estimates<span class="h">Prombot and the community model, until your own log has learned an item</span></label><input id="ttp-outside" type="checkbox" data-f="outside"${cfg.outside ? " checked" : ""}>
               <label for="ttp-timingHours">Timing follows plan hours<span class="h">Off = Timing also suggests take-offs outside your From and Fly until times</span></label><input id="ttp-timingHours" type="checkbox" data-f="timingHours"${timingHours() ? " checked" : ""}>
               <label for="ttp-lead">Departure alert lead (minutes)<span class="h">How early the "time to leave" banner appears</span></label><input id="ttp-lead" type="number" min="0" max="30" inputmode="numeric" data-f="departLead" value="${esc(cfg.departLead)}">
-            </div>${(() => { const h = histInfo(); return `<p class="msg">${h.items ? `Logged ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : Math.round(h.hours * 10) / 10 + " h"} of stock for ${h.items} items (10 days kept).` : "No stock history yet. It builds up as you browse Torn."}</p><p class="msg">${srcInfo()}</p>${h.items ? `<div class="acts"><button type="button" data-a="clearhist">Clear stock history</button></div>` : ""}`; })()}</div>
+            </div>${(() => { const h = histInfo(); return `<p class="msg">${h.items ? `Logged ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : Math.round(h.hours * 10) / 10 + " h"} of stock for ${h.items} items (10 days kept).` : "No stock history yet. It builds up as you browse Torn."}</p><p class="msg">${srcInfo()}</p>${(() => { const t = scoreSummary(); return t ? `<p class="msg">${t}</p>` : ""; })()}${h.items ? `<div class="acts"><button type="button" data-a="clearhist">Clear stock history</button></div>` : ""}`; })()}</div>
 
             <div class="card"><b>Item types</b>${tog("types", TYPE_GROUPS.map(([k, l]) => [k, l]))}</div>
             <div class="card"><b>Destinations</b>${tog("countries", Object.entries(COUNTRIES).map(([k, c]) => [k, c.flag + " " + c.name]))}</div>
@@ -4311,7 +4401,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.30.1";
+  const GM_VERSION = "1.31.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
