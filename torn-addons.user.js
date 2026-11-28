@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.31.1
-// @description  Torn tools in one: merit tracker, travel planner, war radar and happy jump coach. One button, one shared API budget.
+// @version      1.32.0
+// @description  Torn tools in one: merit tracker, travel planner and happy jump coach. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @match        https://www.torn.com/*
@@ -22,8 +22,8 @@
   Elsewhere you'll be asked once; it's stored in this browser only and only sent to api.torn.com.
 
   Shared API budget: Torn allows 100 calls a minute per player across all keys (Torn PDA uses some too).
-  Every tool's calls go through one queue that stays under 75 a minute (war radar may use up to 90,
-  background checks only 55), and everything pauses for a minute if Torn says "too many requests".
+  Every tool's calls go through one queue that stays under 75 a minute (the separate War Radar script
+  shares it and may use up to 90; background checks only 55), and everything pauses for a minute if Torn says "too many requests".
 
   Rules: no tool clicks, buys, attacks or travels for you. They read the API and show links you tap.
 */
@@ -1249,6 +1249,8 @@
         state.q = "";
         if (state.status === "settings") state.status = "plan";
         let prevStatus = "plan";
+        // New tab or Settings: start at the top rather than keeping the old page's scroll position.
+        const toTop = () => document.querySelectorAll(".tmt .body").forEach(b => { b.scrollTop = 0; });
         const openDetails = new Set();
         const PLANNERS = ["plan", "skills", "merits"];
         const VIEWS = [["missing", "Missing"], ["close", "Almost done (75%+)"], ["goals", "Goals"], ["moving", "Moving lately"], ["recent", "Recently earned"], ["have", "Have"], ["all", "All"]];
@@ -1492,6 +1494,7 @@
         .tmt .ti small{font-size:9.5px;color:var(--mu);text-transform:uppercase;letter-spacing:.05em;margin-top:4px;font-weight:600}
         .tmt button.ti.on{border-color:#4a3c1c;background:#221f18} .tmt .ti.on b{color:var(--ac)}
         .tmt .seg.tabs button{padding:9px 4px;font-size:13px;font-weight:600}
+        .tmt.overlay .seg.tabs{position:sticky;top:-12px;z-index:3;box-shadow:0 -12px 0 var(--bg),0 6px 10px -6px rgba(0,0,0,.6)}
         .tmt .bar{display:flex;gap:8px;align-items:stretch}
         .tmt .bar select.view{flex:1;font-weight:600;padding:9px 10px;border-radius:8px;font-size:15px}
         .tmt button.fbtn{display:inline-flex;align-items:center;gap:6px;border-radius:8px;background:var(--sf)}
@@ -1873,7 +1876,7 @@
             }
             else if (act === "goal") { const k = a.dataset.k; goals.has(k) ? goals.delete(k) : goals.add(k); saveGoals(); renderAll(); }
             else if (act === "show") { state.status = a.dataset.s; saveFilters(); renderAll(); }
-            else if (act === "tab") { const t = a.dataset.v; if (t === "awards") state.status = state.lastView || "missing"; else { if (!PLANNERS.includes(state.status) && state.status !== "settings") state.lastView = state.status; state.status = t; } saveFilters(); renderAll(); }
+            else if (act === "tab") { const t = a.dataset.v; if (t === "awards") state.status = state.lastView || "missing"; else { if (!PLANNERS.includes(state.status) && state.status !== "settings") state.lastView = state.status; state.status = t; } saveFilters(); renderAll(); toTop(); }
             else if (act === "filters") { state.showFilters = !state.showFilters; saveFilters(); renderAll(); }
             else if (act === "resetf") { Object.assign(state, { kind: "all", tag: "all", hideLimited: true, sort: "ease" }); saveFilters(); renderAll(); }
             else if (act === "expandall") { visible().forEach(x => expanded.add(x.key)); saveExpanded(); renderLists(); }
@@ -1883,7 +1886,7 @@
             else if (act === "debug") copyDebug();
             else if (act === "cog") {
               if (state.status === "settings") state.status = prevStatus || "plan"; else { prevStatus = state.status; state.status = "settings"; }
-              renderAll();
+              renderAll(); toTop();
             }
             else if (act === "skipcrime") {
               const k = a.dataset.k, sk = new Set(state.skipCrimes || []);
@@ -3071,6 +3074,7 @@
         .ttp button{font:600 13px ${FONT};border-radius:6px;padding:7px 11px;border:1px solid var(--ln);background:transparent;color:var(--ink);cursor:pointer}
         .ttp button:focus-visible,.ttp a:focus-visible,.ttp .row:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
         .ttp button.pri{background:var(--ac);border-color:var(--ac);color:#0f1a22}
+        .ttp .seg.tabsrow{position:sticky;top:-12px;z-index:3;box-shadow:0 -12px 0 var(--bg),0 6px 10px -6px rgba(0,0,0,.6)}
         .ttp .body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 40px;display:flex;flex-direction:column;gap:12px}
         .ttp .msg{margin:0;font-size:13px;color:var(--mu)} .ttp .err{color:var(--bad)}
         .ttp input,.ttp select{font:14px ${FONT};color:var(--ink);background:var(--sf);border:1px solid var(--ln);border-radius:6px;padding:7px 9px;min-width:0}
@@ -3449,7 +3453,7 @@
           }
           const s = setup();
           body.innerHTML = statusHTML(s) +
-            `<div class="seg" role="tablist">${[["trips", "Overview"], ["timing", "Timing"], ["plan", "Plan"]].map(([k, l]) => `<button type="button" data-a="tab" data-v="${k}" class="${cfg.tab === k ? "on" : ""}" role="tab" aria-selected="${cfg.tab === k}">${l}</button>`).join("")}</div>` +
+            `<div class="seg tabsrow" role="tablist">${[["trips", "Overview"], ["timing", "Timing"], ["plan", "Plan"]].map(([k, l]) => `<button type="button" data-a="tab" data-v="${k}" class="${cfg.tab === k ? "on" : ""}" role="tab" aria-selected="${cfg.tab === k}">${l}</button>`).join("")}</div>` +
             (!yata || !items ? `<p class="msg">${loading ? "Loading abroad stock and prices…" : "No data yet. Tap Refresh."}</p>` :
               cfg.tab === "trips" ? tripsHTML(s) : cfg.tab === "timing" ? timingHTML(s) : cfg.tab === "plan" ? planHTML(s) : settingsHTML(s));
           body.scrollTop = y;
@@ -3922,148 +3926,6 @@
   });
 
   // =====================================================================
-  // War radar: enemy hospital timers with an alert just before each target comes out.
-  // Reads your faction's current war (or any faction ID you enter) and polls that faction's members.
-  // =====================================================================
-  HUB.add((function () {
-    const H = HUB, K = "tah_war";
-    const st = Object.assign({ on: false, fid: "", maxLvl: "", alertSec: 20, who: "stars", stars: [], every: 30, offAt: 0 }, H.LS.get(K, {}));
-    const save = () => H.LS.set(K, st);
-    let mine = H.LS.get("tah_war_mine", null);
-    let war = H.LS.get("tah_war_war", null);
-    const cache = H.LS.get("tah_war_cache", null);
-    let members = cache ? cache.members : [], fetchedAt = cache ? cache.at : 0, err = "", loopT = null, tickT = null;
-    const alerted = {};
-    const now = () => Date.now() / 1000;
-
-    async function myFaction() {
-      if (mine && Date.now() - mine.ts < 6 * 36e5) return mine.fid;
-      const d = await H.api("user/?selections=profile", "normal", "WarRadar");
-      mine = { fid: (d.faction && d.faction.faction_id) || 0, name: d.faction && d.faction.faction_name, ts: Date.now() };
-      H.LS.set("tah_war_mine", mine);
-      return mine.fid;
-    }
-    // Your faction's active war: ranked first, then raids and territory wars.
-    async function loadWar(force) {
-      if (!force && war && Date.now() - war.ts < 5 * 60e3) return war;
-      const fid = await myFaction();
-      if (!fid) { war = { ts: Date.now(), none: "You're not in a faction. Enter an enemy faction ID below." }; H.LS.set("tah_war_war", war); return war; }
-      const d = await H.api("v2/faction/wars", "normal", "WarRadar");
-      const w = d.wars || {}, t = now();
-      const live = x => x && Array.isArray(x.factions) && (!x.end || x.end > t);
-      const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
-      if (pick) {
-        const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
-        war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, start: x.start, end: x.end, target: x.target, score: { me: me.score, them: them.score } };
-      } else war = { ts: Date.now(), none: "Your faction has no war right now. Enter any faction ID below to watch it." };
-      H.LS.set("tah_war_war", war);
-      return war;
-    }
-    const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
-    const enemyName = () => st.fid ? "Faction " + st.fid : war && war.enemy ? war.enemy.name : "";
-
-    async function poll() {
-      try {
-        if (!st.fid) await loadWar(false);
-        const id = enemyId();
-        if (!id) { err = (war && war.none) || "No enemy faction yet."; H.rerender("war"); return; }
-        const d = await H.api(`v2/faction/${id}/members`, "high", "WarRadar");
-        const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
-        members = arr.map(m => ({ id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
-          until: (m.status && Number(m.status.until)) || 0, last: m.last_action ? (m.last_action.relative || "") : "", online: m.last_action ? m.last_action.status : "",
-          rev: !!m.is_revivable, early: !!m.has_early_discharge }));
-        fetchedAt = now(); err = "";
-        H.LS.set("tah_war_cache", { id, at: fetchedAt, members });
-        H.LS.set("tah_war_last", Date.now());
-      } catch (e) { err = e.message; }
-      H.rerender("war");
-    }
-    function schedule() {
-      clearTimeout(loopT);
-      if (!st.on) return;
-      if (st.offAt && Date.now() > st.offAt) { st.on = false; save(); H.rerender("war"); return; }
-      const every = Math.max(15, Number(st.every) || 30) * 1000;
-      const wait = Math.max(0, H.LS.get("tah_war_last", 0) + every - Date.now()); // shared across page loads and tabs
-      loopT = setTimeout(async () => { if (document.visibilityState !== "hidden") await poll(); schedule(); }, wait);
-    }
-    const lvlOk = m => !st.maxLvl || m.level <= Number(st.maxLvl);
-    const watched = m => st.who === "all" ? lvlOk(m) : st.stars.includes(m.id);
-    function tick() {
-      const t = now();
-      document.querySelectorAll(".tah .wtick, .tah-bn .wtick").forEach(el => { const u = Number(el.dataset.until); el.textContent = u - t > 0 ? H.dur(u - t) : "now"; });
-      if (!st.on) return;
-      members.forEach(m => {
-        if (m.state !== "Hospital" || !m.until || !watched(m)) return;
-        const left = m.until - t, key = m.id + ":" + m.until;
-        if (left <= Number(st.alertSec || 20) && left > -20 && !alerted[key]) {
-          alerted[key] = 1;
-          H.banner("war-" + m.id, `<span class="t">🏥 ${H.esc(m.name)} [${m.level}] out in <span class="wtick" data-until="${m.until}">${H.dur(left)}</span><small>${H.esc(enemyName())}${m.early ? " · can leave early" : ""}</small></span><a href="${H.attackUrl(m.id)}">Attack</a>`, { kind: "war", sound: true });
-          setTimeout(() => H.banner("war-" + m.id, null), Math.max(10, left + 40) * 1000);
-        }
-      });
-    }
-
-    function render() {
-      const t = now();
-      const list = members.filter(lvlOk);
-      const hosp = list.filter(m => m.state === "Hospital" && m.until > t).sort((a, b) => a.until - b.until);
-      const ready = list.filter(m => m.state === "Okay").sort((a, b) => a.level - b.level);
-      const away = list.filter(m => !hosp.includes(m) && !ready.includes(m));
-      const star = m => `<button type="button" data-a="star" data-id="${m.id}" aria-label="Watch ${H.esc(m.name)}" aria-pressed="${st.stars.includes(m.id)}" style="border:0;padding:0 6px 0 0;font-size:17px;color:${st.stars.includes(m.id) ? "var(--ac)" : "var(--mu)"}">${st.stars.includes(m.id) ? "★" : "☆"}</button>`;
-      const row = (m, extra) => `<div class="row ${m.state === "Hospital" && m.until - t < 60 ? "hot" : ""}"><div class="r1"><span class="nm">${star(m)}${H.esc(m.name)} <span class="msg">[${m.level}]</span></span><a class="go red" href="${H.attackUrl(m.id)}">Attack</a></div>
-        <div class="r2">${extra}${m.rev ? '<span class="tag">revivable</span>' : ""}${m.early ? '<span class="tag warn">early discharge</span>' : ""}</div></div>`;
-      const ws = war && war.enemy && !st.fid ? `<div class="r2">${H.esc(war.kind)} war · ${H.esc(mine && mine.name || "You")} <b>${H.fmt(war.score.me)}</b> vs <b>${H.fmt(war.score.them)}</b> ${H.esc(war.enemy.name)}${war.target ? ` · target ${H.fmt(war.target)}` : ""}</div>` : "";
-      return `<div class="hero"><div><div class="big">${hosp.length}</div><div class="sub">in hospital</div></div><div class="sub">${st.on ? `<b>Radar on</b>, checking every ${Math.max(15, Number(st.every) || 30)}s${st.offAt ? `, turns off at ${H.clock(st.offAt / 1000)}` : ""}` : "<b>Radar off</b>"}<br>${H.esc(enemyName() || "No enemy yet")}${fetchedAt ? ` · updated ${H.dur(t - fetchedAt)} ago` : ""}<br>${ready.length} ready to hit · ${away.length} away</div></div>
-        ${H.seg("on", st.on ? 1 : 0, [[1, "Radar on"], [0, "Off"]])}
-        ${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
-        <div class="card"><b>Enemy</b>${ws}${war && war.none && !st.fid ? `<p class="msg">${H.esc(war.none)}</p>` : ""}
-          <div class="fg"><label for="tah-wfid">Faction ID<span class="h">Blank = your faction's current war</span></label><input id="tah-wfid" class="n" type="number" inputmode="numeric" data-f="fid" value="${H.esc(st.fid)}" placeholder="auto"></div></div>
-        <div class="card"><b>Alerts</b><div class="fg">
-          <label for="tah-wlv">Max level<span class="h">Hide targets above this level</span></label><input id="tah-wlv" class="n" type="number" inputmode="numeric" data-f="maxLvl" value="${H.esc(st.maxLvl)}" placeholder="any">
-          <label for="tah-was">Seconds before release</label><input id="tah-was" class="n" type="number" inputmode="numeric" data-f="alertSec" value="${H.esc(st.alertSec)}">
-          <label for="tah-wev">Check every (seconds)<span class="h">15 minimum; each check is 1 API call</span></label><input id="tah-wev" class="n" type="number" inputmode="numeric" data-f="every" value="${H.esc(st.every)}">
-        </div>${H.seg("who", st.who, [["stars", "Alert for ★ targets"], ["all", "All within level"]])}
-          <p class="msg">Alerts show at the top of any Torn page while the radar is on, with sound and vibration. The radar turns itself off after 3 hours.</p></div>
-        <h3 class="sec">Leaving hospital (${hosp.length})</h3>
-        <div class="list">${hosp.length ? hosp.map(m => row(m, `Out in <b class="wtick" data-until="${m.until}">${H.dur(m.until - t)}</b> (${H.clock(m.until)}) · `)).join("") : `<p class="msg">Nobody in hospital${members.length ? "" : " yet. Turn the radar on to load the list"}.</p>`}</div>
-        <h3 class="sec">Ready to hit (${ready.length})</h3>
-        <div class="list">${ready.slice(0, 60).map(m => row(m, `${H.esc(m.online || "")}${m.last ? " · " + H.esc(m.last) : ""} `)).join("") || '<p class="msg">None right now.</p>'}</div>
-        ${away.length ? `<details><summary>Away: traveling, abroad or in jail (${away.length})</summary><div class="list" style="margin-top:8px">${away.map(m => row(m, H.esc(m.desc) + " ")).join("")}</div></details>` : ""}
-        <p class="msg">Tap ☆ to watch a target. "Can leave early" means they may come out before the timer. Level is the only strength hint the API gives for other players, so check before you attack.</p>`;
-    }
-    function open() {
-      H.panel({ id: "war", title: "War <b>Radar</b>", render, refresh: () => { loadWar(true).then(poll); },
-        onAction(act, el) {
-          if (act === "seg") {
-            const f = el.dataset.f, v = el.dataset.v;
-            if (f === "on") { st.on = v === "1"; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) { H.LS.set("tah_war_last", 0); schedule(); } else clearTimeout(loopT); }
-            else { st[f] = v; save(); }
-            H.rerender("war");
-          } else if (act === "star") {
-            const id = Number(el.dataset.id);
-            st.stars = st.stars.includes(id) ? st.stars.filter(x => x !== id) : [...st.stars, id]; save(); H.rerender("war");
-          }
-        },
-        onChange(f, el) {
-          if (f === "fid") { st.fid = el.value.trim(); members = []; fetchedAt = 0; save(); H.LS.set("tah_war_last", 0); if (st.on) schedule(); else poll(); }
-          else if (f === "maxLvl") { st.maxLvl = el.value.trim(); save(); }
-          else if (f === "alertSec") { st.alertSec = Math.max(5, Math.min(300, Number(el.value) || 20)); save(); }
-          else if (f === "every") { st.every = Math.max(15, Math.min(300, Number(el.value) || 30)); save(); schedule(); }
-          H.rerender("war");
-        },
-      });
-      if (!members.length || now() - fetchedAt > 60) poll();
-    }
-    return {
-      id: "war", name: "War radar", icon: "🎯", desc: "Enemy hospital timers with an alert just before targets come out",
-      init() { schedule(); tickT = setInterval(tick, 1000); },
-      open,
-      status() { const t = now(), n = members.filter(m => m.state === "Hospital" && m.until > t && m.until - t < 300 && lvlOk(m)).length; return st.on ? `On · ${n} out within 5 min` : "Off"; },
-      badge() { const t = now(); return st.on ? members.filter(m => m.state === "Hospital" && watched(m) && m.until - t > 0 && m.until - t <= 60).length : 0; },
-    };
-  })());
-
-  // =====================================================================
   // Happy jump coach: build up energy, raise happy (property base + candy, eDVDs, Ecstasy), then train
   // it all at once. Every part is optional and adjustable. Gains use Vladar's gym formula (Torn
   // community), so they're estimates.
@@ -4376,7 +4238,7 @@
   setInterval(updateHubBtn, 3000);
 
   const TOS = [["Data Storage", "No / Only locally (this browser)"], ["Data Sharing", "Nobody"],
-    ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, war target timers, gym planning)"],
+    ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, gym planning)"],
     ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (some tools work with Public)"]];
   const tosHTML = () => `<details class="tos"><summary>API key terms (ToS)</summary><table><tbody>${TOS.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>
     <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
@@ -4401,7 +4263,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.31.1";
+  const GM_VERSION = "1.32.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

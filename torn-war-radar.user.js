@@ -1,0 +1,338 @@
+// ==UserScript==
+// @name         Torn War Radar
+// @namespace    alan.torn.warradar
+// @version      1.0.0
+// @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
+// @author       Alan (with Claude)
+// @match        https://www.torn.com/*
+// @connect      api.torn.com
+// @run-at       document-end
+// @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
+// @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
+// ==/UserScript==
+/*
+  What it shows, next to each enemy's name:
+    🏥 4m 32s   in hospital, live countdown (red in the last minute) · "early" = may leave before the timer
+                · "rev" = can be revived
+    ✈ Mexico   traveling / abroad / returning (from Torn's status text) · ⛓ = in jail, with time left
+    ready      out and attackable
+    ☆ / ★      tap to watch that enemy: a banner (with sound) appears on any Torn page shortly before
+               a watched enemy leaves hospital, while the radar is on.
+  Where: your faction's war page, any faction's profile page (its member list), and player profiles.
+
+  API use (Torn API terms): your key is only sent to api.torn.com, and nothing is stored anywhere else.
+  One call fetches a whole faction's members. While a war or faction page is open, or the radar is on,
+  that is one call per faction every 30 seconds (15 minimum). It shares the Torn Addons call budget, so
+  the two scripts together stay under Torn's limit.
+
+  Rules: it never attacks for you. It shows information and links you tap yourself.
+*/
+(function () {
+  "use strict";
+  if (window.__twrLoaded) return;
+  window.__twrLoaded = true;
+
+  // ---------- Storage, key, API ----------
+  const PDA_KEY = "###PDA-APIKEY###";
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  };
+  const isPda = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
+  // Same key storage as Torn Addons, so a key entered there works here too.
+  const getKey = () => isPda() ? PDA_KEY : (LS.get("tah_key", "") || LS.get("tmt_key", "") || LS.get("ttp_key", ""));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // Calls in the last minute are counted in localStorage under the same name Torn Addons uses,
+  // so both scripts in every open tab share one budget.
+  let pausedUntil = 0;
+  async function slot() {
+    for (let guard = 0; guard < 400; guard++) {
+      const now = Date.now();
+      if (pausedUntil > now) { await sleep(Math.min(5000, pausedUntil - now)); continue; }
+      const ts = LS.get("tah_calls", []).filter(t => now - t < 60000);
+      if (ts.length < 90) { ts.push(now); LS.set("tah_calls", ts); return; }
+      await sleep(Math.max(300, 60000 - (now - ts[0]) + 50));
+    }
+  }
+  async function api(path) {
+    const key = getKey();
+    if (!key) throw Object.assign(new Error("Add your API key in the War radar settings (⚙)."), { code: -1 });
+    await slot();
+    const url = "https://api.torn.com/" + path + (path.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key) + "&comment=WarRadar";
+    let d;
+    try { d = await (await fetch(url)).json(); }
+    catch (e) {
+      if (typeof window.PDA_httpGet === "function") { const r = await window.PDA_httpGet(url); d = JSON.parse(r.responseText); }
+      else throw new Error("Couldn't reach api.torn.com.");
+    }
+    if (d && d.error) {
+      const c = d.error.code;
+      if ((c === 2 || c === 13) && !isPda()) LS.del("tah_key");
+      if (c === 5) pausedUntil = Date.now() + 60e3;
+      throw Object.assign(new Error("Torn API error " + c + ": " + d.error.error), { code: c });
+    }
+    return d;
+  }
+
+  // ---------- Helpers ----------
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const now = () => Date.now() / 1000;
+  const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+  const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
+  const qp = (name, src) => { const m = new RegExp("[?&#]" + name + "=(\\d+)", "i").exec(src || location.href); return m ? Number(m[1]) : 0; };
+
+  // ---------- Settings ----------
+  const old = LS.get("tah_war", {}); // carry over watched targets and settings from the Torn Addons war radar
+  const st = Object.assign({ on: false, offAt: 0, fid: old.fid || "", alertSec: old.alertSec || 20, every: old.every || 30, stars: old.stars || [] }, LS.get("twr_cfg", {}));
+  const save = () => LS.set("twr_cfg", st);
+  if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
+
+  // ---------- Data ----------
+  // facs[fid] = { at (s), name, members: { id: { id, name, level, state, desc, until, rev, early } } }
+  const facs = LS.get("twr_facs", {});
+  let war = LS.get("twr_war", null), mine = LS.get("twr_mine", null), err = "";
+  const people = LS.get("twr_people", {}); // single profiles (players not in a known faction list), 30 s cache
+
+  async function myFaction() {
+    if (mine && Date.now() - mine.ts < 6 * 36e5) return mine.fid;
+    const d = await api("user/?selections=profile");
+    mine = { fid: (d.faction && d.faction.faction_id) || 0, name: d.faction && d.faction.faction_name, ts: Date.now() };
+    LS.set("twr_mine", mine);
+    return mine.fid;
+  }
+  // Your faction's active war: ranked first, then raids and territory wars.
+  async function loadWar(force) {
+    if (!force && war && Date.now() - war.ts < 5 * 60e3) return war;
+    const fid = await myFaction();
+    if (!fid) { war = { ts: Date.now(), none: "You're not in a faction. Enter an enemy faction ID in ⚙." }; LS.set("twr_war", war); return war; }
+    const d = await api("v2/faction/wars");
+    const w = d.wars || {}, t = now();
+    const live = x => x && Array.isArray(x.factions) && (!x.end || x.end > t);
+    const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
+    if (pick) {
+      const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
+      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target };
+    } else war = { ts: Date.now(), none: "Your faction has no war right now." };
+    LS.set("twr_war", war);
+    return war;
+  }
+  const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
+
+  async function pollFaction(fid) {
+    const d = await api(`v2/faction/${fid}/members`);
+    const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
+    const members = {};
+    arr.forEach(m => { members[m.id] = { id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
+      until: (m.status && Number(m.status.until)) || 0, rev: !!m.is_revivable, early: !!m.has_early_discharge }; });
+    facs[fid] = { at: now(), members };
+    // Keep the 6 most recently checked factions.
+    Object.keys(facs).sort((a, b) => facs[b].at - facs[a].at).slice(6).forEach(k => delete facs[k]);
+    LS.set("twr_facs", facs);
+    LS.set("twr_last_" + fid, Date.now());
+  }
+  async function pollPerson(id) {
+    const d = await api(`user/${id}?selections=profile`);
+    const s = d.status || {};
+    people[id] = { id, name: d.name, level: d.level, state: s.state || "", desc: s.description || "", until: Number(s.until) || 0, at: now(),
+      fid: (d.faction && d.faction.faction_id) || 0 };
+    Object.keys(people).sort((a, b) => people[b].at - people[a].at).slice(30).forEach(k => delete people[k]);
+    LS.set("twr_people", people);
+  }
+  // Freshest status known for a player, from any faction list or single profile.
+  function who(id) {
+    let best = null;
+    Object.values(facs).forEach(f => { const m = f.members[id]; if (m && (!best || f.at > best.at)) best = Object.assign({ at: f.at }, m); });
+    const p = people[id]; if (p && (!best || p.at > best.at)) best = p;
+    return best && now() - best.at < 15 * 60 ? best : null;
+  }
+
+  // ---------- Which page are we on ----------
+  const page = () => {
+    const h = location.href;
+    if (/profiles\.php/.test(h)) return { kind: "profile", id: qp("XID") };
+    if (/factions\.php/.test(h) && /step=profile/.test(h)) return { kind: "faction", fid: qp("ID") };
+    if (/factions\.php/.test(h) && /war/i.test(h)) return { kind: "war" };
+    return { kind: "other" };
+  };
+
+  // ---------- Polling ----------
+  // Polls whatever the page needs, plus the war enemy while the radar is on. One shared timestamp per
+  // faction means several open tabs don't each make the same call.
+  let busy = false;
+  async function cycle() {
+    if (busy || document.visibilityState === "hidden") return;
+    busy = true; err = "";
+    try {
+      if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
+      const pg = page(), every = Math.max(15, Number(st.every) || 30) * 1000, want = new Set();
+      if (st.on || pg.kind === "war") { if (!st.fid) await loadWar(false); const e = enemyId(); if (e) want.add(e); }
+      if (pg.kind === "faction" && pg.fid && pg.fid !== (mine && mine.fid)) want.add(pg.fid);
+      for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
+      if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
+    } catch (e) { err = e.message; }
+    busy = false;
+    paint();
+  }
+
+  // ---------- Overlay ----------
+  const css = document.createElement("style");
+  css.textContent = `
+    .twr-b{display:inline-flex;align-items:center;gap:4px;margin-left:6px;font:600 11px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap;vertical-align:middle}
+    .twr-b .t{padding:0 5px;border-radius:4px;background:#2a2f37;color:#cfd6df}
+    .twr-b .t.h{background:#3a2326;color:#ff9a9a} .twr-b .t.hot{background:#c62828;color:#fff}
+    .twr-b .t.ok{background:#1e3324;color:#7ddc8f} .twr-b .t.away{background:#23303f;color:#9cc4ff} .twr-b .t.j{background:#3a3323;color:#f0c46a}
+    .twr-b .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
+    .twr-s{border:0;background:none;padding:0 2px;font-size:15px;line-height:1;color:#9aa4b2;cursor:pointer}
+    .twr-s.on{color:#f5c542}
+    .twr-bar{margin:8px 0;padding:8px 10px;border:1px solid #333a44;border-radius:8px;background:#1d2127;color:#d8dee6;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
+    .twr-bar .r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+    .twr-bar b.ttl{color:#ff8a65} .twr-bar .m{color:#9aa4b2;font-size:12px}
+    .twr-bar button{border:1px solid #3b434e;background:#262b33;color:#d8dee6;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
+    .twr-bar button.on{background:#c62828;border-color:#c62828;color:#fff}
+    .twr-bar .set{display:none;margin-top:8px;gap:6px 10px;grid-template-columns:1fr auto;align-items:center}
+    .twr-bar.open .set{display:grid}
+    .twr-bar input{width:110px;padding:4px 6px;border:1px solid #3b434e;border-radius:6px;background:#121519;color:#e8edf3;font:inherit}
+    .twr-bar .err{color:#ff8a80}
+    .twr-ban{position:fixed;left:8px;right:8px;top:8px;z-index:2147483646;display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:10px;background:#7f1d1d;color:#fff;
+      font:600 14px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.5)}
+    .twr-ban span{flex:1} .twr-ban a{background:#fff;color:#7f1d1d;border-radius:6px;padding:6px 12px;text-decoration:none} .twr-ban button{background:none;border:0;color:#fff;font-size:18px}`;
+  document.head.appendChild(css);
+
+  function badgeHTML(m, id) {
+    const t = now(), star = `<button type="button" class="twr-s${st.stars.includes(id) ? " on" : ""}" data-twr-star="${id}" aria-label="Watch">${st.stars.includes(id) ? "★" : "☆"}</button>`;
+    if (!m) return star;
+    let tag;
+    if (m.state === "Hospital" && m.until > t) {
+      const left = m.until - t;
+      tag = `<span class="t h${left < 60 ? " hot" : ""}" title="Out at ${clock(m.until)}">🏥 ${dur(left)}</span>${m.early ? '<span class="t x">early</span>' : ""}${m.rev ? '<span class="t x">rev</span>' : ""}`;
+    } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">⛓ ${dur(m.until - t)}</span>`;
+    else if (m.state === "Traveling" || m.state === "Abroad") {
+      const place = (m.desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").replace(/^Torn$/, "Torn");
+      tag = `<span class="t away" title="${esc(m.desc)}">${/^Returning/i.test(m.desc) ? "↩" : m.state === "Abroad" ? "📍" : "✈"} ${esc(place || m.state)}</span>`;
+    } else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
+    else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
+    return tag + star;
+  }
+  const inOurs = el => el.closest(".twr-b, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
+  function scan() {
+    const root = document.querySelector(".content-wrapper") || document.body;
+    const pg = page();
+    // One badge per player per row, after the first link that shows their name.
+    root.querySelectorAll('a[href*="profiles.php?XID="]').forEach(a => {
+      if (inOurs(a) || !a.textContent.trim()) return;
+      const id = qp("XID", a.getAttribute("href")); if (!id) return;
+      if (pg.kind === "profile" && id === pg.id) return; // the profile itself gets the bar instead
+      const m = who(id); if (!m && !st.stars.includes(id)) return;
+      const row = a.closest("li, tr") || a.parentElement;
+      if (row && row.querySelector(`.twr-b[data-id="${id}"]`)) return;
+      const b = document.createElement("span"); b.className = "twr-b"; b.dataset.id = id;
+      a.insertAdjacentElement("afterend", b);
+    });
+  }
+  function bar() {
+    const pg = page(); if (pg.kind === "other") { const old = document.querySelector(".twr-bar"); if (old) old.remove(); return; }
+    let el = document.querySelector(".twr-bar");
+    if (!el) {
+      el = document.createElement("div"); el.className = "twr-bar";
+      const root = document.querySelector(".content-wrapper") || document.body;
+      const title = root.querySelector(".content-title, h4");
+      title && title.parentElement === root ? title.insertAdjacentElement("afterend", el) : root.prepend(el);
+    }
+    const t = now();
+    let line = "";
+    if (pg.kind === "profile") {
+      const m = who(pg.id);
+      line = m ? `${badgeHTML(m, pg.id)} <span class="m">${esc(m.desc || m.state)}${m.state === "Hospital" && m.until > t ? ` · out at ${clock(m.until)}` : ""}</span>
+        ${m.state === "Hospital" && m.until > t ? "" : `<a href="${attackUrl(pg.id)}" style="color:#ff8a65">Attack</a>`}` : `<span class="m">Checking status…</span> ${badgeHTML(null, pg.id)}`;
+    } else {
+      const fid = pg.kind === "faction" ? pg.fid : enemyId(), f = facs[fid];
+      const list = f ? Object.values(f.members) : [];
+      const hosp = list.filter(m => m.state === "Hospital" && m.until > t).length, ready = list.filter(m => m.state === "Okay").length;
+      const score = pg.kind === "war" && war && war.enemy && !st.fid ? ` · ${esc(war.kind)} war vs ${esc(war.enemy.name)}: <b>${(war.score.me || 0).toLocaleString()}</b> – <b>${(war.score.them || 0).toLocaleString()}</b>` : "";
+      line = list.length ? `<span class="m">${ready} ready · ${hosp} in hospital${f ? ` · checked ${dur(t - f.at)} ago` : ""}${score}</span>` : `<span class="m">${pg.kind === "war" && war && war.none && !st.fid ? esc(war.none) : "Loading members…"}</span>`;
+    }
+    const open = el.classList.contains("open");
+    el.innerHTML = `<div class="r"><b class="ttl">🎯 War radar</b>${pg.kind !== "profile" ? `<button type="button" data-twr="on" class="${st.on ? "on" : ""}">${st.on ? "Alerts on" : "Alerts off"}</button>` : ""}
+        <button type="button" data-twr="gear" aria-label="War radar settings">⚙</button></div>
+      <div class="r" style="margin-top:4px">${line}</div>
+      ${err ? `<div class="err">${esc(err)}</div>` : ""}
+      <div class="set">
+        <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
+        <label for="twr-as">Alert seconds before release</label><input id="twr-as" type="number" inputmode="numeric" data-twr-f="alertSec" value="${esc(st.alertSec)}">
+        <label for="twr-ev">Check every (seconds, 15+)</label><input id="twr-ev" type="number" inputmode="numeric" data-twr-f="every" value="${esc(st.every)}">
+        ${isPda() ? "" : `<label for="twr-key">API key <span class="m">(Limited or Public)</span></label><input id="twr-key" type="password" maxlength="16" data-twr-f="key" placeholder="${getKey() ? "saved" : "16 characters"}">`}
+        <span class="m" style="grid-column:1/-1">☆ = watch: with alerts on, a banner and sound appear on any Torn page ${esc(st.alertSec)}s before a watched enemy leaves hospital. Alerts switch off after 3 hours. Your key is only sent to api.torn.com; data stays in this browser.</span>
+      </div>`;
+    if (open) el.classList.add("open");
+  }
+  function paint() {
+    scan();
+    document.querySelectorAll(".twr-b").forEach(b => { const id = Number(b.dataset.id); const h = badgeHTML(who(id), id); if (b.innerHTML !== h) b.innerHTML = h; });
+    bar();
+  }
+
+  // ---------- Alerts ----------
+  const alerted = {};
+  function beep() {
+    try { const C = window.AudioContext || window.webkitAudioContext, c = new C(), o = c.createOscillator(), g = c.createGain();
+      o.frequency.value = 880; o.connect(g); g.connect(c.destination); g.gain.setValueAtTime(0.2, c.currentTime); o.start(); o.stop(c.currentTime + 0.25); } catch (e) {}
+    try { navigator.vibrate && navigator.vibrate([150, 80, 150]); } catch (e) {}
+  }
+  function alerts() {
+    if (!st.on) return;
+    const t = now();
+    st.stars.forEach(id => {
+      const m = who(id); if (!m || m.state !== "Hospital" || !m.until) return;
+      const left = m.until - t, key = id + ":" + m.until;
+      if (left <= Number(st.alertSec || 20) && left > -20 && !alerted[key]) {
+        alerted[key] = 1;
+        const el = document.createElement("div"); el.className = "twr-ban"; el.dataset.until = m.until;
+        el.innerHTML = `<span>🏥 ${esc(m.name)} [${m.level}] out in <b class="twr-left">${dur(left)}</b>${m.early ? " · may leave early" : ""}</span><a href="${attackUrl(id)}">Attack</a><button type="button" aria-label="Close">×</button>`;
+        el.querySelector("button").onclick = () => el.remove();
+        document.body.appendChild(el); beep();
+        setTimeout(() => el.remove(), Math.max(10, left + 40) * 1000);
+      }
+    });
+    document.querySelectorAll(".twr-ban").forEach(el => { const l = el.querySelector(".twr-left"); if (l) l.textContent = Number(el.dataset.until) - t > 0 ? dur(Number(el.dataset.until) - t) : "now"; });
+  }
+
+  // ---------- Events ----------
+  document.addEventListener("click", e => {
+    const s = e.target.closest("[data-twr-star]");
+    if (s) {
+      e.preventDefault(); e.stopPropagation();
+      const id = Number(s.dataset.twrStar);
+      st.stars = st.stars.includes(id) ? st.stars.filter(x => x !== id) : [...st.stars, id]; save(); paint(); return;
+    }
+    const b = e.target.closest("[data-twr]"); if (!b) return;
+    e.preventDefault();
+    if (b.dataset.twr === "on") { st.on = !st.on; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) cycle(); paint(); }
+    if (b.dataset.twr === "gear") document.querySelector(".twr-bar").classList.toggle("open");
+  }, true);
+  document.addEventListener("change", e => {
+    const f = e.target.dataset && e.target.dataset.twrF; if (!f) return;
+    const v = e.target.value.trim();
+    if (f === "key") { if (/^[A-Za-z0-9]{16}$/.test(v)) LS.set("tah_key", v); e.target.value = ""; }
+    else if (f === "fid") { st.fid = v; war = null; LS.del("twr_war"); }
+    else if (f === "alertSec") st.alertSec = Math.max(5, Math.min(300, Number(v) || 20));
+    else if (f === "every") st.every = Math.max(15, Math.min(300, Number(v) || 30));
+    save(); cycle();
+  }, true);
+
+  // Torn's pages fill in after load and change without reloading, so watch for new rows.
+  let pend = null;
+  new MutationObserver(muts => {
+    if (muts.every(m => [...m.addedNodes].every(n => n.nodeType !== 1 || (n.closest && inOurs(n))))) return;
+    clearTimeout(pend); pend = setTimeout(paint, 250);
+  }).observe(document.body, { childList: true, subtree: true });
+  let lastHref = location.href;
+  setInterval(() => { if (location.href !== lastHref) { lastHref = location.href; cycle(); } }, 1000);
+
+  paint();
+  cycle();
+  setInterval(cycle, 5000);                       // each faction is still only checked every 30 s (shared across tabs)
+  setInterval(() => { paint(); alerts(); }, 1000); // countdowns
+})();
