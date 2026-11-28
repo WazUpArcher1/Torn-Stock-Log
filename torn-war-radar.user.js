@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.1.2
+// @version      1.2.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -13,11 +13,13 @@
 /*
   What it shows, next to each enemy's name:
   It covers Torn's own Status cell on each enemy row, so nothing else on the row moves:
-    🏥 4:32     in hospital, live countdown (red in the last minute)
-    ✈ Mexico   traveling there · 📍 abroad there · ↩ flying home · ⛓ 3:10 in jail
+    4:32        in hospital, live countdown (red in the last minute)
+    🇲🇽 18:02    flying to Mexico, lands in 18:02 · ↩ 1h12 flying home, lands in 1h12 · 🇯🇵 in Japan · J 3:10 in jail
+                Landing times are estimates: the radar has to see them take off, then adds the flight time
+                (airstrip time if they live on a Private Island, otherwise a standard ticket).
     ready      out and attackable
   Player profiles get a line with the same, plus "may leave early" and "revivable".
-    ☆ / ★      tap to watch that enemy: a banner (with sound) appears on any Torn page shortly before
+    ☆ / ★      at the left edge of each row: tap to watch that enemy: a banner (with sound) appears on any Torn page shortly before
                a watched enemy leaves hospital, while the radar is on.
   Where: your faction's war page, any faction's profile page (its member list), and player profiles.
 
@@ -96,6 +98,10 @@
     if ((m = /^In (.+)$/i.exec(d))) return { dir: "in", at: m[1].trim() };
     return { dir: "", at: d };
   }
+  const FLAG = { mexico: "🇲🇽", "cayman islands": "🇰🇾", canada: "🇨🇦", hawaii: "🌺", "united kingdom": "🇬🇧", argentina: "🇦🇷", switzerland: "🇨🇭", japan: "🇯🇵", china: "🇨🇳", "united arab emirates": "🇦🇪", uae: "🇦🇪", "south africa": "🇿🇦" };
+  // Standard one-way flight minutes (same table as the Travel planner). Airstrip = 70% of these.
+  const FLY = { mexico: 25, "cayman islands": 33, canada: 39, hawaii: 127, "united kingdom": 151, argentina: 158, switzerland: 166, japan: 213, china: 229, "united arab emirates": 257, uae: 257, "south africa": 281 };
+  const flagOf = at => FLAG[String(at).toLowerCase()] || "";
   const code3 = at => CODE[String(at).toLowerCase()] || String(at).slice(0, 3).toUpperCase();
   const placeRaw = desc => trip(desc).at;
   const place = desc => { const p = trip(desc).at; return SHORT[p.toLowerCase()] || p; };
@@ -114,6 +120,18 @@
   const facs = LS.get("twr_facs", {});
   let war = LS.get("twr_war", null), mine = LS.get("twr_mine", null), err = "";
   const people = LS.get("twr_people", {}); // single profiles (players not in a known faction list), 30 s cache
+  // trips[id] = { key: "to:Mexico", dep (s, 0 = took off before we were watching) }
+  const trips = LS.get("twr_trips", {});
+  // props[id] = { pi: lives on a Private Island, at (s) }. Checked once a week, only for people who fly.
+  const props = LS.get("twr_props", {});
+  const tripKey = desc => { const tp = trip(desc); return tp.dir + ":" + tp.at; };
+  // When a traveling player lands: take-off time + flight time (airstrip time if they live on a PI). null = unknown.
+  function landAt(id, m) {
+    const tr = trips[id]; if (!tr || !tr.dep || !m || m.state !== "Traveling") return null;
+    const tp = trip(m.desc), min = FLY[String(tp.at).toLowerCase()]; if (!min) return null;
+    const pi = props[id] && props[id].pi;
+    return tr.dep + Math.max(1, Math.round(min * (pi ? 0.7 : 1))) * 60;
+  }
 
   async function myFaction() {
     if (mine && Date.now() - mine.ts < 6 * 36e5) return mine.fid;
@@ -143,10 +161,21 @@
   async function pollFaction(fid) {
     const d = await api(`v2/faction/${fid}/members`);
     const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
-    const members = {};
+    const members = {}, prev = facs[fid], t = now();
     arr.forEach(m => { members[m.id] = { id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
       until: (m.status && Number(m.status.until)) || 0, rev: !!m.is_revivable, early: !!m.has_early_discharge }; });
-    facs[fid] = { at: now(), members };
+    // Catch take-offs: someone who wasn't on this flight at the last check (30 s ago) took off in between.
+    Object.values(members).forEach(m => {
+      if (m.state !== "Traveling") { delete trips[m.id]; return; }
+      const key = tripKey(m.desc), old = trips[m.id];
+      if (old && old.key === key) return;
+      const pm = prev && prev.members[m.id], gap = prev ? t - prev.at : Infinity;
+      const seen = pm && gap <= 150 && !(pm.state === "Traveling" && tripKey(pm.desc) === key);
+      trips[m.id] = { key, dep: seen ? (prev.at + t) / 2 : 0 };
+    });
+    Object.keys(trips).forEach(id => { if (!Object.values(facs).some(f => f.members[id]) && !members[id]) delete trips[id]; });
+    LS.set("twr_trips", trips);
+    facs[fid] = { at: t, members };
     // Keep the 6 most recently checked factions.
     Object.keys(facs).sort((a, b) => facs[b].at - facs[a].at).slice(6).forEach(k => delete facs[k]);
     LS.set("twr_facs", facs);
@@ -155,10 +184,23 @@
   async function pollPerson(id) {
     const d = await api(`user/${id}?selections=profile`);
     const s = d.status || {};
+    props[id] = { pi: /private island/i.test(d.property || ""), at: now() }; LS.set("twr_props", props);
     people[id] = { id, name: d.name, level: d.level, state: s.state || "", desc: s.description || "", until: Number(s.until) || 0, at: now(),
       fid: (d.faction && d.faction.faction_id) || 0 };
     Object.keys(people).sort((a, b) => people[b].at - people[a].at).slice(30).forEach(k => delete people[k]);
     LS.set("twr_people", people);
+  }
+  // Where they live (only the property type is needed), for anyone on a timed flight. Once a week per player.
+  async function checkHomes() {
+    const need = Object.keys(trips).filter(id => trips[id].dep && (!props[id] || now() - props[id].at > 7 * 86400)).slice(0, 5);
+    for (const id of need) {
+      const d = await api(`user/${id}?selections=profile`);
+      props[id] = { pi: /private island/i.test(d.property || ""), at: now() };
+    }
+    if (need.length) {
+      Object.keys(props).sort((a, b) => props[b].at - props[a].at).slice(300).forEach(k => delete props[k]);
+      LS.set("twr_props", props);
+    }
   }
   // Freshest status known for a player, from any faction list or single profile.
   function who(id) {
@@ -190,6 +232,7 @@
       if (st.on || pg.kind === "war") { if (!st.fid) await loadWar(false); const e = enemyId(); if (e) want.add(e); }
       if (pg.kind === "faction" && pg.fid && pg.fid !== (mine && mine.fid)) want.add(pg.fid);
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
+      await checkHomes();
       if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
     } catch (e) { err = e.message; }
     busy = false;
@@ -199,15 +242,19 @@
   // ---------- Overlay ----------
   const css = document.createElement("style");
   css.textContent = `
-    .twr-o{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:flex-start;gap:3px;padding-left:4px;overflow:hidden;background:#232323;
+    .twr-o{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:flex-start;gap:2px;padding-left:4px;overflow:hidden;background:#232323;
       font:700 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap}
     .twr-o .t,.twr-bar .t{padding:2px 4px;border-radius:4px;background:#2a2f37;color:#cfd6df;overflow:hidden;text-overflow:ellipsis;min-width:0}
     .twr-o .t.h,.twr-bar .t.h{background:#3a2326;color:#ff9a9a} .twr-o .t.hot,.twr-bar .t.hot{background:#c62828;color:#fff}
     .twr-o .t.ok,.twr-bar .t.ok{background:transparent;color:#7ddc8f} .twr-o .t.away,.twr-bar .t.away{background:transparent;color:#9cc4ff} .twr-o .t.j,.twr-bar .t.j{background:#3a3323;color:#f0c46a}
     .twr-bar .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
-    .twr-o .twr-s{flex:none;width:16px;text-align:center;font-size:13px;padding:0}
-    .twr-o .t,.twr-o .t.h,.twr-o .t.j{background:transparent;padding:1px 3px;border-radius:3px;text-overflow:clip;font-variant-numeric:tabular-nums}
-    .twr-o .t.hot{background:#c62828;color:#fff}
+    .twr-o .twr-s{flex:none;width:13px;text-align:center;font-size:13px;padding:0}
+    .twr-o .t,.twr-o .t.h,.twr-o .t.j{flex:none;background:transparent;padding:1px 0;border-radius:3px;text-overflow:clip;font-variant-numeric:tabular-nums}
+    .twr-o .t.hot{background:#c62828;color:#fff;padding:1px 2px;margin-left:-2px}
+    .twr-o .t small{font-size:10px;font-weight:600} .twr-o .q{color:#7d8794}
+    .twr-edge{position:absolute;top:50%;transform:translateY(-50%);z-index:3;width:22px;height:30px;padding:0;text-align:center;font-size:16px}
+    .twr-layer{position:absolute;left:0;top:0;width:0;height:0;z-index:5} .twr-layer .twr-edge{top:0}
+    .twr-o.s1{font-size:11px;letter-spacing:-.3px} .twr-o.s2{font-size:10px;letter-spacing:-.4px}
     .twr-s{border:0;background:none;padding:0 2px;font-size:15px;line-height:1;color:#9aa4b2;cursor:pointer}
     .twr-s.on{color:#f5c542}
     .twr-bar{margin:8px 0;padding:8px 10px;border:1px solid #333a44;border-radius:8px;background:#1d2127;color:#d8dee6;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
@@ -225,9 +272,9 @@
   document.head.appendChild(css);
 
   // Short status for a player (used in the overlay and the profile bar).
-  function statusHTML(m, id, long) {
+  function statusHTML(m, id, long, noStar) {
     const t = now(), star = `<button type="button" class="twr-s${st.stars.includes(id) ? " on" : ""}" data-twr-star="${id}" aria-label="Watch">${st.stars.includes(id) ? "★" : "☆"}</button>`;
-    if (!m) return star;
+    if (!m) return noStar ? "" : star;
     let tag;
     if (m.state === "Hospital" && m.until > t) {
       const left = m.until - t;
@@ -235,14 +282,20 @@
     } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">${long ? "⛓ " + mmss(m.until - t) : "J " + short(m.until - t)}</span>`;
     else if (m.state === "Traveling" || m.state === "Abroad") {
       const tp = trip(m.desc), dir = tp.dir || (m.state === "Abroad" ? "in" : "to");
-      tag = long ? `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩ flying home from" : dir === "in" ? "📍 in" : "✈ flying to"} ${esc(place(m.desc) || m.state)}</span>`
-        : `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩\uFE0E" : dir === "in" ? "in " : "✈\uFE0E"}${esc(code3(tp.at) || m.state)}</span>`;
+      const land = landAt(id, m), left = land == null ? null : land - t, flag = flagOf(tp.at);
+      const pi = props[id] && props[id].pi, eta = left == null ? "" : left > 0 ? short(left) : "now";
+      const why = land == null ? (m.state === "Traveling" ? " · took off before the radar was watching, so no landing time" : "")
+        : ` · lands about ${clock(land)} (${pi ? "airstrip time: lives on a Private Island" : "standard flight time"})`;
+      if (long) tag = `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩ flying home from" : dir === "in" ? "📍 in" : "✈ flying to"} ${esc(place(m.desc) || m.state)}${eta ? ` · lands in ${eta}` : ""}</span>`;
+      else if (dir === "in") tag = `<span class="t away" title="${esc(m.desc)}">${flag || esc(code3(tp.at))}</span>`;
+      else if (dir === "home") tag = `<span class="t away${left != null && left > 0 && left < 60 ? " hot" : ""}" title="${esc(m.desc + why)}">↩\uFE0E${eta ? "\u2009" + eta : (flag || esc(code3(tp.at)))}</span>`;
+      else tag = `<span class="t away" title="${esc(m.desc + why)}">${flag || esc(code3(tp.at))}\u2009${eta || '<span class="q">?</span>'}</span>`;
     }
     else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
     else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
-    return long ? tag + star : star + tag;
+    return long ? tag + star : (noStar ? "" : star) + tag;
   }
-  const inOurs = el => el.closest(".twr-o, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
+  const inOurs = el => el.closest(".twr-o, .twr-edge, .twr-layer, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
   const STATUS_WORDS = /^(Okay|Hospital|Traveling|Abroad|Jail|Federal|Fallen)$/i;
   // In a member list, find the row's own Status cell (the cell Torn writes "Hospital", "Abroad"… in).
   function statusCell(row) {
@@ -264,11 +317,12 @@
       if (!who(id)) return;
       const row = a.closest("li, tr"); if (!row) return;
       seen.add(id);
-      if (row.querySelector(".twr-o")) return;
-      const cell = statusCell(row); if (!cell) return;
-      if (getComputedStyle(cell).position === "static") cell.style.position = "relative";
-      const o = document.createElement("span"); o.className = "twr-o"; o.dataset.id = id;
-      cell.appendChild(o);
+      if (!row.querySelector(".twr-o")) {
+        const cell = statusCell(row); if (!cell) return;
+        if (getComputedStyle(cell).position === "static") cell.style.position = "relative";
+        const o = document.createElement("span"); o.className = "twr-o"; o.dataset.id = id;
+        cell.appendChild(o);
+      }
     });
   }
   function bar() {
@@ -307,9 +361,62 @@
       </div>`;
     if (open) el.classList.add("open");
   }
+  // Each row's ☆ sits in the empty strip at the left edge of the screen, level with the row. It lives in the
+  // row itself; if the page would clip it there, it moves to a layer on the page that follows the row instead.
+  // If there's no room at the edge at all, the ☆ stays in the Status cell.
+  const edges = new Map(); // id -> ☆ button
+  let layer = null;
+  const edgeLayer = () => { if (!layer || !layer.isConnected) { layer = document.createElement("div"); layer.className = "twr-layer"; document.body.appendChild(layer); } return layer; };
+  function clipped(host) {
+    for (let el = host; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      if (/hidden|clip|auto|scroll/.test(getComputedStyle(el).overflowX) && el.getBoundingClientRect().left > 1) return true;
+    }
+    return false;
+  }
+  const setPx = (el, k, v) => { v = Math.round(v) + "px"; if (el.style[k] !== v) el.style[k] = v; };
+  function placeEdge(b) {
+    const rr = b._row.getBoundingClientRect();
+    if (!rr.height) { b.style.display = "none"; return true; }
+    if (rr.left < 18) { b.style.display = "none"; return false; }
+    if (b.style.display) b.style.display = "";
+    if (!b._checked) { b._checked = true; if (clipped(b.parentElement)) edgeLayer().appendChild(b); }
+    if (b.parentElement === layer) { const lr = layer.getBoundingClientRect(); setPx(b, "left", 1 - lr.left); setPx(b, "top", rr.top + rr.height / 2 - lr.top); }
+    else setPx(b, "left", 1 - b.parentElement.getBoundingClientRect().left);
+    return true;
+  }
+  function edgeFor(id, row) {
+    let b = edges.get(id);
+    if (b && b._row === row && b.isConnected) return b;
+    if (b) b.remove();
+    const host = row.tagName === "TR" ? row.cells[0] : row; if (!host) return null;
+    if (getComputedStyle(host).position === "static") host.style.position = "relative";
+    b = document.createElement("button"); b.type = "button"; b.className = "twr-s twr-edge"; b.dataset.twrStar = id; b.setAttribute("aria-label", "Watch");
+    b._row = row; host.appendChild(b); edges.set(id, b);
+    return b;
+  }
+  // Keep layer ☆s level with their rows while scrolling.
+  document.addEventListener("scroll", () => { if (layer && layer.childElementCount) requestAnimationFrame(() => edges.forEach(b => { if (b.parentElement === layer && b._row.isConnected) placeEdge(b); })); }, { capture: true, passive: true });
+  // Shrink the text a step if it doesn't fit the Status cell, so nothing gets cut off.
+  function fit(b) {
+    b.classList.remove("s1", "s2");
+    if (!b.clientWidth) { delete b.dataset.h; return; } // not laid out yet (hidden tab): try again next second
+    if (b.scrollWidth > b.clientWidth + 1) { b.classList.add("s1"); if (b.scrollWidth > b.clientWidth + 1) { b.classList.remove("s1"); b.classList.add("s2"); } }
+  }
   function paint() {
     scan();
-    document.querySelectorAll(".twr-o").forEach(b => { const id = Number(b.dataset.id); const h = statusHTML(who(id), id, false); if (b.innerHTML !== h) b.innerHTML = h; });
+    document.querySelectorAll(".twr-o").forEach(b => {
+      const id = Number(b.dataset.id), row = b.closest("li, tr"), e = row && edgeFor(id, row);
+      let edge = false;
+      if (e) {
+        edge = placeEdge(e);
+        const on = st.stars.includes(id), ch = on ? "★" : "☆";
+        if (e.textContent !== ch) e.textContent = ch;
+        e.classList.toggle("on", on);
+      }
+      const h = statusHTML(who(id), id, false, edge);
+      if (b.dataset.h !== h) { b.dataset.h = h; b.innerHTML = h; fit(b); }
+    });
+    edges.forEach((e, id) => { if (!e._row.isConnected || !e._row.querySelector(".twr-o")) { e.remove(); edges.delete(id); } });
     bar();
   }
 
