@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.0.0
+// @version      1.1.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -12,10 +12,11 @@
 // ==/UserScript==
 /*
   What it shows, next to each enemy's name:
-    🏥 4m 32s   in hospital, live countdown (red in the last minute) · "early" = may leave before the timer
-                · "rev" = can be revived
-    ✈ Mexico   traveling / abroad / returning (from Torn's status text) · ⛓ = in jail, with time left
+  It covers Torn's own Status cell on each enemy row, so nothing else on the row moves:
+    🏥 4:32     in hospital, live countdown (red in the last minute)
+    ✈ Mexico   traveling there · 📍 abroad there · ↩ flying home · ⛓ 3:10 in jail
     ready      out and attackable
+  Player profiles get a line with the same, plus "may leave early" and "revivable".
     ☆ / ★      tap to watch that enemy: a banner (with sound) appears on any Torn page shortly before
                a watched enemy leaves hospital, while the radar is on.
   Where: your faction's war page, any faction's profile page (its member list), and player profiles.
@@ -80,6 +81,11 @@
   const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const now = () => Date.now() / 1000;
   const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+  const mmss = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); };
+  const SHORT = { "united kingdom": "UK", "cayman islands": "Cayman", "south africa": "S. Africa", "switzerland": "Switz.", "united arab emirates": "UAE" };
+  const CODE = { mexico: "MEX", "cayman islands": "CAY", canada: "CAN", hawaii: "HAW", "united kingdom": "UK", argentina: "ARG", switzerland: "SWI", japan: "JPN", china: "CHN", "united arab emirates": "UAE", uae: "UAE", "south africa": "SA", torn: "Torn" };
+  const placeRaw = desc => String(desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").trim();
+  const place = desc => { const p = String(desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").trim(); return SHORT[p.toLowerCase()] || p; };
   const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
   const qp = (name, src) => { const m = new RegExp("[?&#]" + name + "=(\\d+)", "i").exec(src || location.href); return m ? Number(m[1]) : 0; };
@@ -180,11 +186,14 @@
   // ---------- Overlay ----------
   const css = document.createElement("style");
   css.textContent = `
-    .twr-b{display:inline-flex;align-items:center;gap:4px;margin-left:6px;font:600 11px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap;vertical-align:middle}
-    .twr-b .t{padding:0 5px;border-radius:4px;background:#2a2f37;color:#cfd6df}
-    .twr-b .t.h{background:#3a2326;color:#ff9a9a} .twr-b .t.hot{background:#c62828;color:#fff}
-    .twr-b .t.ok{background:#1e3324;color:#7ddc8f} .twr-b .t.away{background:#23303f;color:#9cc4ff} .twr-b .t.j{background:#3a3323;color:#f0c46a}
-    .twr-b .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
+    .twr-o{position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;gap:2px;overflow:hidden;background:#232323;
+      font:700 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;white-space:nowrap}
+    .twr-o .t,.twr-bar .t{padding:2px 4px;border-radius:4px;background:#2a2f37;color:#cfd6df;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .twr-o .t.h,.twr-bar .t.h{background:#3a2326;color:#ff9a9a} .twr-o .t.hot,.twr-bar .t.hot{background:#c62828;color:#fff}
+    .twr-o .t.ok,.twr-bar .t.ok{background:transparent;color:#7ddc8f} .twr-o .t.away,.twr-bar .t.away{background:transparent;color:#9cc4ff} .twr-o .t.j,.twr-bar .t.j{background:#3a3323;color:#f0c46a}
+    .twr-bar .t.x{background:transparent;color:#9aa4b2;padding:0 2px}
+    .twr-o .twr-s{flex:none;font-size:13px;padding:0 1px}
+    .twr-o .t{padding:2px 3px}
     .twr-s{border:0;background:none;padding:0 2px;font-size:15px;line-height:1;color:#9aa4b2;cursor:pointer}
     .twr-s.on{color:#f5c542}
     .twr-bar{margin:8px 0;padding:8px 10px;border:1px solid #333a44;border-radius:8px;background:#1d2127;color:#d8dee6;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif}
@@ -201,35 +210,50 @@
     .twr-ban span{flex:1} .twr-ban a{background:#fff;color:#7f1d1d;border-radius:6px;padding:6px 12px;text-decoration:none} .twr-ban button{background:none;border:0;color:#fff;font-size:18px}`;
   document.head.appendChild(css);
 
-  function badgeHTML(m, id) {
+  // Short status for a player (used in the overlay and the profile bar).
+  function statusHTML(m, id, long) {
     const t = now(), star = `<button type="button" class="twr-s${st.stars.includes(id) ? " on" : ""}" data-twr-star="${id}" aria-label="Watch">${st.stars.includes(id) ? "★" : "☆"}</button>`;
     if (!m) return star;
     let tag;
     if (m.state === "Hospital" && m.until > t) {
       const left = m.until - t;
-      tag = `<span class="t h${left < 60 ? " hot" : ""}" title="Out at ${clock(m.until)}">🏥 ${dur(left)}</span>${m.early ? '<span class="t x">early</span>' : ""}${m.rev ? '<span class="t x">rev</span>' : ""}`;
-    } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">⛓ ${dur(m.until - t)}</span>`;
+      tag = `<span class="t h${left < 60 ? " hot" : ""}" title="Out at ${clock(m.until)}">${long ? "🏥 " : ""}${mmss(left)}</span>${long && m.early ? '<span class="t x">may leave early</span>' : ""}${long && m.rev ? '<span class="t x">revivable</span>' : ""}`;
+    } else if (m.state === "Jail" && m.until > t) tag = `<span class="t j">${long ? "⛓ " : "J "}${mmss(m.until - t)}</span>`;
     else if (m.state === "Traveling" || m.state === "Abroad") {
-      const place = (m.desc || "").replace(/^(Traveling to|Returning to Torn from|In)\s+/i, "").replace(/^Torn$/, "Torn");
-      tag = `<span class="t away" title="${esc(m.desc)}">${/^Returning/i.test(m.desc) ? "↩" : m.state === "Abroad" ? "📍" : "✈"} ${esc(place || m.state)}</span>`;
-    } else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
+      const icon = /^Returning/i.test(m.desc) ? "↩" : m.state === "Abroad" ? "📍" : "✈", where = long ? place(m.desc) : CODE[placeRaw(m.desc).toLowerCase()] || place(m.desc);
+      tag = `<span class="t away" title="${esc(m.desc)}">${icon}${long ? " " : ""}${esc(where || m.state)}</span>`;
+    }
+    else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
     else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
     return tag + star;
   }
-  const inOurs = el => el.closest(".twr-b, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
+  const inOurs = el => el.closest(".twr-o, .twr-bar, .twr-ban, .tah, .ttp, .tmt");
+  const STATUS_WORDS = /^(Okay|Hospital|Traveling|Abroad|Jail|Federal|Fallen)$/i;
+  // In a member list, find the row's own Status cell (the cell Torn writes "Hospital", "Abroad"… in).
+  function statusCell(row) {
+    let leaf = null;
+    row.querySelectorAll("*").forEach(el => { if (!leaf && !inOurs(el) && STATUS_WORDS.test((el.textContent || "").trim()) && ![...el.children].some(c => STATUS_WORDS.test((c.textContent || "").trim()))) leaf = el; });
+    if (!leaf) return null;
+    return leaf.closest("[class*='status' i]") || leaf.parentElement || leaf;
+  }
   function scan() {
     const root = document.querySelector(".content-wrapper") || document.body;
-    const pg = page();
-    // One badge per player per row, after the first link that shows their name.
+    const pg = page(); if (pg.kind === "other") return;
+    // For every enemy row in a member list, cover Torn's Status cell with the live version:
+    // a countdown instead of "Hospital", the country instead of "Traveling"/"Abroad". Nothing else on the row moves.
+    const seen = new Set();
     root.querySelectorAll('a[href*="profiles.php?XID="]').forEach(a => {
-      if (inOurs(a) || !a.textContent.trim()) return;
-      const id = qp("XID", a.getAttribute("href")); if (!id) return;
+      if (inOurs(a)) return;
+      const id = qp("XID", a.getAttribute("href")); if (!id || seen.has(id)) return;
       if (pg.kind === "profile" && id === pg.id) return; // the profile itself gets the bar instead
-      const m = who(id); if (!m && !st.stars.includes(id)) return;
-      const row = a.closest("li, tr") || a.parentElement;
-      if (row && row.querySelector(`.twr-b[data-id="${id}"]`)) return;
-      const b = document.createElement("span"); b.className = "twr-b"; b.dataset.id = id;
-      a.insertAdjacentElement("afterend", b);
+      if (!who(id)) return;
+      const row = a.closest("li, tr"); if (!row) return;
+      seen.add(id);
+      if (row.querySelector(".twr-o")) return;
+      const cell = statusCell(row); if (!cell) return;
+      if (getComputedStyle(cell).position === "static") cell.style.position = "relative";
+      const o = document.createElement("span"); o.className = "twr-o"; o.dataset.id = id;
+      cell.appendChild(o);
     });
   }
   function bar() {
@@ -245,8 +269,8 @@
     let line = "";
     if (pg.kind === "profile") {
       const m = who(pg.id);
-      line = m ? `${badgeHTML(m, pg.id)} <span class="m">${esc(m.desc || m.state)}${m.state === "Hospital" && m.until > t ? ` · out at ${clock(m.until)}` : ""}</span>
-        ${m.state === "Hospital" && m.until > t ? "" : `<a href="${attackUrl(pg.id)}" style="color:#ff8a65">Attack</a>`}` : `<span class="m">Checking status…</span> ${badgeHTML(null, pg.id)}`;
+      line = m ? `${statusHTML(m, pg.id, true)} <span class="m">${esc(m.desc || m.state)}${m.state === "Hospital" && m.until > t ? ` · out at ${clock(m.until)}` : ""}</span>
+        ${m.state === "Hospital" && m.until > t ? "" : `<a href="${attackUrl(pg.id)}" style="color:#ff8a65">Attack</a>`}` : `<span class="m">Checking status…</span> ${statusHTML(null, pg.id, true)}`;
     } else {
       const fid = pg.kind === "faction" ? pg.fid : enemyId(), f = facs[fid];
       const list = f ? Object.values(f.members) : [];
@@ -270,7 +294,7 @@
   }
   function paint() {
     scan();
-    document.querySelectorAll(".twr-b").forEach(b => { const id = Number(b.dataset.id); const h = badgeHTML(who(id), id); if (b.innerHTML !== h) b.innerHTML = h; });
+    document.querySelectorAll(".twr-o").forEach(b => { const id = Number(b.dataset.id); const h = statusHTML(who(id), id, false); if (b.innerHTML !== h) b.innerHTML = h; });
     bar();
   }
 
