@@ -1,0 +1,4312 @@
+// ==UserScript==
+// @name         Torn Addons
+// @namespace    torn-addons-alan
+// @version      1.30.0
+// @description  Torn tools in one: merit tracker, travel planner, war radar and happy jump coach. One button, one shared API budget.
+// @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
+// @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
+// @match        https://www.torn.com/*
+// @run-at       document-end
+// @grant        GM_xmlhttpRequest
+// @connect      yata.yt
+// @connect      api.prombot.co.uk
+// @connect      raw.githubusercontent.com
+// @connect      api.torn.com
+// ==/UserScript==
+
+/*
+  One script, many tools. Tap the round button for the menu; switch tools on or off there.
+  A tool opened from the menu has a Back button that returns to the menu.
+
+  API key: in Torn PDA the PDA_KEY placeholder below is replaced with your key automatically.
+  Elsewhere you'll be asked once; it's stored in this browser only and only sent to api.torn.com.
+
+  Shared API budget: Torn allows 100 calls a minute per player across all keys (Torn PDA uses some too).
+  Every tool's calls go through one queue that stays under 75 a minute (war radar may use up to 90,
+  background checks only 55), and everything pauses for a minute if Torn says "too many requests".
+
+  Rules: no tool clicks, buys, attacks or travels for you. They read the API and show links you tap.
+*/
+(function () {
+  "use strict";
+  if (window.__tahLoaded) return;
+  window.__tahLoaded = true;
+
+  const PDA_KEY = "###PDA-APIKEY###";
+  const LS = {
+    get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  };
+  const isPda = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
+  // Earlier separate scripts stored the key under their own names; the first one found is reused.
+  const getKey = () => isPda() ? PDA_KEY : (LS.get("tah_key", "") || LS.get("tmt_key", "") || LS.get("ttp_key", "") || LS.get("tmda_key", ""));
+  const setKey = v => { LS.set("tah_key", v); };
+  const dropKey = () => { if (!isPda()) ["tah_key", "tmt_key", "ttp_key", "tmda_key"].forEach(k => LS.del(k)); };
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // ---------- Shared API queue ----------
+  // Calls in the last minute are counted in localStorage so every open Torn tab shares one budget.
+  const BUDGET = { high: 90, normal: 75, low: 55 };
+  let pausedUntil = 0;
+  const recent = () => { const now = Date.now(); return LS.get("tah_calls", []).filter(t => now - t < 60000); };
+  async function slot(prio) {
+    for (let guard = 0; guard < 400; guard++) {
+      const now = Date.now();
+      if (pausedUntil > now) { await sleep(Math.min(5000, pausedUntil - now)); continue; }
+      const ts = recent();
+      if (ts.length < (BUDGET[prio] || BUDGET.normal)) { ts.push(now); LS.set("tah_calls", ts); return; }
+      await sleep(Math.max(300, 60000 - (now - ts[0]) + 50));
+    }
+  }
+  async function fetchTorn(url, prio) {
+    await slot(prio || "normal");
+    let d;
+    try { d = await (await fetch(url)).json(); }
+    catch (e) {
+      if (typeof window.PDA_httpGet === "function") { const r = await window.PDA_httpGet(url); d = JSON.parse(r.responseText); }
+      else throw new Error("Couldn't reach api.torn.com.");
+    }
+    if (d && d.error) {
+      const c = d.error.code;
+      if (c === 2 || c === 13) dropKey();           // invalid or disabled key: forget it (API rules)
+      if (c === 5) pausedUntil = Date.now() + 60e3; // too many requests: everyone waits a minute
+    }
+    return d;
+  }
+  // For new tools: api("v2/user/bars") → data, or throws an Error with .code.
+  async function api(path, prio, comment) {
+    const key = getKey(); if (!key) throw Object.assign(new Error("Add your API key in the TORN menu."), { code: -1 });
+    const d = await fetchTorn("https://api.torn.com/" + path + (path.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key) + "&comment=" + (comment || "TornAddons"), prio);
+    if (d && d.error) throw Object.assign(new Error("Torn API error " + d.error.code + ": " + d.error.error + (d.error.code === 16 ? " (needs a Limited key)" : "")), { code: d.error.code });
+    return d;
+  }
+  // Public data from other sites (YATA, Prombot, the restock model on GitHub). Torn PDA's helper, then the userscript manager, then fetch.
+  function crossGet(url) {
+    if (typeof window.PDA_httpGet === "function") return window.PDA_httpGet(url).then(r => JSON.parse(r.responseText));
+    if (typeof GM_xmlhttpRequest === "function") {
+      return new Promise((resolve, reject) => GM_xmlhttpRequest({ method: "GET", url, timeout: 20000,
+        onload: r => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error("Bad data from " + url)); } },
+        onerror: () => reject(new Error("Couldn't reach " + new URL(url).host)), ontimeout: () => reject(new Error(new URL(url).host + " timed out")) }));
+    }
+    return fetch(url).then(r => r.json());
+  }
+
+  // ---------- Formatting ----------
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const fmt = n => Math.round(Number(n) || 0).toLocaleString();
+  const money = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e9 ? +(a / 1e9).toFixed(2) + "b" : a >= 1e6 ? +(a / 1e6).toFixed(2) + "m" : a >= 1e4 ? +(a / 1e3).toFixed(1) + "k" : Math.round(a).toLocaleString()); };
+  const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+  const clock = ts => { const d = new Date(ts * 1000); return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+  const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
+  const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
+
+  // ---------- Shared item list (names, types, market value), 6 h cache ----------
+  async function itemList(force) {
+    let c = LS.get("tah_items", null);
+    const t = LS.get("ttp_items", null); // the travel planner keeps the same list
+    if (!force && t && t.map && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
+    if (!force && c && Date.now() - c.ts < 6 * 36e5) return c.map;
+    const d = await api("v2/torn/items", "low");
+    const map = {};
+    (Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v)))
+      .forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0]; });
+    LS.set("tah_items", { ts: Date.now(), map });
+    return map;
+  }
+  const byName = (map, name) => { const e = Object.entries(map).find(([, v]) => v[0].toLowerCase() === name.toLowerCase()); return e ? { id: +e[0], name: e[1][0], type: e[1][1], mv: e[1][2] } : null; };
+
+  // ---------- Alert sound / vibration ----------
+  let audio = null;
+  function beep() {
+    try {
+      audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.frequency.value = 880; g.gain.value = 0.08; o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + 0.18);
+    } catch (e) {}
+    try { navigator.vibrate && navigator.vibrate([120, 60, 120]); } catch (e) {}
+  }
+
+  // ---------- Top banner stack (shared by every tool) ----------
+  function stack() {
+    let s = document.getElementById("tah-stack");
+    if (!s) { s = document.createElement("div"); s.id = "tah-stack"; document.body.appendChild(s); }
+    return s;
+  }
+  // banner(id, html, {kind, sound}) shows or updates one banner; banner(id, null) removes it.
+  function banner(id, html, opts) {
+    const s = stack(); let el = document.getElementById("tah-bn-" + id);
+    if (html == null) { if (el) el.remove(); return; }
+    const isNew = !el;
+    if (!el) { el = document.createElement("div"); el.id = "tah-bn-" + id; el.className = "tah-bn " + ((opts && opts.kind) || ""); el.setAttribute("role", "status"); s.appendChild(el); }
+    el.innerHTML = html + `<button type="button" class="tah-bn-x" aria-label="Dismiss">✕</button>`;
+    el.querySelector(".tah-bn-x").onclick = () => { el.remove(); opts && opts.onDismiss && opts.onDismiss(); };
+    if (isNew && opts && opts.sound) beep();
+    return el;
+  }
+
+  // ---------- Panels for the new tools ----------
+  // panel({id, title, render(body), onAction(act, el, ev), onChange(field, el)}) opens a full-screen panel.
+  let openPanel = null;
+  function panel(def) {
+    closePanel();
+    const back = !!HUB._fromMenu && def.id !== "menu"; HUB._fromMenu = false; // opened from the menu: "Back" returns there
+    const root = document.createElement("div"); root.className = "tah";
+    root.innerHTML = `<div class="tah-hd"><h2>${def.title}</h2>${def.refresh ? '<button type="button" data-a="refresh">Refresh</button>' : ""}<button type="button" data-a="close">${back ? "‹ Back" : "Close"}</button></div><div class="tah-body"></div>`;
+    document.body.appendChild(root);
+    document.documentElement.style.overflow = "hidden";
+    const p = { def, root, back, body: root.querySelector(".tah-body") };
+    p.render = () => { if (p.editing()) { p.pending = true; return; } p.pending = false; const y = p.body.scrollTop; p.body.innerHTML = def.render(); p.body.scrollTop = y; def.after && def.after(p.body); };
+    // Don't redraw while a number/time box has focus (iOS closes its keypad).
+    p.editing = () => { const a = document.activeElement; return a && root.contains(a) && a.tagName === "INPUT" && /^(number|text|time|search)$/.test(a.type); };
+    root.addEventListener("focusout", () => setTimeout(() => { if (p.pending && !p.editing()) p.render(); }, 0));
+    root.addEventListener("click", e => {
+      const a = e.target.closest("[data-a]"); if (!a || a.tagName === "A") return;
+      if (a.dataset.a === "close") { closePanel(); if (p.back && HUB.openMenu) HUB.openMenu(); return; }
+      if (a.dataset.a === "refresh" && def.refresh) return def.refresh();
+      def.onAction && def.onAction(a.dataset.a, a, e);
+    });
+    root.addEventListener("change", e => { const f = e.target.dataset && e.target.dataset.f; if (f && def.onChange) def.onChange(f, e.target); });
+    openPanel = p;
+    p.render();
+    return p;
+  }
+  function closePanel() {
+    if (!openPanel) return;
+    const p = openPanel; openPanel = null;
+    p.root.remove(); document.documentElement.style.overflow = "";
+    p.def.onClose && p.def.onClose();
+  }
+  const rerender = id => { if (openPanel && openPanel.def.id === id) openPanel.render(); };
+  const seg = (name, cur, opts) => `<div class="seg" role="group">${opts.map(([v, l]) => `<button type="button" data-a="seg" data-f="${name}" data-v="${v}" class="${String(cur) === String(v) ? "on" : ""}" aria-pressed="${String(cur) === String(v)}">${l}</button>`).join("")}</div>`;
+
+  // ---------- Tool registry ----------
+  const mods = [];
+  const modOn = LS.get("tah_mods", {});
+  const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
+  const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, crossGet, esc, fmt, money, dur, clock, attackUrl,
+    itemList, byName, beep, stack, banner, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
+  HUB.add = m => mods.push(m);
+  HUB.mods = mods;
+
+  // =====================================================================
+  // Merit tracker (was a separate script)
+  // =====================================================================
+  HUB.add({
+    id: "merits", name: "Merit tracker", icon: "🏅", desc: "Awards you have and need, nerve plan, crime skills, merit spending",
+    init() {
+      (function () {
+        "use strict";
+        if (window.__tmtLoaded) return;
+        window.__tmtLoaded = true;
+
+        const VERSION = "3.1.3";
+        const PDA_KEY = HUB.PDA_KEY;
+        const LS = {
+          get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+          del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+        };
+        const getKey = HUB.getKey;
+
+        // ---------- API ----------
+        async function rawGet(url) { return HUB.fetchTorn(url, "normal"); } // shared API queue
+        async function api(path) {
+          const key = getKey(); if (!key) throw new Error("NOKEY");
+          const d = await rawGet("https://api.torn.com/" + path + (path.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key) + "&comment=MeritTracker");
+          if (d && d.error) {
+            const c = d.error.code;
+            const e = new Error("Torn API error " + c + ": " + d.error.error + (c === 2 ? ". Check your key." : c === 5 ? ". Too many requests; wait a minute." : c === 16 ? ". This needs a Limited access key." : ""));
+            e.code = c; throw e;
+          }
+          return d;
+        }
+
+        // ---------- Helpers ----------
+        const MEDAL_CAT = { ATK: "Combat", CMT: "Commitment", LVL: "Level", NTW: "Networth", CRM: "Crimes", OTR: "Other", HON: "Honor", RNK: "Rank" };
+        const toList = o => !o ? [] : Array.isArray(o) ? o : Object.entries(o).map(([id, v]) => Object.assign({ id: +id }, v));
+        const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+        const fmt = n => Number(n).toLocaleString(undefined, { maximumFractionDigits: 1 });
+        const short = n => n >= 1e9 ? +(n / 1e9).toFixed(1) + "b" : n >= 1e6 ? +(n / 1e6).toFixed(1) + "m" : n >= 1e4 ? +(n / 1e3).toFixed(1) + "k" : fmt(n);
+        const pctTxt = p => p == null ? "—" : (p < 0.1 ? p.toFixed(2) : p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
+        const daysTxt = d => { if (d < 1) return Math.max(1, Math.round(d * 24)) + " h"; const n = d < 100 ? Math.round(d * 10) / 10 : Math.round(d); return n + (n === 1 ? " day" : " days"); };
+        // Sort key for "least nerve": known amounts first (smallest first), then nerve-based but unknown, then everything else.
+        const nerveKey = a => a.nerve && a.nerve.min != null ? nerveNeed(a.nerve) : a.nerve ? 1e15 : 1e16;
+        const dateTxt = ts => ts ? new Date(ts * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
+
+        // Award id lists may be [1,2,3], [{id, timestamp}], or {id: …}. Returns Map(id -> timestamp|0).
+        function awardedMap(ids, times) {
+          const m = new Map();
+          if (Array.isArray(ids)) ids.forEach((x, i) => {
+            if (x && typeof x === "object") m.set(+x.id, +(x.timestamp || x.time || 0));
+            else m.set(+x, Array.isArray(times) ? +(times[i] || 0) : 0);
+          });
+          else if (ids && typeof ids === "object") Object.entries(ids).forEach(([id, v]) => m.set(+id, +(typeof v === "number" ? v : (v && v.timestamp) || 0)));
+          return m;
+        }
+
+        // First number in a requirement: handles "1,000", "$5,000,000", "10k", "2.5 million".
+        function firstNum(s) {
+          const m = s.replace(/,/g, "").match(/(\d+(?:\.\d+)?)\s*(k|m|b|thousand|million|billion)?\b/i);
+          if (!m) return null;
+          const mult = { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9 }[(m[2] || "").toLowerCase()] || 1;
+          return parseFloat(m[1]) * mult;
+        }
+
+        // ---------- #1 Progress: requirement text -> your personal stat ----------
+        // Each rule: [pattern that must match, optional second pattern, how to read your current value, label]
+        // Current values come from v1 personalstats (flat keys) and your profile.
+        const P = k => c => c.ps ? c.ps[k] : undefined;
+        const PROGRESS_RULES = [
+          // Specific rules must come before general ones (first match wins).
+          [/racing (skill|level)/, null, P("racingskill"), "Racing skill"],
+          [/\blevel\b/, null, c => c.prof.level, "Level"],
+          [/net ?worth/, null, P("networth"), "Networth"],
+          [/donator/, null, P("daysbeendonator"), "Days as donator"],
+          [/faction/, /\bdays?\b/, c => c.prof.faction && c.prof.faction.days_in_faction, "Days in faction"],
+          [/\byears?\b/, /torn|age|old|play|live|been/, c => c.prof.age != null ? c.prof.age / 365 : undefined, "Years in Torn"],
+          [/mexico/, null, P("mextravel"), "Trips to Mexico"],
+          [/cayman/, null, P("caytravel"), "Trips to Cayman Islands"],
+          [/canada/, null, P("cantravel"), "Trips to Canada"],
+          [/hawaii/, null, P("hawtravel"), "Trips to Hawaii"],
+          [/united kingdom|london|\buk\b/, null, P("lontravel"), "Trips to the UK"],
+          [/argentina/, null, P("argtravel"), "Trips to Argentina"],
+          [/switzerland|zurich/, null, P("switravel"), "Trips to Switzerland"],
+          [/japan|tokyo/, null, P("japtravel"), "Trips to Japan"],
+          [/china|beijing/, null, P("chitravel"), "Trips to China"],
+          [/emirates|\buae\b|dubai/, null, P("dubtravel"), "Trips to the UAE"],
+          [/south africa|johannesburg/, null, P("soutravel"), "Trips to South Africa"],
+          [/abroad|overseas|import/, /item|bought|buy|purchas/, P("itemsboughtabroad"), "Items bought abroad"],
+          [/abroad/, /win|won|attack/, P("attackswonabroad"), "Attacks won abroad"],
+          [/travel|\bfly\b|flights?|trips?/, null, P("traveltimes"), "Trips abroad"],
+          [/xanax/, null, P("xantaken"), "Xanax used"],
+          [/ecstasy/, null, P("exttaken"), "Ecstasy used"],
+          [/ketamine/, null, P("kettaken"), "Ketamine used"],
+          [/\blsd\b/, null, P("lsdtaken"), "LSD used"],
+          [/opium/, null, P("opitaken"), "Opium used"],
+          [/shroom/, null, P("shrtaken"), "Shrooms used"],
+          [/\bspeed\b/, /take|taken|use|dose/, P("spetaken"), "Speed used"],
+          [/\bpcp\b/, null, P("pcptaken"), "PCP used"],
+          [/vicodin/, null, P("victaken"), "Vicodin used"],
+          [/cannabis/, null, P("cantaken"), "Cannabis used"],
+          [/overdose/, null, P("overdosed"), "Overdoses"],
+          [/drugs?/, null, P("drugsused"), "Drugs used"],
+          [/rehab/, null, P("rehabs"), "Rehabs"],
+          [/bail|buy .*out of jail|bought out/, null, P("peoplebought"), "People bailed"],
+          [/bust/, null, P("peoplebusted"), "Jail busts"],
+          [/revive/, null, P("revives"), "Revives"],
+          [/bount/, /place/, P("bountiesplaced"), "Bounties placed"],
+          [/bount/, null, P("bountiescollected"), "Bounties collected"],
+          [/medical/, null, P("medicalitemsused"), "Medical items used"],
+          [/blood/, null, P("bloodwithdrawn"), "Blood bags filled"],
+          [/candy/, null, P("candyused"), "Candy used"],
+          [/alcohol|booze|beer/, null, P("alcoholused"), "Alcohol used"],
+          [/energy drink/, null, P("energydrinkused"), "Energy drinks used"],
+          [/stat enhancer/, null, P("statenhancersused"), "Stat enhancers used"],
+          [/\bbooks?\b/, null, P("booksread"), "Books read"],
+          [/nerve refill/, null, P("nerverefills"), "Nerve refills"],
+          [/refill/, null, P("refills"), "Energy refills"],
+          [/dump/, /find|found/, P("dumpfinds"), "Dump finds"],
+          [/\bfind|found\b/, /city|street|item/, P("cityfinds"), "City finds"],
+          [/racing skill|racing level/, null, P("racingskill"), "Racing skill"],
+          [/race/, /win|won/, P("raceswon"), "Races won"],
+          [/race/, null, P("racesentered"), "Races entered"],
+          [/mission/, null, P("missionscompleted"), "Missions completed"],
+          [/critical/, null, P("attackcriticalhits"), "Critical hits"],
+          [/one.?hit kill/, null, P("onehitkills"), "One-hit kills"],
+          [/kill ?streak/, null, P("bestkillstreak"), "Best killstreak"],
+          [/stealth/, null, P("attacksstealthed"), "Stealthed attacks"],
+          [/unarmou?red/, null, P("unarmoredwon"), "Unarmored wins"],
+          [/assist/, null, P("attacksassisted"), "Attack assists"],
+          [/stalemate/, null, P("attacksdraw"), "Stalemates"],
+          [/defend/, null, P("defendswon"), "Defends won"],
+          [/mug/, null, P("moneymugged"), "Money mugged"],
+          [/respect/, null, P("respectforfaction"), "Respect earned"],
+          [/escape|run away|flee/, null, P("yourunaway"), "Escapes"],
+          [/pistol/, null, P("pishits"), "Pistol finishing hits"],
+          [/shotgun/, null, P("shohits"), "Shotgun finishing hits"],
+          [/sub.?machine|\bsmg/, null, P("smghits"), "SMG finishing hits"],
+          [/machine gun/, null, P("machits"), "Machine gun finishing hits"],
+          [/rifle/, null, P("rifhits"), "Rifle finishing hits"],
+          [/heavy artillery/, null, P("heahits"), "Heavy artillery finishing hits"],
+          [/temporary|grenade/, null, P("grehits"), "Temporary weapon finishing hits"],
+          [/piercing/, null, P("piehits"), "Piercing finishing hits"],
+          [/slashing/, null, P("slahits"), "Slashing finishing hits"],
+          [/clubbing/, null, P("axehits"), "Clubbing finishing hits"],
+          [/mechanical/, null, P("chahits"), "Mechanical finishing hits"],
+          [/hand.to.hand|fists|kicks?\b/, null, P("h2hhits"), "Hand-to-hand finishing hits"],
+          [/damage/, null, P("attackdamage"), "Total damage"],
+          [/attacks?|fights?|opponents?|defeat/, /win|won|defeat|beat/, P("attackswon"), "Attacks won"],
+          // Faction (organized) crimes must come before the general "crimes" rule below.
+          [/organi[sz]ed crimes?|faction crimes?|\boc\b/, null, P("organisedcrimes"), "Organized crimes"],
+          [/vandal/, null, P("vandalism"), "Vandalism offenses"],
+          [/theft/, null, P("theft"), "Theft offenses"],
+          [/counterfeit/, null, P("counterfeiting"), "Counterfeiting offenses"],
+          [/fraud/, null, P("fraud"), "Fraud offenses"],
+          [/illicit/, null, P("illicitservices"), "Illicit services offenses"],
+          [/cyber/, null, P("cybercrime"), "Cybercrime offenses"],
+          [/extortion/, null, P("extortion"), "Extortion offenses"],
+          [/illegal production/, null, P("illegalproduction"), "Illegal production offenses"],
+          [/crimes?|offen[cs]es?/, null, P("criminaloffenses"), "Criminal offenses"],
+          [/job points?/, null, P("jobpointsused"), "Job points used"],
+          [/virus/, null, P("virusescoded"), "Viruses coded"],
+          [/points?/, /sold|sell/, P("pointssold"), "Points sold"],
+          [/points?/, /bought|buy/, P("pointsbought"), "Points bought"],
+          [/merits?/, /bought|buy|purchas/, P("meritsbought"), "Merits bought"],
+          [/auction/, /won|win/, P("auctionswon"), "Auctions won"],
+          [/trades?\b/, null, P("trades"), "Trades"],
+          [/items?/, /sent|send/, P("itemssent"), "Items sent"],
+          [/\bawards?\b|honors and medals/, null, P("awards"), "Awards"],
+        ];
+        // ---------- Exact rules per award ID (built from real Torn data, Oct 2026) ----------
+        // Every honor/medal up to these IDs is covered explicitly: listed here = tracked, not listed = no
+        // progress bar (it isn't a simple count). Only awards newer than this use the keyword rules above.
+        const KNOWN_MAX = { honor: 1387, medal: 376 };
+        const STAT_LABELS = {};
+        const ps = (k, label) => { if (!STAT_LABELS[k]) STAT_LABELS[k] = label; return { get: c => c.ps && c.ps[k], label, stat: k }; };
+        // Your own fixes from "Wrong stat?" in a card: award key -> personal stat name, or "none".
+        const overrides = LS.get("tmt_overrides", {});
+        const saveOverrides = () => LS.set("tmt_overrides", overrides);
+        const fn = (get, label, extra) => Object.assign({ get, label }, extra || {});
+        const RULES = {};
+        const def = (kind, ids, spec) => ids.forEach(id => { RULES[kind + id] = spec; });
+        const range = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i);
+        const H = (ids, spec) => def("honor", ids, spec), M = (ids, spec) => def("medal", ids, spec);
+        const FINISH_KEYS = ["heahits", "machits", "rifhits", "smghits", "shohits", "pishits", "grehits", "piehits", "slahits", "axehits", "chahits", "h2hhits"];
+        const RANKS = ["Beginner", "Inexperienced", "Rookie", "Novice", "Below Average", "Average", "Reasonable", "Above Average", "Competent", "Highly Competent", "Veteran", "Distinguished", "Highly Distinguished", "Professional", "Star", "Master", "Outstanding", "Celebrity", "Supreme", "Idolized", "Champion", "Heroic", "Legendary", "Elite", "Invincible"];
+        const rankIndex = r => { if (!r) return undefined; const s = String(r); const m = RANKS.slice().sort((a, b) => b.length - a.length).find(n => s.startsWith(n)); return m ? RANKS.indexOf(m) + 1 : undefined; };
+        const married = c => c.prof.married && c.prof.married.spouse_id ? Number(c.prof.married.duration) || 0 : 0;
+
+        // Honors
+        H([1], ps("cityfinds", "City finds"));
+        H([3], ps("networthstockmarket", "Current stock market holdings ($)"));
+        H([4, 164, 742], ps("jobpointsused", "Job points used"));
+        H([7], ps("medicalitemsused", "Medical items used"));
+        H([10], ps("networthbank", "Current city bank investment ($)"));
+        H([11, 165], ps("traveltimes", "Trips abroad"));
+        H([13, 18, 259, 264, 265], fn(c => c.prof.level, "Level"));
+        H([15, 16, 17], ps("bestkillstreak", "Best killstreak"));
+        H([20, 227], ps("attackcriticalhits", "Critical hits"));
+        H([22], ps("defendswon", "Defends won"));
+        H([23, 267], ps("revives", "Revives"));
+        H([27], ps("attacksstealthed", "Stealthed attacks"));
+        H([28], ps("chahits", "Mechanical finishing hits"));
+        H([29], ps("cantaken", "Cannabis used")); H([30], ps("exttaken", "Ecstasy used")); H([31], ps("kettaken", "Ketamine used"));
+        H([32], ps("lsdtaken", "LSD used")); H([33], ps("opitaken", "Opium used")); H([34], ps("shrtaken", "Shrooms used"));
+        H([35], ps("spetaken", "Speed used")); H([36], ps("pcptaken", "PCP used")); H([37], ps("xantaken", "Xanax used")); H([38], ps("victaken", "Vicodin used"));
+        H(range(39, 49), ps("attackswon", "Attacks won"));
+        H([50, 51, 52], ps("huntingskill", "Hunting skill"));
+        H([130], ps("argtravel", "Trips to Argentina")); H([131], ps("mextravel", "Trips to Mexico")); H([132], ps("dubtravel", "Trips to the UAE"));
+        H([133], ps("hawtravel", "Trips to Hawaii")); H([134], ps("japtravel", "Trips to Japan")); H([135], ps("lontravel", "Trips to the UK"));
+        H([136], ps("soutravel", "Trips to South Africa")); H([137], ps("switravel", "Trips to Switzerland")); H([138], ps("chitravel", "Trips to China"));
+        H([139], ps("cantravel", "Trips to Canada")); H([272], ps("caytravel", "Trips to the Cayman Islands"));
+        H([140, 151, 834, 836], ps("roundsfired", "Rounds fired"));
+        H([141], ps("heahits", "Heavy artillery finishing hits")); H([142], ps("axehits", "Clubbing finishing hits"));
+        H([143], ps("grehits", "Temporary weapon finishing hits")); H([144], ps("machits", "Machine gun finishing hits"));
+        H([145], ps("pishits", "Pistol finishing hits")); H([146], ps("rifhits", "Rifle finishing hits"));
+        H([147], ps("shohits", "Shotgun finishing hits")); H([148], ps("smghits", "SMG finishing hits"));
+        H([149], ps("piehits", "Piercing finishing hits")); H([150], ps("slahits", "Slashing finishing hits"));
+        H([515], ps("h2hhits", "Fist/kick finishing hits"));
+        H([162, 163, 166], fn(married, "Days married"));
+        H([216], ps("virusescoded", "Viruses coded"));
+        H([228], fn(c => c.ps && Math.min(c.ps.attackswon, c.ps.defendswon), "Lower of attacks won / defends won"));
+        H([229, 606, 614], ps("awards", "Total awards"));
+        H([232], ps("bountiescollected", "Bounties collected"));
+        H([236], ps("totalbountyreward", "Bounty money earned ($)"));
+        H([238], ps("dumpfinds", "Dump finds"));
+        H([239], ps("bazaarcustomers", "Bazaar customers"));
+        H([240, 497, 498, 640], ps("defense", "Defense"));
+        H([241, 629, 635, 638], ps("dexterity", "Dexterity"));
+        H([242, 505, 506, 550], ps("speed", "Speed"));
+        H([243, 643, 646, 647], ps("strength", "Strength"));
+        H([245], fn(c => c.ps && c.ps.useractivity / 3600, "Hours active"));
+        H([247], ps("largestmug", "Largest single mugging ($)"));
+        H([248, 249, 250], ps("peoplebusted", "Jail busts"));
+        H([251], ps("criminaloffenses", "Criminal offenses"));
+        H([252], ps("peoplebought", "Bails"));
+        H([266], ps("refills", "Energy refills")); H([566], ps("nerverefills", "Nerve refills")); H([334], ps("tokenrefills", "Casino token refills"));
+        H([268], ps("pointssold", "Points sold"));
+        H([270], fn(c => c.ps && (c.ps.attacksdraw || 0) + (c.ps.defendsstalemated || 0), "Stalemates"));
+        H([271], ps("itemsdumped", "Items trashed"));
+        H([273], ps("auctionswon", "Auctions won"));
+        H([274], ps("raceswon", "Races won (all cars; this award needs them in one car)"));
+        H([398, 418], ps("bloodwithdrawn", "Blood bags filled"));
+        H([490], ps("attacksassisted", "Attack assists"));
+        H([517], ps("onehitkills", "One-hit kills"));
+        H([525], ps("endurance", "Endurance")); H([530], ps("intelligence", "Intelligence")); H([533], ps("manuallabor", "Manual labor"));
+        H([844], fn(c => c.ps && Math.max(c.ps.manuallabor, c.ps.intelligence, c.ps.endurance), "Highest working stat"));
+        H([527], fn(c => c.ps && c.ps.statenhancersused, "Stat enhancers used", { target: 1 }));
+        H([534], ps("alcoholused", "Alcohol used")); H([537], ps("candyused", "Candy used"));
+        H([538], ps("energydrinkused", "Energy drinks used")); H([539], ps("booksread", "Books read"));
+        H([541, 542, 543], ps("itemsboughtabroad", "Items imported from abroad"));
+        H([546], ps("stockpayouts", "Stock payouts"));
+        H([549, 557, 567], fn(c => c.ps && c.ps.traveltime / 86400, "Days in the air"));
+        H([552], ps("organisedcrimes", "Organized crimes"));
+        H([571], ps("raceswon", "Races won")); H([572], ps("racingskill", "Racing skill")); H([581], ps("racingpointsearned", "Racing points"));
+        H([601], ps("attackhits", "Hits"));
+        H([611], fn(c => c.ps && Math.min(...FINISH_KEYS.map(k => c.ps[k] || 0)), "Lowest finishing-hit category", { target: 1000 }));
+        H([636], ps("missioncreditsearned", "Mission credits earned"));
+        H([651, 653, 656, 659], fn(c => Array.isArray(c.prof.education_completed) ? c.prof.education_completed.length : undefined, "Education courses completed"));
+        // "Complete all classes in X": courses done in that subject, from Torn's course list.
+        H(range(53, 64), { label: "Courses completed in this subject", custom: (c, a) => {
+          const subj = (a.desc.match(/classes in (.+)$/i) || [])[1]; const e = subj && eduSubject(c, subj);
+          return e ? { cur: e.done, target: e.total, label: `${e.name} courses completed` } : null; } });
+        H([607, 244, 620], fn(c => c.perksCount, "Personal perks"));
+        H([664], ps("contractscompleted", "Contracts completed"));
+        H([679, 686, 687, 690, 694, 704, 708, 720, 721, 723], ps("totalstats", "Total battle stats"));
+        H([740, 741, 786], ps("bestdamage", "Best single-hit damage"));
+        H([763], ps("unarmoredwon", "Unarmored wins"));
+        H([791, 793, 800], ps("specialammoused", "Special ammo used"));
+        H([942], ps("hollowammoused", "Hollow point rounds used")); H([943], ps("piercingammoused", "Piercing rounds used"));
+        H([944], ps("incendiaryammoused", "Incendiary rounds used")); H([945], ps("tracerammoused", "Tracer rounds used"));
+        H([846], ps("attackswonabroad", "Attacks won abroad"));
+        H([873], ps("bestactivestreak", "Best daily activity streak (days)"));
+        H([903], ps("hospital", "Times hospitalized")); H([906], ps("jailed", "Times jailed"));
+        H([1001, 1002, 1003, 1004], ps("attackdamage", "Total damage"));
+        H([1005], ps("stockprofits", "Stock market profits ($)")); H([1006], ps("stocklosses", "Stock market losses ($)"));
+        H([1014], ps("searchforcashskill", "Search for Cash skill")); H([1025], ps("bootleggingskill", "Bootlegging skill"));
+        H([1029], ps("shopliftingskill", "Shoplifting skill")); H([1034], ps("graffitiskill", "Graffiti skill"));
+        H([1053], ps("cardskimmingskill", "Card Skimming skill")); H([1064], ps("burglaryskill", "Burglary skill"));
+        H([1078], ps("pickpocketingskill", "Pickpocketing skill")); H([1083], ps("hustlingskill", "Hustling skill"));
+        H([1104], ps("disposalskill", "Disposal skill")); H([1118], ps("crackingskill", "Cracking skill"));
+        H([1130], ps("forgeryskill", "Forgery skill")); H([1277], ps("scammingskill", "Scamming skill")); H([1374], ps("arsonskill", "Arson skill"));
+
+        // Medals
+        M(range(1, 25), fn(c => rankIndex(c.prof.rank), "Rank (step on the rank ladder)", { target: a => RANKS.indexOf(a.desc.replace(/^Reach the rank of /i, "").trim()) + 1 }));
+        M([26, 27, 28, 29, 108, 109, 148, 149, 150, 151], fn(c => c.prof.faction && c.prof.faction.days_in_faction, "Days in current faction"));
+        M([30, 31, 32, 33, 105, 106, 107], ps("peoplebusted", "Jail busts"));
+        M(range(34, 53), fn(c => c.prof.level, "Level", { target: a => (a.id - 33) * 5 }));
+        M([...range(74, 80), ...range(110, 116), ...range(156, 162)], fn(married, "Days married to your current spouse"));
+        // Networth medals: reach the amount, then hold it for the stated days (tracked from daily readings).
+        M([...range(89, 96), ...range(236, 241)], { label: "Networth", custom: (c, a) => {
+          if (!c.ps || c.ps.networth == null) return null;
+          const amount = firstNum(a.desc.replace(/^[^$]*/, "")), days = +((a.desc.match(/(\d+)\s*days/) || [])[1] || 0);
+          if (!amount) return null;
+          if (c.ps.networth < amount || !days) return { cur: c.ps.networth, target: amount, label: `Networth ($)${days ? `, then hold it ${days} days` : ""}` };
+          return { cur: networthDaysHeld(amount), target: days, label: `Days held at $${short(amount)}+ (counted from the tracker's daily readings)`, days: true };
+        } });
+        M(range(174, 178), ps("attackswon", "Attacks won"));
+        M(range(179, 183), ps("defendswon", "Defends won"));
+        M(range(184, 186), ps("yourunaway", "Times you escaped"));
+        M(range(187, 189), ps("theyrunaway", "Enemies who escaped from you"));
+        M(range(190, 194), ps("bestkillstreak", "Best killstreak"));
+        M(range(195, 197), ps("attackcriticalhits", "Critical hits"));
+        M(range(198, 200), ps("medicalitemsused", "Medical items used"));
+        M(range(201, 203), ps("bountiescollected", "Bounties collected"));
+        M(range(204, 206), ps("cityfinds", "City finds"));
+        M(range(207, 209), ps("traveltimes", "Trips abroad"));
+        M(range(210, 214), ps("daysbeendonator", "Days as donator"));
+        M(range(215, 224), ps("respectforfaction", "Respect earned for faction"));
+        M(range(225, 235), fn(c => c.prof.age != null ? c.prof.age / 365 : undefined, "Years in Torn"));
+        M(range(242, 256), ps("criminaloffenses", "Criminal offenses"));
+        M(range(257, 271), ps("vandalism", "Vandalism offenses"));
+        M(range(272, 286), ps("theft", "Theft offenses"));
+        M(range(287, 301), ps("counterfeiting", "Counterfeiting offenses"));
+        M(range(302, 316), ps("fraud", "Fraud offenses"));
+        M(range(317, 331), ps("illicitservices", "Illicit services offenses"));
+        M(range(332, 346), ps("cybercrime", "Cybercrime offenses"));
+        M(range(347, 361), ps("extortion", "Extortion offenses"));
+        M(range(362, 376), ps("illegalproduction", "Illegal production offenses"));
+
+        // ---------- Nerve: crimes, rates and what each award needs ----------
+        // Every Crimes 2.0 crime, its offense category (checked against real stats: Theft = Search for Cash +
+        // Shoplifting + Pickpocketing, etc.), its skill stat and its page. "def" = nerve per attempt from the
+        // Torn wiki for the cheapest repeatable option, used until your own history gives a measured cost.
+        const NERVE_PER_DAY = 288; // natural regen: 1 nerve every 5 minutes
+        const CRIMES = {
+          1: { k: "sfc", name: "Search for Cash", cat: "theft", skill: "searchforcashskill", route: "searchforcash", def: 2 },
+          2: { k: "bootleg", name: "Bootlegging", cat: "counterfeiting", skill: "bootleggingskill", route: "bootlegging", def: 2 },
+          3: { k: "graffiti", name: "Graffiti", cat: "vandalism", skill: "graffitiskill", route: "graffiti", def: 3 },
+          4: { k: "shoplift", name: "Shoplifting", cat: "theft", skill: "shopliftingskill", route: "shoplifting", def: 4 },
+          5: { k: "pickpocket", name: "Pickpocketing", cat: "theft", skill: "pickpocketingskill", route: "pickpocketing", def: 5 },
+          6: { k: "cardskim", name: "Card Skimming", cat: "fraud", skill: "cardskimmingskill", route: "cardskimming", def: 6 },
+          7: { k: "burglary", name: "Burglary", cat: "theft", skill: "burglaryskill", route: "burglary", def: 6 },
+          8: { k: "hustle", name: "Hustling", cat: "fraud", skill: "hustlingskill", route: "hustling", def: 2 },
+          9: { k: "disposal", name: "Disposal", cat: "illicitservices", skill: "disposalskill", route: "disposal", def: 6 },
+          10: { k: "cracking", name: "Cracking", cat: "cybercrime", skill: "crackingskill", route: "cracking", def: 5 },
+          11: { k: "forgery", name: "Forgery", cat: "counterfeiting", skill: "forgeryskill", route: "forgery", def: 5 },
+          12: { k: "scamming", name: "Scamming", cat: "fraud", skill: "scammingskill", route: "scamming", def: 10 },
+          13: { k: "arson", name: "Arson", cat: null, skill: "arsonskill", route: "arson", def: 10 },
+        };
+        const CRIME_IDS = Object.fromEntries(Object.entries(CRIMES).map(([id, c]) => [id, c.name]));
+        const CRIME_URL = r => "https://www.torn.com/loader.php?sid=crimes#/" + r;
+        const JAIL_URL = "https://www.torn.com/jailview.php";
+        const CAT_NAME = { theft: "Theft", vandalism: "Vandalism", counterfeiting: "Counterfeiting", fraud: "Fraud", illicitservices: "Illicit Services", cybercrime: "Cybercrime" };
+        const BUST_NERVE = 5;
+        // def = rough nerve per attempt (forum guides) for crimes you haven't done 5 times; your own cost replaces it after that.
+        const MIN_ATTEMPTS_FOR_RATE = 20;
+
+        // Award -> the counter it needs (offense categories, total offenses, busts, crime skills).
+        const NERVE = {};
+        const nv = (kind, ids, counter) => ids.forEach(id => { NERVE[kind + id] = { counter }; });
+        nv("honor", [251], "criminaloffenses");
+        nv("medal", range(242, 256), "criminaloffenses");
+        nv("medal", range(272, 286), "theft");
+        nv("medal", range(257, 271), "vandalism");
+        nv("medal", range(287, 301), "counterfeiting");
+        nv("medal", range(302, 316), "fraud");
+        nv("medal", range(317, 331), "illicitservices");
+        nv("medal", range(332, 346), "cybercrime");
+        nv("honor", [248, 249, 250], "peoplebusted");
+        nv("medal", [30, 31, 32, 33, 105, 106, 107], "peoplebusted");
+        const SKILL_HONOR = { 1014: 1, 1025: 2, 1029: 4, 1034: 3, 1053: 6, 1064: 7, 1078: 5, 1083: 8, 1104: 9, 1118: 10, 1130: 11, 1277: 12, 1374: 13 };
+        Object.entries(SKILL_HONOR).forEach(([hid, cid]) => { NERVE["honor" + hid] = { counter: "skill:" + CRIMES[cid].k, skill: true }; });
+        const NERVE_UNKNOWN = {};
+        [...range(347, 361)].forEach(id => { NERVE_UNKNOWN["medal" + id] = "No current crime counts as Extortion, so this can't be progressed right now."; });
+        [...range(362, 376)].forEach(id => { NERVE_UNKNOWN["medal" + id] = "No current crime counts as Illegal Production, so this can't be progressed right now."; });
+        NERVE_UNKNOWN.honor552 = "Organized crimes don't use your nerve.";
+
+        // Per-crime stats for all 13 crimes (13 calls, cached 6 h), plus snapshots over time so rates can follow
+        // your skill: recent success rate and skill gain are used once you've done 20+ attempts since a snapshot.
+        async function loadRates(ctx, hH, hM, force) {
+          let cache = LS.get("tmt_crimes13", null);
+          if (force || !cache || Date.now() - cache.ts > 216e5) {
+            const crimes = {};
+            let ok = true;
+            for (const id of Object.keys(CRIMES)) {
+              try {
+                const d = await api("v2/user/" + id + "/crimes");
+                const c = d.crimes || d, at = c.attempts || {};
+                crimes[id] = { success: Number(at.success) || 0, total: Number(at.total) || 0, nerve: Number(c.nerve_spent) || 0, skill: c.skill != null ? Number(c.skill) : undefined };
+              } catch (e) { if (e.code === 2 || e.code === 5 || e.code === 16) { ok = false; break; } }
+            }
+            if (ok || !cache) { cache = { ts: Date.now(), crimes }; LS.set("tmt_crimes13", cache); }
+          }
+          const crimes = cache.crimes || {};
+          const ps0 = ctx.ps || {};
+          // Snapshot history: [t, {id: [success, total, nerve, skill]}], one every 6 h at most, 30 days kept.
+          let hist = LS.get("tmt_crime_hist", []).filter(h => cache.ts - h.t < 30 * 864e5);
+          const snap = {};
+          Object.entries(CRIMES).forEach(([id, c]) => { const x = crimes[id]; if (x) snap[id] = [x.success, x.total, x.nerve, Number(ps0[c.skill]) || x.skill || 0]; });
+          if (!hist.length || cache.ts - hist[hist.length - 1].t > 216e5) { hist.push({ t: cache.ts, c: snap }); LS.set("tmt_crime_hist", hist.slice(-120)); }
+          const model = {};
+          Object.entries(CRIMES).forEach(([id, c]) => {
+            const x = crimes[id] || { success: 0, total: 0, nerve: 0 };
+            const skill = Number(ps0[c.skill]) || x.skill || 0;
+            const per = x.total >= 5 && x.nerve > 0 ? x.nerve / x.total : (c.def || null);
+            let rate = x.total >= MIN_ATTEMPTS_FOR_RATE && x.success > 0 ? x.success / x.total : null, rateSrc = rate ? "all-time" : null;
+            let gain = x.total >= MIN_ATTEMPTS_FOR_RATE && skill > 1 ? (skill - 1) / x.total : null, gainSrc = gain ? "all-time" : null;
+            for (let i = hist.length - 1; i >= 0; i--) {
+              const b = hist[i].c[id]; if (!b) continue;
+              const dT = x.total - b[1];
+              if (dT >= MIN_ATTEMPTS_FOR_RATE) {
+                if (x.success - b[0] > 0) { rate = (x.success - b[0]) / dT; rateSrc = "recent"; }
+                if (skill - b[3] > 0) { gain = (skill - b[3]) / dT; gainSrc = "recent"; }
+                break;
+              }
+            }
+            model[c.k] = { id: +id, k: c.k, name: c.name, cat: c.cat, route: c.route, skill, per, measured: x.total >= 5 && x.nerve > 0, rate, rateSrc, gain, gainSrc, total: x.total, success: x.success, nerve: x.nerve };
+          });
+          const bt = (ps0.peoplebusted || 0) + (ps0.failedbusts || 0);
+          model.bust = { k: "bust", name: "Jail busts", per: BUST_NERVE, rate: bt >= MIN_ATTEMPTS_FOR_RATE ? (ps0.peoplebusted || 0) / bt : null, rateSrc: bt >= MIN_ATTEMPTS_FOR_RATE ? "all-time" : null, total: bt, success: ps0.peoplebusted || 0, url: JAIL_URL };
+          ctx.nerveUse = nerveUse(ctx, crimes, bt, cache.ts);
+          return model;
+        }
+
+        // Lifetime average from account age; recent averages from snapshots the script saves on each refresh.
+        function nerveUse(ctx, crimes, bustAttempts, ts) {
+          const byCrime = Object.entries(crimes).map(([id, c]) => ({ name: CRIME_IDS[id], nerve: c.nerve })).filter(c => c.nerve > 0);
+          const bustNerve = bustAttempts * BUST_NERVE;
+          if (bustNerve) byCrime.push({ name: "Jail busts", nerve: bustNerve, approx: true });
+          byCrime.sort((a, b) => b.nerve - a.nerve);
+          const total = byCrime.reduce((n, c) => n + c.nerve, 0);
+          if (!Object.keys(crimes).length) return null;
+          const ageDays = Math.max(1, Number(ctx.prof.age) || 1);
+          let hist = LS.get("tmt_nerve_hist", []).filter(h => ts - h.t < 120 * 864e5 && h.t <= ts);
+          const last = hist[hist.length - 1];
+          if (!last || (ts - last.t > 36e5 && last.n !== total) || ts - last.t > 864e5) hist.push({ t: ts, n: total });
+          else if (last.n !== total) { last.t = ts; last.n = total; }
+          hist = hist.slice(-200);
+          LS.set("tmt_nerve_hist", hist);
+          const windowAvg = days => {
+            const cutoff = ts - days * 864e5;
+            const older = hist.filter(h => h.t <= ts - 864e5);
+            if (!older.length) return null;
+            const base = older.filter(h => h.t >= cutoff)[0] || older[older.length - 1];
+            const span = (ts - base.t) / 864e5;
+            return span >= 1 ? { perDay: (total - base.n) / span, days: span } : null;
+          };
+          return { total, byCrime, ageDays, lifetime: total / ageDays, week: windowAvg(7), month: windowAvg(30), firstSnap: hist[0] && hist[0].t };
+        }
+
+        const useRate = () => state.nerveMode !== "min";
+        // What one attempt of each action does to each counter. Offense counters move by your success rate
+        // (or 1 if "every attempt succeeds"); skill counters by your skill gain per attempt.
+        function actions(ctx, forceMin) {
+          const m = ctx && ctx.rates; if (!m) return {};
+          const out = {};
+          Object.values(m).forEach(x => {
+            if (!x.per) return;
+            const r = !forceMin && useRate() && x.rate ? x.rate : 1;
+            const counters = {};
+            if (x.k === "bust") counters.peoplebusted = r;
+            else {
+              if (x.cat) { counters[x.cat] = r; counters.criminaloffenses = r; }
+              if (x.gain) counters["skill:" + x.k] = x.gain;
+            }
+            out[x.k] = { k: x.k, name: x.name, per: x.per, counters, x, url: x.url || CRIME_URL(x.route) };
+          });
+          return out;
+        }
+        const counterValue = (ctx, c) => c.startsWith("skill:") ? ((ctx.rates[c.slice(6)] || {}).skill || 0) : (Number(ctx.ps && ctx.ps[c]) || 0);
+
+        function nerveFor(a, ctx) {
+          if (a.have) return null;
+          const spec = NERVE[a.key];
+          if (!spec || !a.prog) return NERVE_UNKNOWN[a.key] ? { unknown: NERVE_UNKNOWN[a.key] } : null;
+          const remaining = Math.max(0, a.prog.target - a.prog.cur);
+          const opts = mode => Object.values(actions(ctx, mode === "min")).filter(o => o.counters[spec.counter] > 0).map(o => {
+            const attempts = Math.ceil(remaining / o.counters[spec.counter]);
+            return { o, attempts, cost: Math.ceil(attempts * o.per) };
+          }).sort((p, q) => p.cost - q.cost);
+          const mn = opts("min"), rl = opts("rate");
+          if (!mn.length) {
+            if (spec.skill) return { unknown: "Uses nerve, but you need about " + MIN_ATTEMPTS_FOR_RATE + " attempts at this crime before skill gain per attempt can be measured." };
+            return null;
+          }
+          const best = rl[0], cheap = mn[0];
+          return {
+            remaining: Math.ceil(remaining), skill: !!spec.skill,
+            min: cheap.cost, minVia: cheap.o.name, real: best.cost, realVia: best.o.name, attempts: best.attempts,
+            action: best.o.k, url: best.o.url, per: best.o.per, rate: best.o.x.rate, rateSrc: best.o.x.rateSrc, rateInfo: best.o.x,
+            gainSrc: spec.skill ? best.o.x.gainSrc : null,
+          };
+        }
+        const nerveNeed = n => n && n.min != null ? (useRate() ? n.real : n.min) : null;
+
+        // ---------- Nerve plan ----------
+        // Each step picks the stop that costs the least nerve per merit earned, looking 2 awards ahead, in attempts:
+        // one attempt moves every counter it touches (its offense category, Total offenses and its skill), so
+        // overlapping awards are earned together. Skill honors use your measured skill gain per attempt (rough:
+        // gains usually slow down at higher skill). Tested on real data: within 0.3% of other orderings.
+        function buildPlan() {
+          const ctx = lastCtx; if (!ctx || !ctx.ps || !ctx.rates) return null;
+          const all = actions(ctx), skip = new Set(state.skipCrimes || []);
+          const acts = Object.fromEntries(Object.entries(all).filter(([k]) => !skip.has(k)));
+          const cnt = {};
+          Object.values(acts).forEach(o => Object.keys(o.counters).forEach(c => { cnt[c] = counterValue(ctx, c); }));
+          let pending = awards.filter(a => !a.have && NERVE[a.key] && a.prog && Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0))
+            .map(a => ({ a, counter: NERVE[a.key].counter, target: a.prog.target }));
+          const steps = [], byAction = {};
+          let cum = 0, merits = 0, guard = 0;
+          while (pending.length && guard++ < 3000) {
+            let best = null;
+            for (const o of Object.values(acts)) {
+              const gaps = pending.filter(p => o.counters[p.counter] > 0).map(p => Math.max(0, Math.ceil((p.target - cnt[p.counter]) / o.counters[p.counter] - 1e-9)));
+              if (!gaps.length) continue;
+              const stops = [...new Set(gaps)].sort((x, y) => x - y).slice(0, 2);
+              for (const s of stops) {
+                const n = gaps.filter(g => g <= s).length;
+                const cost = Math.ceil(s * o.per);
+                const ratio = cost / n;
+                if (!best || ratio < best.ratio - 1e-9 || (Math.abs(ratio - best.ratio) < 1e-9 && cost < best.cost)) best = { o, attempts: s, cost, ratio };
+              }
+            }
+            if (!best) break;
+            Object.entries(best.o.counters).forEach(([c, g]) => { cnt[c] += best.attempts * g; });
+            const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6).map(p => p.a);
+            pending = pending.filter(p => !earned.includes(p.a));
+            cum += best.cost; merits += earned.length;
+            const x = best.o.x;
+            const ba = byAction[best.o.k] || (byAction[best.o.k] = { name: best.o.name, attempts: 0, cost: 0, merits: 0, per: best.o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
+            ba.attempts += best.attempts; ba.cost += best.cost; ba.merits += earned.length;
+            const last = steps[steps.length - 1];
+            if (last && last.k === best.o.k) { last.attempts += best.attempts; last.cost += best.cost; last.cum = cum; last.merits = merits; last.earned.push(...earned); }
+            else steps.push({ k: best.o.k, action: best.o.name, url: best.o.url, attempts: best.attempts, cost: best.cost, cum, merits, earned });
+          }
+          const blocked = awards.filter(a => !a.have && NERVE[a.key] && a.prog && !Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0) && Object.values(all).some(o => o.counters[NERVE[a.key].counter] > 0)).length;
+          return { steps, total: cum, merits, byAction, left: pending.length, blocked, all };
+        }
+
+        const segHTML = (f, opts) => `<div class="seg" role="group">${opts.map(([v, label]) => { const on = String(state[f] == null || state[f] === "" ? opts[0][0] : state[f]) === v; return `<button type="button" data-a="set" data-f="${f}" data-v="${v}" class="${on ? "on" : ""}" aria-pressed="${on}">${label}</button>`; }).join("")}</div>`;
+        const det = (id, summary, inner) => `<details data-d="${id}"${openDetails.has(id) ? " open" : ""}><summary>${summary}</summary>${inner}</details>`;
+
+        // ---------- Crime skills (#39) ----------
+        function skillsHTML() {
+          const ctx = lastCtx;
+          if (!ctx || !ctx.rates || !ctx.rates.sfc) return `<p class="msg">Tap Refresh to load your crime stats. Your key needs Limited access for per-crime numbers.</p>`;
+          const inv = Object.fromEntries(Object.entries(SKILL_HONOR).map(([h, c]) => [c, +h]));
+          const rows = Object.entries(CRIMES).map(([id, c]) => {
+            const x = ctx.rates[c.k] || { skill: 0 };
+            const hon = awards.find(a => a.key === "honor" + inv[id]);
+            const feeds = c.cat ? awards.filter(a => !a.have && NERVE[a.key] && NERVE[a.key].counter === c.cat).length : 0;
+            const est = hon && !hon.have && hon.nerve && hon.nerve.min != null ? hon.nerve : null;
+            const merits = feeds + (hon && !hon.have ? 1 : 0);
+            return { id: +id, c, x, hon, feeds, est, merits };
+          });
+          const sorts = {
+            merits: (a, b) => b.merits - a.merits || (b.x.skill || 0) - (a.x.skill || 0),
+            skill: (a, b) => (b.x.skill || 0) - (a.x.skill || 0) || a.id - b.id,
+            nerve: (a, b) => (a.est ? a.est.real : 1e12) - (b.est ? b.est.real : 1e12) || (b.x.skill || 0) - (a.x.skill || 0),
+          };
+          rows.sort(sorts[state.skillSort] || sorts.merits);
+          const done = rows.filter(r => r.hon && r.hon.have).length;
+          const card = r => {
+            const x = r.x, sk = Math.min(100, Number(x.skill) || 0);
+            const rate = x.rate != null ? `${Math.round(x.rate * 100)}% succeed` : x.total ? `${fmt(x.total)} of ${MIN_ATTEMPTS_FOR_RATE} attempts for a rate` : "not tried yet";
+            const honLine = !r.hon ? "" : r.hon.have ? `<div class="sk-h got">✓ ${esc(r.hon.name)} (skill 100)</div>`
+              : r.est ? `<div class="sk-h"><b>${esc(r.hon.name)}</b> at skill 100: about ${fmt(r.est.attempts)} attempts, ${short(r.est.real)} nerve, ${daysTxt(r.est.real / Math.max(1, Number(state.nerveBudget) || NERVE_PER_DAY))}</div>`
+              : `<div class="sk-h"><b>${esc(r.hon.name)}</b> at skill 100: ${x.total >= MIN_ATTEMPTS_FOR_RATE ? "no skill gain measured yet" : `needs ${MIN_ATTEMPTS_FOR_RATE} attempts to estimate`}</div>`;
+            return `<div class="sk">
+              <div class="sk-top"><b>${esc(r.c.name)}</b><span class="sk-lv">${fmt(Math.round(sk * 100) / 100)}<small>/100</small></span></div>
+              <div class="pb"><span class="bar"><i class="${sk >= 100 ? "full" : ""}" style="width:${sk}%"></i></span></div>
+              <div class="sk-sub">${r.c.cat ? esc(CAT_NAME[r.c.cat]) : "No offense category"} · ${fmt(x.total || 0)} attempts · ${rate}${x.per ? ` · ${fmt(Math.round(x.per * 10) / 10)} nerve each${x.measured ? "" : " (wiki)"}` : ""}${x.gain ? ` · +${x.gain.toFixed(3)} skill/attempt` : ""}</div>
+              ${honLine}
+              <div class="sk-f"><span>${r.feeds ? `Feeds ${r.feeds} missing ${esc(CAT_NAME[r.c.cat])} medal${r.feeds === 1 ? "" : "s"} and Total offenses` : r.c.cat ? `All ${esc(CAT_NAME[r.c.cat])} medals done` : "Counts toward no offense medals yet"}</span>
+                <a class="go" href="${CRIME_URL(r.c.route)}">Go</a></div>
+            </div>`;
+          };
+          return `<div class="plan">
+            <div class="hero"><div class="hero-main"><span class="big">${done}</span><span class="unit">/ 13</span></div>
+              <div class="hero-sub">crime skill honors earned<br>Skill levels from your personal stats</div></div>
+            <div class="pset"><div class="fld"><span>Sort</span>${segHTML("skillSort", [["merits", "Most merits"], ["nerve", "Least nerve"], ["skill", "Skill"]])}</div></div>
+            <div class="sks">${rows.map(card).join("")}</div>
+            ${det("skills-how", "How these numbers work", `<p class="msg" style="margin-top:8px">Success rate and skill gain come from your own attempts: from the last ${MIN_ATTEMPTS_FOR_RATE}+ attempts since an earlier refresh when there are enough, otherwise all-time. Nerve per attempt is what you've actually spent, or the wiki's cheapest option until you've done 5 attempts.</p>
+              <p class="msg" style="margin-top:6px">Skill gains slow down as skill rises, so the skill-100 estimates are rough and usually low. Per-crime numbers refresh every 6 hours, or when you tap Refresh.</p>`)}
+          </div>`;
+        }
+
+        // ---------- Spend merits (#12) ----------
+        function meritsHTML() {
+          const info = meritInfo();
+          if (!info) return `<p class="msg">Tap Refresh to load your merits.</p>`;
+          if (!info.has) return `<p class="msg">Your key couldn't read your merit upgrades. A Limited key, or a key with the "merits" selection, fixes this.</p>`;
+          const plan = meritPlan(info);
+          const spentAll = MERIT_UP.length * 55;
+          const srcTxt = { torn: "from Torn", corrected: "estimate, corrected by you", estimate: "estimate" }[info.src];
+          const buys = plan.buys.length ? plan.buys.map(b => `<li><div class="tl-top"><b>${esc(b.u.name)}</b><span class="day">${b.cost} merit${b.cost === 1 ? "" : "s"}</span></div>
+              <div class="tl-sub">Level ${b.from} → ${b.to} · ${meritEffect(b.u, b.to)} in total</div></li>`).join("")
+            : `<li><div class="tl-sub">${info.avail ? "Nothing affordable left for this focus. Save up for the next level." : "No unspent merits right now."}</div></li>`;
+          const groups = ["General", "Battle stats", "Combat", "Weapon mastery"];
+          const table = groups.map(g => `<h3 class="sec">${g}</h3><div class="split">${MERIT_UP.filter(u => u.grp === g).map(u => {
+              const l = info.levels[u.key] || 0;
+              return `<div class="mr"><div class="mr-top"><span class="sp-name">${esc(u.name)}${u.name === plan.main ? ' <span class="q" title="Main weapon">★</span>' : ""}</span><span class="mr-l">${l}/10</span></div>
+                <div class="pips">${Array.from({ length: 10 }, (_, i) => `<i class="${i < l ? "on" : ""}"></i>`).join("")}</div>
+                <div class="sp-sub">${l ? meritEffect(u, l) : "Not started"}${l < 10 ? ` · next level costs ${l + 1}` : " · maxed"}</div></div>`;
+            }).join("")}</div>`).join("");
+          const weapons = Object.keys(MASTERY_STAT);
+          return `<div class="plan">
+            <div class="hero"><div class="hero-main"><span class="big">${fmt(info.avail)}</span><span class="unit">unspent</span></div>
+              <div class="hero-sub">merits (${srcTxt})<br><b>${fmt(info.used)}</b> of ${fmt(spentAll)} spent on upgrades</div></div>
+            <div class="pset">
+              <label class="fld" for="tmt-mavail"><span>Unspent</span><input id="tmt-mavail" class="num" type="number" min="0" inputmode="numeric" data-f="meritAvail" value="${info.avail}"></label>
+              <div class="fld"><span>Focus</span>${segHTML("meritFocus", Object.entries(FOCUS).map(([k, f]) => [k, f.label]))}</div>
+              <label class="fld" for="tmt-mw"><span>Main weapon</span><select id="tmt-mw" data-f="mainWeapon"><option value="">Auto: ${esc(mainWeapon())}</option>${weapons.map(w => `<option value="${w}" ${state.mainWeapon === w ? "selected" : ""}>${w}</option>`).join("")}</select></label>
+            </div>
+            ${info.src !== "torn" ? `<p class="msg">Torn's API didn't return your unspent merits, so this is an estimate: awards held + merits bought − merits used. If it's off, type the number from Torn's Merits page and it stays corrected.</p>` : ""}
+            <h3 class="sec">Suggested buys, in order${plan.buys.length ? ` · ${info.avail - plan.left} merits` : ""}</h3>
+            <ol class="tl">${buys}</ol>
+            ${table}
+            ${det("merits-how", "How the suggestion works", `<p class="msg" style="margin-top:8px">Each focus gives every upgrade a value. The suggestion keeps buying the level with the most value per merit (level n costs n), so cheap early levels of useful upgrades come first.</p>
+              <p class="msg" style="margin-top:6px">Balanced and Crimes put Nerve Bar first because nerve drives crime awards. Fighting favours the four battle stat upgrades. Crime Experience only affects Crimes 1.0, so it's never suggested. Your main weapon is the type you've landed the most finishing hits with, unless you pick one.</p>`)}
+          </div>`;
+        }
+
+        function useHTML(budget) {
+          const u = lastCtx && lastCtx.nerveUse;
+          if (!u) return "";
+          const tile = (val, label, sub) => {
+            const v = val == null ? null : Math.round(val);
+            const on = v != null && v === Math.round(budget);
+            return `<div class="u${on ? " on" : ""}"><b>${v == null ? "—" : fmt(v)}</b><small>${label}</small>${sub ? `<span class="ds">${sub}</span>` : ""}
+              ${v != null && v > 0 ? `<button type="button" data-a="set" data-f="nerveBudget" data-v="${v}" ${on ? 'aria-pressed="true"' : ""}>${on ? "In use" : "Use"}</button>` : ""}</div>`;
+          };
+          const recent = u.week || u.month;
+          const recentLabel = recent ? (recent.days >= 6.5 ? "last 7 days" : `last ${recent.days < 2 ? Math.round(recent.days * 24) + " h" : Math.round(recent.days) + " days"}`) : "recent";
+          const pctRegen = Math.round(u.lifetime / NERVE_PER_DAY * 100);
+          const top = u.byCrime.slice(0, 4).map(c => `${esc(c.name)} ${fmt(c.nerve)}`).join(" · ");
+          return `<h3 class="sec">Your nerve use</h3>
+            <div class="use">
+              ${tile(u.lifetime, "per day, all time", `${fmt(u.total)} in ${fmt(u.ageDays)} days`)}
+              ${tile(recent ? recent.perDay : null, "per day, " + recentLabel, recent ? "" : "builds up from your refreshes")}
+              ${tile(NERVE_PER_DAY, "natural regen", "1 every 5 min")}
+            </div>
+            <p class="msg">You use about <b>${pctRegen}%</b> of your natural regen${pctRegen < 90 ? "; regen is lost whenever your bar is full" : ""}. Spent so far: ${top}${u.byCrime.length > 4 ? ", and more" : ""}.${u.byCrime.some(c => c.approx) ? " Busts counted at 5 nerve each." : ""} Tap <b>Use</b> to plan with that number.</p>`;
+        }
+
+        function planHTML() {
+          const plan = buildPlan();
+          if (!plan) return `<p class="msg">Tap Refresh to load your stats first.</p>`;
+          if (!plan.steps.length && !(state.skipCrimes || []).length) return `<p class="msg">No nerve-based awards left to plan.</p>`;
+          const budget = Math.max(1, Number(state.nerveBudget) || NERVE_PER_DAY);
+          const full = state.planScope !== "next";
+          const dayOf = n => Math.max(1, Math.ceil(n / budget));
+          const seg = segHTML;
+
+          // Headline + milestones
+          const totalDays = dayOf(plan.total);
+          const meritsBy = d => { let m = 0; plan.steps.forEach(s => { if (s.cum <= d * budget) m = s.merits; }); return m; };
+          const MILES = [[7, "Week 1"], [30, "Month 1"], [90, "Month 3"], [365, "Year 1"]].filter(([d]) => d < totalDays);
+          const miles = MILES.map(([d, label]) => `<div class="ms"><b>${meritsBy(d)}</b><small>${label}</small></div>`).join("") +
+            `<div class="ms all"><b>${plan.merits}</b><small>Day ${fmt(totalDays)}</small></div>`;
+
+          // Where the nerve goes
+          const acts = Object.values(plan.byAction).sort((a, b) => b.cost - a.cost);
+          const maxCost = Math.max(1, ...acts.map(a => a.cost));
+          const skipped = (state.skipCrimes || []).map(k => plan.all[k]).filter(Boolean);
+          const tog = (k, on) => `<button type="button" class="sw-b${on ? " on" : ""}" data-a="skipcrime" data-k="${esc(k)}" aria-pressed="${on}" title="${on ? "Leave out of the plan" : "Use in the plan"}">${on ? "On" : "Off"}</button>`;
+          const anyUnknown = acts.some(a => (!a.known && useRate()) || !a.measured);
+          const split = acts.map(a => `<div class="sp">
+              <div class="sp-top"><span class="sp-name">${tog(Object.keys(plan.byAction).find(k => plan.byAction[k] === a), true)}${esc(a.name)}${(!a.known && useRate()) || !a.measured ? '<span class="q" title="' + (!a.measured ? "Not tried enough yet: nerve cost is a rough guess" : "") + (!a.known && useRate() ? (!a.measured ? "; " : "") + "fewer than " + MIN_ATTEMPTS_FOR_RATE + " attempts: assumes every attempt succeeds" : "") + '">?</span>' : ""}</span>
+                <span class="sp-val"><b>${short(a.cost)}</b><span>${Math.round(a.cost / plan.total * 100)}%</span></span></div>
+              <div class="sp-bar"><i style="width:${Math.max(2, a.cost / maxCost * 100)}%"></i></div>
+              <div class="sp-sub">${fmt(a.attempts)} attempts${a.known && a.rate < 1 ? ` · ${Math.round(a.rate * 100)}% succeed` : ""} · ${a.merits} merit${a.merits === 1 ? "" : "s"}</div>
+            </div>`).join("") + skipped.map(o => `<div class="sp off"><div class="sp-top"><span class="sp-name">${tog(o.k, false)}${esc(o.name)}</span><span class="sp-val"><span>skipped</span></span></div></div>`).join("");
+
+          // The path, grouped by when you'll get there
+          const PHASES = [[7, "This week"], [30, "This month"], [90, "Months 2–3"], [365, "Rest of year 1"], [730, "Year 2"], [Infinity, "Year 3 and beyond"]];
+          const steps = full ? plan.steps : plan.steps.filter((s, i) => i === 0 || plan.steps[i - 1].merits < 25);
+          const groups = [];
+          steps.forEach(s => {
+            const day = dayOf(s.cum), label = PHASES.find(([d]) => day <= d)[1];
+            let g = groups[groups.length - 1];
+            if (!g || g.label !== label) groups.push(g = { label, steps: [], merits: 0 });
+            g.steps.push(s); g.merits += s.earned.length;
+          });
+          const path = groups.map(g => `<div class="ph"><span>${g.label}</span><span>${g.merits} merit${g.merits === 1 ? "" : "s"}</span></div>
+            <ol class="tl">${g.steps.map(s => `<li>
+              <div class="tl-top"><b>${esc(s.action)}</b><span class="tl-r"><span class="day">Day ${fmt(dayOf(s.cum))}</span>${s.url ? `<a class="go" href="${esc(s.url)}">Go</a>` : ""}</span></div>
+              <div class="tl-sub">${fmt(s.attempts)} attempts · ${fmt(s.cost)} nerve · ${short(s.cum)} total</div>
+              <div class="aw">${s.earned.map(a => `<span class="pill ${a.kind}">${esc(a.name)}</span>`).join("")}</div>
+            </li>`).join("")}</ol>`).join("");
+
+          return `<div class="plan">
+            <div class="hero">
+              <div class="hero-main"><span class="big">${fmt(totalDays)}</span><span class="unit">days</span></div>
+              <div class="hero-sub">to earn all <b>${plan.merits}</b> nerve merits<br><b>${short(plan.total)}</b> nerve at ${fmt(budget)}/day</div>
+            </div>
+            <div class="miles">${miles}</div>
+            ${useHTML(budget)}
+
+            ${det("plan-split", `Where the nerve goes${skipped.length ? ` <span class="sk-n">${skipped.length} skipped</span>` : ""}`, `<div class="split">${split}</div>
+            <p class="msg">Turn a crime Off to plan without it.${plan.blocked ? ` ${plan.blocked} award${plan.blocked === 1 ? "" : "s"} left out: only a skipped crime counts toward ${plan.blocked === 1 ? "it" : "them"}.` : ""}</p>
+            ${anyUnknown ? `<p class="msg"><span class="q">?</span> Not enough attempts yet: assumes every attempt succeeds, and for crimes you've barely tried the nerve per attempt is a rough guess. Expect more nerve.</p>` : ""}`)}
+
+            <h3 class="sec">${full ? "The path" : "Next 25 merits"}</h3>
+            <div class="path">${path}</div>
+            ${!full && steps.length < plan.steps.length ? `<button type="button" class="more" data-a="set" data-f="planScope" data-v="all">Show the full path (${plan.steps.length - steps.length} more steps)</button>` : ""}
+
+            ${det("plan-how", "How this plan works", `<p class="msg" style="margin-top:8px">Each step picks the crime that earns merits for the least nerve. One attempt counts toward its offense category, Total offenses and its own skill, so overlapping awards are earned together.</p>
+              <p class="msg" style="margin-top:6px">Nerve per attempt and success rates are your own: the cost you've actually paid, and your recent success rate once you've done ${MIN_ATTEMPTS_FOR_RATE}+ attempts since an earlier refresh. As your skill grows and a crime gets cheaper per success, the plan switches to it on the next refresh.</p>
+              <p class="msg" style="margin-top:6px">Crime skill honors (skill 100) use your measured skill gain per attempt. Gains slow at higher skill, so those steps are rough. A crime needs ${MIN_ATTEMPTS_FOR_RATE} attempts before its skill honor can be planned.</p>
+              <p class="msg" style="margin-top:6px">Natural regen is 1 nerve every 5 minutes (288/day). Raise "Nerve / day" if you use refills. Tap Go to open that crime in Torn.</p>`)}
+          </div>`;
+        }
+
+        // Crimes 1.0 awards ("Computer", "Murder", "Grand theft auto", "Drug dealing", old "Theft"/"Fraud crimes").
+        // Crimes 2.0 offenses don't count toward these, so they get the Legacy tag and no progress bar.
+        const LEGACY = new Set([
+          ...[2, 6, 24, 25, 152, 153, 154, 155, 157, 158, 159, 160, 161].map(i => "honor" + i),
+          ...[...range(54, 73), ...range(81, 88), ...range(97, 104), ...range(117, 147), ...range(152, 155), ...range(163, 173)].map(i => "medal" + i),
+        ]);
+
+        // Number words used by some awards ("Reach level Twenty Five", "Live in Torn for three years").
+        const WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, fifteen: 15, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90, hundred: 100 };
+        function wordNum(s) {
+          const m = s.toLowerCase().match(/\b(one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(one|two|three|four|five|six|seven|eight|nine|hundred))?\b/);
+          if (!m) return null;
+          if (m[2] === "hundred") return WORDS[m[1]] * 100;
+          return WORDS[m[1]] + (m[2] ? WORDS[m[2]] : 0);
+        }
+
+        // Education: subjects and course ids from Torn's course list (v2 torn/education), matched to your completed courses.
+        const EDU_ALIAS = { "ict": ["ict", "computer", "information"], "general studies": ["general"], "health & fitness": ["health", "fitness"], "sports science": ["sport"] };
+        function eduSubject(c, subj) {
+          if (!c.edu || !Array.isArray(c.prof.education_completed)) return null;
+          const want = subj.toLowerCase().trim();
+          const keys = EDU_ALIAS[want] || [want.split(/\s+/)[0]];
+          const cat = c.edu.find(x => x.name.toLowerCase() === want) || c.edu.find(x => keys.some(k => x.name.toLowerCase().includes(k)));
+          if (!cat || !cat.ids.length) return null;
+          const done = new Set(c.prof.education_completed.map(Number));
+          return { name: cat.name, total: cat.ids.length, done: cat.ids.filter(id => done.has(id)).length };
+        }
+        // Networth readings: lowest value seen each day (the medal counts days your recorded networth stayed above the line).
+        function recordNetworth(nw) {
+          if (nw == null) return;
+          const h = LS.get("tmt_nw", {}), d = new Date().toISOString().slice(0, 10);
+          h[d] = h[d] == null ? nw : Math.min(h[d], nw);
+          const keys = Object.keys(h).sort(); while (keys.length > 150) delete h[keys.shift()];
+          LS.set("tmt_nw", h);
+        }
+        function networthDaysHeld(amount) {
+          const h = LS.get("tmt_nw", {});
+          let n = 0; const d = new Date();
+          for (;;) { const k = d.toISOString().slice(0, 10); if (h[k] == null || h[k] < amount) break; n++; d.setUTCDate(d.getUTCDate() - 1); }
+          return n;
+        }
+
+        function progressFor(a, ctx) {
+          const t = (a.desc || "").toLowerCase();
+          let spec = RULES[a.key];
+          const ov = overrides[a.key];
+          if (ov === "none") return null;
+          if (ov && ctx.ps && ctx.ps[ov] != null) spec = { get: c => c.ps[ov], label: (STAT_LABELS[ov] || ov) + " (your choice)", stat: ov };
+          if (spec && spec.custom) {
+            const r = spec.custom(ctx, a);
+            if (!r || !(r.target > 0) || r.cur == null || isNaN(r.cur)) return null;
+            const cur = a.have ? Math.max(r.cur, r.target) : Number(r.cur);
+            return { cur, target: r.target, pct: Math.min(100, cur / r.target * 100), label: r.label, days: r.days };
+          }
+          const known = a.id <= KNOWN_MAX[a.kind];
+          if (!spec) {
+            if (known || LEGACY.has(a.key)) return null;
+            // Newer award not in the table: fall back to keyword rules (first match wins).
+            const target = firstNum(t);
+            if (!target) return null;
+            const r = PROGRESS_RULES.find(([re, re2]) => re.test(t) && (!re2 || re2.test(t)));
+            if (!r) return null;
+            spec = { get: r[2], label: r[3] + " (best guess)" };
+          }
+          let target = typeof spec.target === "function" ? spec.target(a, ctx) : spec.target;
+          if (!target) target = firstNum(t) || wordNum(t);
+          if (!target || target <= 0) return null;
+          let cur = spec.get(ctx, a);
+          if (cur == null || isNaN(cur)) return null;
+          cur = Number(cur);
+          if (a.have) cur = Math.max(cur, target);
+          return { cur, target, pct: Math.min(100, cur / target * 100), label: spec.label, stat: spec.stat };
+        }
+
+        // ---------- Guides + #4 tags ----------
+        const GUIDES = [
+          [/travel|fly|flight|abroad|visit|countr|mexico|canada|cayman|hawaii|kingdom|argentina|switzerland|japan|china|emirates|africa/, "Travel", ["Fly from the Travel Agency (City → Travel Agency). Each trip abroad counts.", "Buy items abroad and sell them back in Torn to pay for the trips.", "Shorter routes (Mexico, Cayman Islands, Canada) give the most flights per day."]],
+          [/hunt/, "Hunting", ["Hunting is done in South Africa. Fly there and use the hunting option while abroad."]],
+          [/plushie|flower|museum/, "Collecting", ["Plushies and flowers are bought abroad, or from the Item Market and bazaars.", "Complete sets can be exchanged at the Museum for points."]],
+          [/bust|jail/, "Jail", ["Open the Jail list and use Bust on players. Each attempt costs nerve.", "Lower-level players with shorter sentences are easier to bust."]],
+          [/revive/, "Revives", ["Revive players from the Hospital list. You need the ability to revive first."]],
+          [/bount/, "Bounties", ["Open the Bounties page, pick a target you can beat, and hospitalize them to collect."]],
+          [/organi[sz]ed crime|faction crime|\boc\b/, "Organized crimes", ["Organized crimes are faction crimes. You need to be in a faction that runs them.", "Join an open slot in an organized crime from your faction's Crimes tab, then wait for the planning timer to finish.", "Ask your faction leaders which crimes are planned. Some roles need a minimum success chance."]],
+          [/crime|criminal|offen[cs]e|theft|fraud|counterfeit|vandal|cybercrime|illicit|shoplift|pickpocket|burglar|graffiti|scam|forger|arson|crack|extortion|search for cash|bootleg|hustl|disposal|skimm/, "Crimes", ["Commit crimes from the Crimes page. Crimes use nerve, which refills about 1 every 5 minutes.", "Only successful attempts count as offenses. Cheapest per category: Search for Cash 2 nerve (Theft), Graffiti 3 (Vandalism), Bootlegging Copy DVDs 2 (Counterfeiting), Hustling games 2 (Fraud), Disposal Abandon 6 (Illicit Services), Cracking 5 (Cybercrime).", "Repeating one crime levels up its skill and raises your success rate."]],
+          [/drug|xanax|cannabis|ecstasy|ketamine|lsd|opium|shroom|pcp|vicodin|overdose|rehab/, "Drugs", ["Buy the drug on the Item Market or from bazaars and use it from your inventory.", "Watch drug cooldowns and overdose risk before using several in a row."]],
+          [/attack|defeat|\bwin|hospitali|\bmug|leave|\bkill|\bhit|damage|stalemate|assist|escape|defend|finishing|weapon|critical|streak|chain/, "Combat", ["Attack players from their profile. Spend energy on fights you can win, such as inactive or lower-level players.", "Weapon-type awards count the finishing hit, so equip the matching weapon for the final blow."]],
+          [/level/, "Levelling", ["Level comes from experience, mostly earned by winning attacks.", "Leaving opponents (instead of mugging or hospitalizing) gives the most experience."]],
+          [/race|racing|raceway|kart/, "Racing", ["Race at the Raceway (City → Raceway). You need a car, and better parts help you win."]],
+          [/educat|course|graduat/, "Education", ["Enroll in courses at Education. Keep one running at all times."]],
+          [/gym|strength|speed|defen[cs]e|dexterity|battle stat|train/, "Gym", ["Train at the Gym using energy. Better gyms make each train worth more."]],
+          [/job|company|director|employee|working stat|manual|intelligence|endurance/, "Jobs", ["Work in a city job or a player company. Job points are earned daily."]],
+          [/donat|subscri/, "Donator", ["Donator status comes from Donator Packs, which can be bought on the Item Market."]],
+          [/networth|net worth|money|cash|bank|invest|stock|dividend|\$/, "Money", ["Grow your money through trading, crimes, travel profits and the stock market.", "The City Bank pays interest on money locked in for a fixed term."]],
+          [/casino|slots|roulette|poker|blackjack|lottery|spin|bookie|high-low|russian/, "Casino", ["Play at the Casino (City → Casino). Most games use casino tokens, which refill daily."]],
+          [/faction|respect|war|territor|organi[sz]ed/, "Faction", ["Join an active faction. Respect comes from attacks during chains and wars."]],
+          [/mission|duke/, "Missions", ["Missions come from Duke and other contacts. Check the Missions page regularly."]],
+          [/book|read/, "Books", ["Buy books on the Item Market or from bazaars and read them from your inventory."]],
+          [/candy|alcohol|booze|beer|energy drink|refill|medical|blood|item|find|dump|trash|search/, "Items", ["Use the item type from your inventory. Common items are cheap on the Item Market.", "Finding items: search the City map and the Dump."]],
+          [/bazaar|trade|market|sell|buy|auction|point/, "Trading", ["Open a bazaar, trade with players, or use the Item Market and Points Market."]],
+          [/property|house|estate|island|mansion/, "Property", ["Buy or upgrade property from the Estate Agents."]],
+          [/refer|friend|recruit/, "Referrals", ["Referral awards come from inviting new players with your referral link."]],
+          [/day|days|year|age|logged|login|activity|streak|week|month/, "Time", ["Time-based award. Keep logging in and it comes with account age or activity."]],
+        ];
+        const guideFor = a => { const t = (a.name + " " + a.desc).toLowerCase(); const h = GUIDES.find(([re]) => re.test(t)); return h ? { area: h[1], tips: h[2] } : { area: "General", tips: ["Follow the requirement above. The wiki page has exact conditions."] }; };
+        const isLimited = a => a.rarity === "Limited" || a.circ === 0;
+        const isDefaultBar = a => /default honor bar available to everyone/i.test(a.desc);
+        const EVENT_RE = /competition|elimination|dog tag|torn of the dead|mr & ms|endurance challenge|easter egg|login on|halloween|christmas|valentine|new year|november 15|in memory of|rollback|community event|wheel of|who knows/;
+
+        const TAGS = {
+          passive: { label: "Passive", tip: "Comes with time. Just keep playing." },
+          grind: { label: "Grind", tip: "Repeat an action until you hit the number." },
+          money: { label: "Money", tip: "Mostly a matter of spending, buying or holding money." },
+          event: { label: "Event", tip: "Only during a yearly event or competition, or no longer available." },
+          legacy: { label: "Legacy", tip: "Old Crimes 1.0 award. Your Crimes 2.0 crimes don't count toward it." },
+        };
+        function tagFor(a) {
+          const t = (a.name + " " + a.desc).toLowerCase();
+          if (LEGACY.has(a.key)) return "legacy";
+          if (isLimited(a) || EVENT_RE.test(t)) return "event";
+          if (/net ?worth|donator|purchas|token shop|points building|invest|bank|stock market|own an? |own all|own every|own at least|lease|church|\$/.test(t) && !/abroad|bounty|mug|scam|bet|hustl|single hit/.test(t)) return "money";
+          if (/\byears?\b|serve \d|days in (a |the )?faction|married|live in torn|activity on torn|online every day|education|course|classes/.test(t) || a.cat === "Commitment") return "passive";
+          return "grind";
+        }
+        const unobtainable = a => !a.have && (a.tag === "event" || a.tag === "legacy");
+
+        // ---------- #2 Ease score (0–100, higher = easier for you) ----------
+        // Default: 60% your progress + 40% how common it is (share of most-held award) when progress is known;
+        // otherwise 75% of the commonness score. Money awards −10, event awards 0. All three numbers are adjustable.
+        const clampN = (v, lo, hi, d) => { const n = Number(v); return isNaN(n) || v === "" ? d : Math.max(lo, Math.min(hi, n)); };
+        function easeFor(a) {
+          if (unobtainable(a)) return 0;
+          const wp = clampN(state.wProg, 0, 100, 60) / 100;
+          let s = a.prog ? wp * a.prog.pct + (1 - wp) * a.share : clampN(state.wUnk, 0, 100, 75) / 100 * a.share;
+          if (a.tag === "money") s -= clampN(state.moneyPen, 0, 100, 10);
+          return Math.max(0, Math.min(100, Math.round(s)));
+        }
+
+        // ---------- Award-specific tips ----------
+        // Standard one-way flight minutes (Travel 2.0), same table as the Travel planner.
+        const FLIGHT = [["mexico", "Mexico", 25], ["cayman", "the Cayman Islands", 33], ["canada", "Canada", 39], ["hawaii", "Hawaii", 127], ["united kingdom", "the UK", 151],
+          ["argentina", "Argentina", 158], ["switzerland", "Switzerland", 166], ["japan", "Japan", 213], ["china", "China", 229], ["emirates", "the UAE", 257], ["south africa", "South Africa", 281]];
+        const hm = min => min < 60 ? Math.round(min) + " min" : Math.floor(min / 60) + " h" + (Math.round(min % 60) ? " " + Math.round(min % 60) + " min" : "");
+        const WEAPON_MASTERY = { "heavy artillery": "Heavy Artillery", "machine gun": "Machine Gun", rifle: "Rifle", smg: "SMG", shotgun: "Shotgun", pistol: "Pistol", clubbing: "Club", piercing: "Piercing", slashing: "Slashing", mechanical: "Mechanical", temporary: "Temporary" };
+        const NO_PACE = /level|skill|networth|streak|single|best|days|years|awards|in a row|at once/i;
+
+        function specificTips(a, ctx) {
+          const t = (a.desc || "").toLowerCase(), p = a.prog, out = [];
+          const left = p && !a.have ? Math.max(0, Math.ceil(p.target - p.cur)) : null;
+          let m;
+          if ((m = t.match(/travel to (?:the )?(.+?) [\d,]+ times/))) {
+            const f = FLIGHT.find(([k]) => m[1].includes(k));
+            if (f) out.push(`A standard flight to ${f[1]} takes about ${hm(f[2])} each way.${left ? ` ${fmt(left)} more trips is about ${fmt(Math.round(left * f[2] * 2 / 60))} hours in the air. An Airstrip cuts that by 30%, a Business Class ticket by 70%.` : ""}`);
+            out.push("A trip counts once you land there. The Travel planner userscript picks items that pay for the flight.");
+          } else if (/^travel [\d,]+ times/.test(t)) {
+            out.push(`Mexico is the quickest trip: about ${hm(50)} there and back on a standard ticket.${left ? ` ${fmt(left)} more trips is about ${fmt(Math.round(left * 50 / 60))} hours of flying.` : ""}`);
+          } else if (/import [\d,]+ items from abroad/.test(t)) {
+            out.push(`You can bring back 10 items per trip on a standard ticket, more with suitcases, perks or other ticket types.${left ? ` ${fmt(left)} more items is about ${fmt(Math.ceil(left / 10))} trips at 10 per trip.` : ""}`);
+          }
+          if (/finishing hits with/.test(t)) {
+            const w = Object.keys(WEAPON_MASTERY).find(k => t.includes(k)) || (/\bclub/.test(t) ? "clubbing" : null);
+            out.push("Only the hit that ends a fight counts. Fight weak targets with this weapon type equipped, or switch to it for the last hit.");
+            if (w) out.push(`${WEAPON_MASTERY[w]} Mastery merits add 1% damage and 0.2 accuracy per level for this weapon type.`);
+          }
+          if (/^use [\d,]+ (cannabis|ecstasy|ketamine|lsd|opium|shrooms|speed|pcp|xanax|vicodin)/.test(t)) {
+            out.push("Each dose starts a drug cooldown, so this takes days rather than minutes. Buy them on the Item Market and watch your overdose risk.");
+          }
+          if (/refill your (energy|nerve) bar|refill your casino tokens/.test(t) && left) out.push(`This refill can be bought once a day, so ${fmt(left)} more takes at least ${fmt(left)} days.`);
+          if (/find [\d,]+ items in the city/.test(t)) out.push("Awareness merits raise items found in the city by 20% per level.");
+          if (/bust [\d,]+ people/.test(t)) out.push("Each bust attempt costs 5 nerve (faction upgrades can lower this). Players with short sentences are easier to bust.");
+          if ((m = t.match(/classes in (.+)$/)) && ctx) {
+            const e = eduSubject(ctx, m[1]);
+            if (e) out.push(`You've finished ${e.done} of the ${e.total} ${e.name} courses. Only one course runs at a time, and Education Length merits cut course time by 2% per level.`);
+          }
+          if (/personal perks/.test(t) || (p && /perks/i.test(p.label))) out.push(`Perks come from your job, property, stocks, merits, education, enhancers, company, faction and books.${ctx && ctx.perksCount != null ? ` You have ${ctx.perksCount}.` : ""}`);
+          if (p && p.days) out.push("This script reads your networth each day you open it, so the day count only covers days it has seen. Open it daily to keep the count going.");
+          if (/total awards/.test(t)) out.push("Every honor and medal counts. Sort by ease score to find quick ones.");
+          const n = a.nerve;
+          if (n && n.min != null) {
+            if (n.skill) {
+              const x = n.rateInfo;
+              out.push(`Skill rises only from attempts at ${x.name}. You're at skill ${fmt(x.skill)}, gaining about ${(x.gain || 0).toFixed(3)} per attempt (${x.gainSrc}). At that pace it's about ${fmt(n.attempts)} more attempts, ${fmt(n.real)} nerve. Gains usually slow down at higher skill, so treat this as a rough guide.`);
+              out.push("Crime Progression merits add 1% crime experience and skill gain per level.");
+            } else if (NERVE[a.key] && CAT_NAME[NERVE[a.key].counter]) {
+              out.push(`Only successful attempts count. Your cheapest ${CAT_NAME[NERVE[a.key].counter]} crime right now is ${n.realVia} at about ${fmt(Math.round(n.per * 10) / 10)} nerve per attempt.`);
+            }
+          }
+          // Pace: from this script's daily readings, or your all-time average for running counts.
+          if (left && p && !p.days && a.tag === "grind" && !NO_PACE.test(p.label + " " + a.desc)) {
+            const mv = a.moved;
+            if (mv && mv.week > 0 && mv.span >= 1) out.push(`At your pace over the last ${mv.span} day${mv.span === 1 ? "" : "s"} (${fmt(Math.round(mv.week / mv.span * 10) / 10)} a day), about ${daysTxt(left / (mv.week / mv.span))} to go.`);
+            else if (ctx && p.stat && p.cur > 0 && Number(ctx.prof.age) > 30) { const r = p.cur / Number(ctx.prof.age); if (r > 0) out.push(`At your all-time average (${fmt(Math.round(r * 100) / 100)} a day), about ${daysTxt(left / r)} to go.`); }
+          }
+          if (left && p && /days in|days$/i.test(p.label) && a.tag === "passive") out.push(`At one a day that's ${fmt(left)} days: around ${new Date(Date.now() + left * 864e5).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}.`);
+          return out;
+        }
+
+        // ---------- Progress over time (#33) ----------
+        // The first refresh of each day is that day's starting point; 8 days are kept on this device.
+        const dayKey = (d = new Date()) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+        let progSnaps = LS.get("tmt_prog_snaps", {});
+        function recordProgress() {
+          const today = dayKey(), cur = {};
+          awards.forEach(a => { if (a.prog && !a.have) cur[a.key] = Math.round(a.prog.cur * 100) / 100; });
+          const snap = progSnaps[today] || (progSnaps[today] = {});
+          Object.keys(cur).forEach(k => { if (!(k in snap)) snap[k] = cur[k]; });
+          const days = Object.keys(progSnaps).sort();
+          while (days.length > 8) delete progSnaps[days.shift()];
+          LS.set("tmt_prog_snaps", progSnaps);
+          awards.forEach(a => { a.moved = progDelta(a); });
+        }
+        function progDelta(a) {
+          if (!a.prog || a.have) return null;
+          const today = dayKey(), days = Object.keys(progSnaps).sort();
+          const base = progSnaps[today] && progSnaps[today][a.key];
+          const old = days.find(d => d !== today && progSnaps[d][a.key] != null);
+          const span = old ? Math.max(1, Math.round((new Date(today) - new Date(old)) / 864e5)) : 0;
+          return { today: base != null ? Math.max(0, a.prog.cur - base) : 0, week: old ? Math.max(0, a.prog.cur - progSnaps[old][a.key]) : 0, span };
+        }
+        const movedTxt = mv => !mv ? "" : mv.today > 0 ? `+${short(Math.round(mv.today * 100) / 100)} today` : mv.week > 0 ? `+${short(Math.round(mv.week * 100) / 100)} in ${mv.span} day${mv.span === 1 ? "" : "s"}` : "";
+        const movedKey = a => a.moved ? (a.moved.today > 0 ? 2e9 + a.moved.today / a.prog.target : a.moved.week > 0 ? a.moved.week / a.prog.target : -1) : -1;
+
+        // ---------- Merits: upgrades and where to spend (#12) ----------
+        // Each upgrade has 10 levels; level n costs n merits (55 to max one). Effects from the Torn wiki.
+        const MERIT_UP = [
+          ["Nerve Bar", "General", 1, " max nerve"], ["Critical Hit Rate", "Combat", 0.5, "% critical hit rate"], ["Life Points", "Combat", 5, "% max life"],
+          ["Brawn", "Battle stats", 3, "% strength"], ["Protection", "Battle stats", 3, "% defense"], ["Sharpness", "Battle stats", 3, "% speed"], ["Evasion", "Battle stats", 3, "% dexterity"],
+          ["Crime Progression", "General", 1, "% crime exp and skill gain"], ["Education Length", "General", -2, "% course time"], ["Bank Interest", "General", 5, "% bank interest"],
+          ["Awareness", "General", 20, "% city finds"], ["Employee Effectiveness", "General", 1, " effectiveness"], ["Addiction Mitigation", "General", -2, "% addiction effects"],
+          ["Stealth", "Combat", 0.2, " stealth"], ["Hospitalizing", "Combat", 5, "% hospital time"], ["Masterful Looting", "Combat", 5, "% mug money"],
+          ["Crime Experience", "General", 3, "% Crimes 1.0 exp"],
+          ...["Heavy Artillery", "Machine Gun", "Rifle", "SMG", "Shotgun", "Pistol", "Club", "Piercing", "Slashing", "Mechanical", "Temporary"].map(w => [w + " Mastery", "Weapon mastery", null, ""]),
+        ].map(([name, grp, per, unit]) => ({ name, grp, per, unit, key: name.toLowerCase().replace(/[^a-z0-9]/g, "") }));
+        const MASTERY_STAT = { "Heavy Artillery": "heahits", "Machine Gun": "machits", Rifle: "rifhits", SMG: "smghits", Shotgun: "shohits", Pistol: "pishits", Club: "axehits", Piercing: "piehits", Slashing: "slahits", Mechanical: "chahits", Temporary: "grehits" };
+        const meritEffect = (u, lvl) => u.per == null ? `+${lvl}% damage, +${Math.round(lvl * 2) / 10} accuracy` : `${u.per > 0 ? "+" : "−"}${Math.round(Math.abs(u.per) * lvl * 10) / 10}${u.unit}`;
+        // How much each focus values a level of each upgrade (higher = buy sooner). "main" = your main weapon's mastery.
+        const FOCUS = {
+          balanced: { label: "Balanced", w: { "Nerve Bar": 10, "Critical Hit Rate": 8, Brawn: 7, Protection: 7, Sharpness: 7, Evasion: 7, "Life Points": 6, "Crime Progression": 5, "Education Length": 5, "Bank Interest": 5, main: 4, Stealth: 2, Hospitalizing: 2, "Masterful Looting": 2, Awareness: 2, "Addiction Mitigation": 2, "Employee Effectiveness": 1, other: 0.5 } },
+          fight: { label: "Fight", w: { Brawn: 10, Protection: 10, Sharpness: 10, Evasion: 10, "Critical Hit Rate": 9, "Life Points": 8, main: 7, "Nerve Bar": 5, Hospitalizing: 4, "Masterful Looting": 4, Stealth: 3, "Addiction Mitigation": 3, "Education Length": 2, "Bank Interest": 2, "Crime Progression": 2, Awareness: 1, "Employee Effectiveness": 1, other: 1 } },
+          crime: { label: "Crimes", w: { "Nerve Bar": 10, "Crime Progression": 9, "Education Length": 4, Awareness: 4, "Bank Interest": 3, Brawn: 3, Protection: 3, Sharpness: 3, Evasion: 3, "Critical Hit Rate": 3, "Life Points": 2, main: 2, Stealth: 1, Hospitalizing: 1, "Masterful Looting": 1, "Addiction Mitigation": 1, "Employee Effectiveness": 1, other: 0.3 } },
+          money: { label: "Money", w: { "Bank Interest": 10, "Nerve Bar": 7, "Education Length": 6, "Employee Effectiveness": 5, "Masterful Looting": 5, "Crime Progression": 4, Awareness: 3, Brawn: 3, Protection: 3, Sharpness: 3, Evasion: 3, "Critical Hit Rate": 3, "Life Points": 2, main: 2, Stealth: 1, Hospitalizing: 1, "Addiction Mitigation": 1, other: 0.3 } },
+        };
+
+        // Upgrade levels from the v1 merits selection; unspent merits from v2 if Torn returns them,
+        // otherwise estimated as awards held + merits bought − merits used (you can correct it).
+        async function loadMerits(u) {
+          const levels = {};
+          let has = false, avail = null;
+          const take = (name, lvl) => { const k = String(name).toLowerCase().replace(/[^a-z0-9]/g, ""); if (k && !isNaN(lvl)) { levels[k] = Number(lvl); has = true; } };
+          if (u.merits && typeof u.merits === "object" && !Array.isArray(u.merits)) Object.entries(u.merits).forEach(([k, v]) => { if (typeof v === "number") take(k, v); });
+          const off = LS.get("tmt_v2merits_off", 0);
+          if (Date.now() - off > 7 * 864e5) try {
+            const d = await api("v2/user/merits");
+            const m = d.merits || d;
+            const pick = o => { if (!o || typeof o !== "object") return null; for (const [k, v] of Object.entries(o)) if (/^(available|unspent|unused|remaining|free)$/i.test(k) && typeof v === "number") return v; return null; };
+            avail = pick(m) != null ? pick(m) : pick(m.points) != null ? pick(m.points) : pick(m.merits);
+            const ups = Array.isArray(m.upgrades) ? m.upgrades : Array.isArray(m) ? m : null;
+            if (ups) ups.forEach(x => { if (x && x.name != null && (x.level != null || x.value != null)) take(x.name, x.level != null ? x.level : x.value); });
+            else if (m.upgrades && typeof m.upgrades === "object") Object.entries(m.upgrades).forEach(([k, v]) => { if (typeof v === "number") take(k, v); });
+          } catch (e) { if (e.code === 4 || e.code === 16 || e.code === 22 || e.code === 23) LS.set("tmt_v2merits_off", Date.now()); }
+          const used = Object.values(levels).reduce((n, l) => n + l * (l + 1) / 2, 0);
+          return { levels, has, apiAvail: avail, used };
+        }
+        function meritInfo() {
+          const m = lastCtx && lastCtx.merits; if (!m) return null;
+          const earned = awards.filter(a => a.have).length + (Number(lastCtx.ps && lastCtx.ps.meritsbought) || 0);
+          const est = earned - m.used, fix = LS.get("tmt_merit_fix", null);
+          let avail = Math.max(0, est), src = "estimate";
+          if (m.apiAvail != null) { avail = m.apiAvail; src = "torn"; }
+          else if (fix && typeof fix.offset === "number") { avail = Math.max(0, est + fix.offset); src = "corrected"; }
+          return { levels: m.levels, has: m.has, used: m.used, earned, est, avail, src };
+        }
+        function mainWeapon() {
+          if (state.mainWeapon && MASTERY_STAT[state.mainWeapon]) return state.mainWeapon;
+          const ps0 = (lastCtx && lastCtx.ps) || {};
+          return Object.keys(MASTERY_STAT).sort((x, y) => (Number(ps0[MASTERY_STAT[y]]) || 0) - (Number(ps0[MASTERY_STAT[x]]) || 0))[0];
+        }
+        // Greedy: buy the next level with the most value per merit until the merits run out.
+        function meritPlan(info) {
+          const f = FOCUS[state.meritFocus] || FOCUS.balanced, main = mainWeapon() + " Mastery";
+          const lv = {}; MERIT_UP.forEach(u => { lv[u.key] = info.levels[u.key] || 0; });
+          const wOf = u => u.grp === "Weapon mastery" ? (u.name === main ? f.w.main : f.w.other) : (f.w[u.name] || 0);
+          let left = info.avail; const buys = {};
+          for (let guard = 0; guard < 400; guard++) {
+            let best = null;
+            MERIT_UP.forEach(u => {
+              const l = lv[u.key], cost = l + 1, w = wOf(u);
+              if (l >= 10 || cost > left || w <= 0) return;
+              const r = w / cost;
+              if (!best || r > best.r + 1e-9 || (Math.abs(r - best.r) < 1e-9 && cost < best.cost)) best = { u, cost, r };
+            });
+            if (!best) break;
+            const b = buys[best.u.key] || (buys[best.u.key] = { u: best.u, from: lv[best.u.key], to: lv[best.u.key], cost: 0, order: Object.keys(buys).length });
+            b.to++; b.cost += best.cost; lv[best.u.key]++; left -= best.cost;
+          }
+          return { buys: Object.values(buys).sort((a, b) => a.order - b.order), left, main };
+        }
+
+        // ---------- Nerve-full reminder (#55) ----------
+        // Checks your nerve bar at most every 5 minutes (and not before it could be full), on any Torn page.
+        function nerveBanner() {
+          let el = null;
+          const hide = () => { if (el) { el.remove(); el = null; } };
+          const draw = s => {
+            // No crimes while flying or abroad, so no reminder there (Torn marks the page body when you are).
+            const away = () => { const d = (document.body && document.body.dataset) || {}; return d.traveling === "true" || d.abroad === "true" || !!document.querySelector(".content-wrapper.travelling"); };
+            if (!state.nerveBanner || !s.full || s.dismissed || overlay || away() || (s.busy && (!s.until || Date.now() < s.until)) || /sid=crimes/.test(location.href)) return hide();
+            const next = LS.get("tmt_next", null);
+            if (!el) {
+              el = document.createElement("div"); el.id = "tmt-nb"; el.setAttribute("role", "status");
+              el.addEventListener("click", e => {
+                const b = e.target.closest("[data-nb]"); if (!b) return;
+                if (b.dataset.nb === "x") { const st = LS.get("tmt_nb", {}); st.dismissed = true; LS.set("tmt_nb", st); hide(); }
+                else if (b.dataset.nb === "plan") { e.preventDefault(); state.status = "plan"; saveFilters(); hide(); btn.click(); }
+              });
+              HUB.stack().appendChild(el);
+            }
+            el.innerHTML = `<span class="nb-t">⚡ Nerve full${s.max ? ` (${fmt(s.cur)}/${fmt(s.max)})` : ""}. Regen is being wasted.</span>
+              ${next && next.url ? `<a class="nb-b" href="${esc(next.url)}">${esc(next.name)}</a>` : `<a class="nb-b" href="#" data-nb="plan">Nerve plan</a>`}
+              <button type="button" class="nb-x" data-nb="x" aria-label="Dismiss">✕</button>`;
+          };
+          const tick = async () => {
+            if (!state.nerveBanner || !getKey()) return hide();
+            const s = LS.get("tmt_nb", { next: 0 });
+            if (Date.now() >= (s.next || 0)) {
+              s.next = Date.now() + 3e5; LS.set("tmt_nb", s); // claim this check so other open tabs skip it
+              try {
+                const d = await api("user/?selections=bars,basic");
+                const n = d.nerve || {}, stt = d.status || {};
+                // Hospital, jail, flying or abroad: no crimes, so no reminder until that ends.
+                const busy = /hospital|jail|travel|abroad|federal/i.test(String(stt.state || ""));
+                const until = busy && Number(stt.until) > 0 ? Number(stt.until) * 1000 : 0;
+                const full = Number(n.maximum) > 0 && Number(n.current) >= Number(n.maximum);
+                if (!full) s.dismissed = false;
+                // While nerve is full, look again sooner: to catch you landing in hospital or jail, or getting out.
+                const wait = !full ? Math.max(3e5, (Number(n.fulltime) || 0) * 1000) : busy && until ? Math.min(3e5, Math.max(3e4, until + 5000 - Date.now())) : 12e4;
+                Object.assign(s, { full, busy, until, cur: Number(n.current) || 0, max: Number(n.maximum) || 0, t: Date.now(), next: Date.now() + wait });
+              } catch (e) { s.next = Date.now() + 9e5; }
+              LS.set("tmt_nb", s);
+            }
+            draw(s);
+          };
+          tick();
+          setInterval(tick, 6e4);
+          // The combined script's Settings has the same switch.
+          window.addEventListener("tah-nerve-banner", e => { state.nerveBanner = !!e.detail; saveFilters(); const st = LS.get("tmt_nb", {}); st.next = 0; st.dismissed = false; LS.set("tmt_nb", st); tick(); });
+          window.addEventListener("storage", e => { if (e.key === "tmt_nb") draw(LS.get("tmt_nb", {})); });
+        }
+
+        // ---------- State ----------
+        let awards = [], player = null, loading = false, popInfo = { n: 0, src: "" };
+        const SAVED = ["status", "kind", "tag", "sort", "hideLimited", "customPop", "nerveMode", "nerveBudget", "planScope", "wProg", "wUnk", "moneyPen", "nerveBanner", "meritFocus", "mainWeapon", "showFilters", "skillSort", "lastView", "skipCrimes"];
+        const state = Object.assign({ status: "missing", kind: "all", tag: "all", sort: "ease", hideLimited: true, q: "", customPop: 0, nerveMode: "rate", nerveBudget: 288, planScope: "all",
+          wProg: 60, wUnk: 75, moneyPen: 10, nerveBanner: true, meritFocus: "balanced", mainWeapon: "", showFilters: false, skillSort: "merits", skipCrimes: [] }, LS.get("tmt_filters", {}));
+        state.q = "";
+        if (state.status === "settings") state.status = "plan";
+        let prevStatus = "plan";
+        const openDetails = new Set();
+        const PLANNERS = ["plan", "skills", "merits"];
+        const VIEWS = [["missing", "Missing"], ["close", "Almost done (75%+)"], ["goals", "Goals"], ["moving", "Moving lately"], ["recent", "Recently earned"], ["have", "Have"], ["all", "All"]];
+        const TABS = [["awards", "Awards"], ["plan", "Nerve plan"], ["skills", "Crime skills"], ["merits", "Merits"]];
+        const SORTS = [["ease", "Ease score"], ["progress", "Your progress"], ["nerve", "Least nerve to finish"], ["moved", "Recent progress"], ["holders", "Most holders"], ["name", "Name"]];
+        const expanded = new Set(LS.get("tmt_expanded", []));
+        const goals = new Set(LS.get("tmt_goals", []));
+        let msg = { text: "", err: false };
+        const saveFilters = () => LS.set("tmt_filters", Object.fromEntries(SAVED.map(k => [k, state[k]])));
+        const saveExpanded = () => LS.set("tmt_expanded", [...expanded].slice(-1000));
+        const saveGoals = () => LS.set("tmt_goals", [...goals]);
+
+        // ---------- #3 Player population ----------
+        // Tries Torn's stats selection for a total-player figure (cached 24 h); falls back to the
+        // most-held award's holder count. A number you enter in the panel overrides both.
+        async function loadPopulation(force) {
+          let p = LS.get("tmt_pop", null);
+          if (!force && p && Date.now() - p.ts < 864e5) return p;
+          p = { ts: Date.now(), n: 0 };
+          try {
+            const d = await api("torn/?selections=stats");
+            const s = d.stats || d;
+            const key = Object.keys(s).find(k => /^(users_?total|total_?users|users)$/i.test(k));
+            if (key && Number(s[key]) > 0) p = { ts: Date.now(), n: Number(s[key]), field: key };
+          } catch (e) { /* not available: use fallback */ }
+          LS.set("tmt_pop", p);
+          return p;
+        }
+        function applyPopulation(stored) {
+          const maxCirc = Math.max(1, ...awards.map(a => a.circ));
+          if (state.customPop > 0) popInfo = { n: state.customPop, src: "your number" };
+          else if (stored && stored.n > maxCirc) popInfo = { n: stored.n, src: "Torn's total player count (includes inactive accounts)" };
+          else popInfo = { n: maxCirc, src: "estimate: holders of the most common award" };
+          awards.forEach(a => { a.share = a.circ / maxCirc * 100; a.pctPlayers = a.circ / popInfo.n * 100; a.ease = easeFor(a); });
+        }
+
+        // ---------- Debug export: real data for improving the progress matching ----------
+        // Copies award wording, your raw stat names/values and what the script matched. Never includes your API key.
+        let lastCtx = null;
+        async function copyDebug() {
+          setMsg("Gathering debug data (1 extra API call)…"); renderMsg();
+          let v2stats = null;
+          try { v2stats = await api("v2/user/personalstats?cat=all"); } catch (e) { v2stats = { error: e.message }; }
+          const prof = lastCtx ? lastCtx.prof : {};
+          const data = {
+            script: "Torn Merit Tracker " + VERSION,
+            created: new Date().toISOString(),
+            profile: { level: prof.level, age: prof.age, rank: prof.rank, faction_days: prof.faction && prof.faction.days_in_faction, awards: prof.awards,
+              married_days: prof.married && prof.married.duration, education_completed: Array.isArray(prof.education_completed) ? prof.education_completed.length : null },
+            personalstats_v1: lastCtx ? lastCtx.ps : null,
+            personalstats_v2: v2stats,
+            awards: awards.map(a => ({ k: a.kind[0], id: a.id, name: a.name, desc: a.desc, cat: a.cat, rarity: a.rarity, circ: a.circ, have: a.have ? 1 : 0, tag: a.tag,
+              match: a.prog ? [a.prog.label, Math.round(a.prog.cur * 100) / 100, a.prog.target] : null })),
+          };
+          const json = JSON.stringify(data);
+          let ok = false;
+          try { await navigator.clipboard.writeText(json); ok = true; }
+          catch (e) {
+            const ta = document.createElement("textarea"); ta.value = json; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+            document.body.appendChild(ta); ta.select(); try { ok = document.execCommand("copy"); } catch (e2) {} ta.remove();
+          }
+          setMsg(ok ? `Copied debug data (${Math.round(json.length / 1024)} KB). Paste it into your chat with Claude.` : "Couldn't copy to the clipboard.", !ok);
+          renderMsg();
+        }
+
+        // ---------- Load ----------
+        // Honor categories: v2 honors carry a type title that the v1 list doesn't (cached with the catalog).
+        async function honorTypes() {
+          try {
+            const d = await api("v2/torn/honors");
+            const out = {};
+            toList(d.honors).forEach(h => { const t = h.type; const title = t && typeof t === "object" ? (t.title || t.name) : (typeof t === "string" && isNaN(t) ? t : null); if (title) out[h.id] = title; });
+            return out;
+          } catch (e) { return {}; }
+        }
+        async function eduList() {
+          let c = LS.get("tmt_edu", null);
+          if (c && Date.now() - c.ts < 7 * 864e5) return c.list;
+          try {
+            const d = await api("v2/torn/education");
+            const list = toList(d.education).map(x => ({ name: String(x.name || ""), ids: toList(x.courses).map(k => +k.id) })).filter(x => x.name && x.ids.length);
+            if (list.length) LS.set("tmt_edu", { ts: Date.now(), list });
+            return list;
+          } catch (e) { return c ? c.list : null; }
+        }
+        const PERK_LISTS = ["job_perks", "property_perks", "stock_perks", "merit_perks", "education_perks", "enhancer_perks", "company_perks", "faction_perks", "book_perks"];
+
+        async function loadAll(force) {
+          if (loading) return;
+          loading = true; setMsg("Loading…"); renderAll();
+          try {
+            let catalog = LS.get("tmt_catalog", null);
+            if (force || !catalog || Date.now() - catalog.ts > 864e5 || !catalog.htypes) {
+              const t = await api("torn/?selections=honors,medals");
+              catalog = { ts: Date.now(), honors: t.honors, medals: t.medals, htypes: await honorTypes() };
+              LS.set("tmt_catalog", catalog);
+            }
+            // One call: profile (level, rank, age, faction, marriage), awards, personal stats, education, perks, merits.
+            let u;
+            for (const sel of ["profile,honors,medals,personalstats,education,perks,merits", "profile,honors,medals,personalstats,education", "profile,honors,medals,personalstats", "profile,honors,medals"]) {
+              try { u = await api("user/?selections=" + sel); break; }
+              catch (e) { if (e.code !== 16 && e.code !== 4) throw e; }
+            }
+            if (!u) throw new Error("Couldn't read your awards with this key.");
+            const hH = awardedMap(u.honors_awarded, u.honors_time), hM = awardedMap(u.medals_awarded, u.medals_time);
+            player = { name: u.name, id: u.player_id };
+            const ctx = { ps: u.personalstats || null, prof: u, edu: await eduList() };
+            ctx.perksCount = PERK_LISTS.some(l => Array.isArray(u[l])) ? PERK_LISTS.reduce((n, l) => n + (Array.isArray(u[l]) ? u[l].length : 0), 0) : undefined;
+            ctx.merits = await loadMerits(u);
+            if (ctx.ps) recordNetworth(ctx.ps.networth);
+            lastCtx = ctx;
+            ctx.rates = ctx.ps ? await loadRates(ctx, hH, hM, force) : {};
+            const norm = (a, kind) => {
+              const tt = (a.type && typeof a.type === "object") ? (a.type.title || a.type.name) : null;
+              const map = kind === "honor" ? hH : hM;
+              const o = {
+                id: +a.id, kind, key: kind + a.id, name: (a.name || ("#" + a.id)).replace(/\s+/g, " ").trim(), desc: (a.description || "").trim(),
+                cat: kind === "medal" ? (MEDAL_CAT[a.type] || tt || a.type || "") : (catalog.htypes[a.id] || tt || ""),
+                rarity: a.rarity || "", circ: Number(a.circulation) || 0,
+                have: map.has(+a.id), earned: map.get(+a.id) || 0,
+              };
+              if (!o.cat) o.cat = guideFor(o).area;
+              o.tag = tagFor(o);
+              o.prog = o.tag === "legacy" && !o.have ? null : progressFor(o, ctx);
+              return o;
+            };
+            // Default honor bars (country flags etc.) are free for everyone and aren't awards, so they're left out.
+            awards = toList(catalog.honors).map(a => norm(a, "honor")).filter(a => !isDefaultBar(a))
+              .concat(toList(catalog.medals).map(a => norm(a, "medal")));
+            awards.forEach(o => { o.nerve = o.tag === "legacy" ? null : nerveFor(o, ctx); });
+            recordProgress();
+            applyPopulation(await loadPopulation(force));
+            const plan = buildPlan();
+            LS.set("tmt_next", plan && plan.steps.length ? { name: plan.steps[0].action, url: plan.steps[0].url } : null);
+            const open = awards.filter(a => !a.have && !unobtainable(a));
+            const known = open.filter(a => a.prog).length;
+            setMsg(ctx.ps ? `Progress shown for ${known} of the ${open.length} awards you can still earn. The rest need a one-off action, not a count.` : "Your key can't read personal stats, so progress isn't shown. A Limited key fixes this.");
+          } catch (e) {
+            setMsg(e.message === "NOKEY" ? "" : e.message, true);
+          }
+          loading = false; renderAll();
+        }
+
+        // Re-run progress after a "Wrong stat?" change, without new API calls.
+        function rematch(a) {
+          if (!lastCtx) return;
+          Object.values(progSnaps).forEach(d => { delete d[a.key]; });
+          LS.set("tmt_prog_snaps", progSnaps);
+          a.prog = a.tag === "legacy" && !a.have ? null : progressFor(a, lastCtx);
+          a.nerve = a.tag === "legacy" ? null : nerveFor(a, lastCtx);
+          a.ease = easeFor(a);
+          a.moved = progDelta(a);
+        }
+
+        // ---------- Filtering / sorting ----------
+        function visible() {
+          const q = state.q.trim().toLowerCase();
+          let list = awards.filter(a => {
+            if (state.status === "missing" && a.have) return false;
+            if (state.status === "have" && !a.have) return false;
+            if (state.status === "goals" && !goals.has(a.key)) return false;
+            if (state.status === "recent" && !a.have) return false;
+            if (state.status === "close" && (a.have || !a.prog || a.prog.pct < 75)) return false;
+            if (state.status === "moving" && !movedTxt(a.moved)) return false;
+            if (state.kind !== "all" && a.kind !== state.kind) return false;
+            if (state.tag === "nerve") { if (!a.nerve) return false; }
+            else if (state.tag !== "all" && a.tag !== state.tag) return false;
+            if (state.hideLimited && unobtainable(a) && state.status !== "goals") return false;
+            if (q && !a.name.toLowerCase().includes(q) && !a.desc.toLowerCase().includes(q)) return false;
+            return true;
+          });
+          const by = {
+            ease: (a, b) => b.ease - a.ease || b.circ - a.circ,
+            progress: (a, b) => (b.prog ? b.prog.pct : -1) - (a.prog ? a.prog.pct : -1) || b.circ - a.circ,
+            holders: (a, b) => b.circ - a.circ,
+            nerve: (a, b) => nerveKey(a) - nerveKey(b) || b.ease - a.ease,
+            moved: (a, b) => movedKey(b) - movedKey(a) || b.ease - a.ease,
+            name: (a, b) => a.name.localeCompare(b.name),
+          }[state.status === "moving" ? "moved" : state.sort] || ((a, b) => b.ease - a.ease);
+          if (state.status === "recent") list.sort((a, b) => b.earned - a.earned || a.name.localeCompare(b.name));
+          else list.sort((a, b) => (goals.has(b.key) - goals.has(a.key)) || by(a, b));
+          return list;
+        }
+
+        // ---------- #11 CSV ----------
+        function toCSV(list) {
+          const cols = ["type", "id", "name", "requirement", "tag", "rarity", "holders", "pct_players", "progress_current", "progress_target", "progress_pct", "min_nerve_to_finish", "nerve_at_my_rate", "ease_score", "status", "earned_date", "goal"];
+          const q = v => { const s = String(v == null ? "" : v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+          return [cols.join(",")].concat(list.map(a => [
+            a.kind, a.id, a.name, a.desc, TAGS[a.tag].label, a.rarity, a.circ, a.pctPlayers.toFixed(3),
+            a.prog ? Math.round(a.prog.cur * 100) / 100 : "", a.prog ? a.prog.target : "", a.prog ? a.prog.pct.toFixed(1) : "",
+            a.nerve && a.nerve.min != null ? a.nerve.min : "", a.nerve && a.nerve.min != null ? a.nerve.real : "", a.ease, a.have ? "have" : "need", a.earned ? new Date(a.earned * 1000).toISOString().slice(0, 10) : "", goals.has(a.key) ? "yes" : "",
+          ].map(q).join(","))).join("\n");
+        }
+        async function copyCSV() {
+          const csv = toCSV(visible());
+          try { await navigator.clipboard.writeText(csv); setMsg("Copied " + visible().length + " rows as CSV. Paste into a spreadsheet."); }
+          catch (e) {
+            const ta = document.createElement("textarea"); ta.value = csv; ta.style.cssText = "position:fixed;top:0;left:0;opacity:0"; document.body.appendChild(ta); ta.select();
+            let ok = false; try { ok = document.execCommand("copy"); } catch (e2) {}
+            ta.remove(); setMsg(ok ? "Copied CSV." : "Couldn't copy. Try Download instead.", !ok);
+          }
+          renderMsg();
+        }
+        function downloadCSV() {
+          const blob = new Blob([toCSV(visible())], { type: "text/csv" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob); a.download = "torn-awards-" + new Date().toISOString().slice(0, 10) + ".csv";
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+          setMsg("Download started. If nothing happens (some in-app browsers block downloads), use Copy CSV."); renderMsg();
+        }
+
+        // ---------- UI ----------
+        const css = `
+        #tmt-btn{position:fixed;left:calc(10px + env(safe-area-inset-left,0px));bottom:calc(70px + env(safe-area-inset-bottom,0px));z-index:999990;
+          font:700 12px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;letter-spacing:.08em;background:#1f2124;color:#e2b04a;border:1px solid #e2b04a;border-radius:18px;padding:9px 13px;box-shadow:0 2px 10px rgba(0,0,0,.5);cursor:pointer}
+        .tmt{--bg:#141516;--sf:#1e2022;--sf2:#26292c;--ln:#33363a;--ink:#ecebe7;--mu:#9a9da3;--ac:#e2b04a;--ho:#7ea3dc;--me:#d79a64;--ok:#6cc28e;--bad:#ff7b6b;
+          background:var(--bg);color:var(--ink);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-align:left;-webkit-text-size-adjust:100%}
+        .tmt *{box-sizing:border-box}
+        .tmt.overlay{position:fixed;inset:0;z-index:999995;display:flex;flex-direction:column;
+          padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+        .tmt.inline{border:1px solid var(--ln);border-radius:6px;margin:0 0 12px;overflow:hidden}
+        .tmt .hd{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ln);background:var(--sf)}
+        .tmt .hd h2{margin:0;flex:1;font:800 17px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-transform:uppercase;letter-spacing:.04em;color:var(--ink)}
+        .tmt .hd h2 b{color:var(--ac)}
+        .tmt .hd .cog{display:inline-flex;align-items:center;justify-content:center;width:40px;height:36px;padding:0;color:var(--mu)}
+        .tmt .hd .cog.on{background:#2e2716;border-color:var(--ac);color:var(--ac)}
+        .tmt .sett h3.sec:first-child{margin-top:4px} .tmt .crl{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px} .tmt .crl .sw-b{margin:0;padding:4px 10px;font-size:13px}
+        .tmt button{font:600 13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;border-radius:6px;padding:7px 11px;border:1px solid var(--ln);background:transparent;color:var(--ink);cursor:pointer}
+        .tmt button:focus-visible,.tmt .card:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+        .tmt button.pri{background:var(--ac);border-color:var(--ac);color:#141516}
+        .tmt .body{padding:12px;display:flex;flex-direction:column;gap:12px}
+        .tmt.overlay .body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:30px}
+        .tmt.inline .body{max-height:75vh;overflow-y:auto}
+        .tmt .msg{font-size:13px;color:var(--mu);margin:0} .tmt .msg.err{color:var(--bad)}
+        .tmt .tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+        .tmt button.ti{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:8px 2px 7px;border-radius:10px;background:var(--sf);border:1px solid var(--ln);min-width:0;line-height:1.1}
+        .tmt .ti .tv{white-space:nowrap;font-variant-numeric:tabular-nums}
+        .tmt .ti b{font-size:17px;color:var(--ink)} .tmt .ti .tv span{font-size:11px;color:var(--mu);font-weight:500}
+        .tmt .ti small{font-size:9.5px;color:var(--mu);text-transform:uppercase;letter-spacing:.05em;margin-top:4px;font-weight:600}
+        .tmt button.ti.on{border-color:#4a3c1c;background:#221f18} .tmt .ti.on b{color:var(--ac)}
+        .tmt .seg.tabs button{padding:9px 4px;font-size:13px;font-weight:600}
+        .tmt .bar{display:flex;gap:8px;align-items:stretch}
+        .tmt .bar select.view{flex:1;font-weight:600;padding:9px 10px;border-radius:8px;font-size:15px}
+        .tmt button.fbtn{display:inline-flex;align-items:center;gap:6px;border-radius:8px;background:var(--sf)}
+        .tmt button.fbtn.on{background:var(--sf2);border-color:#4a3c1c;color:var(--ac)}
+        .tmt .fbtn i{font-style:normal;font-size:11px;background:var(--ac);color:#141516;border-radius:999px;padding:1px 6px;font-weight:700}
+        .tmt .pset select{min-width:0;max-width:100%}
+        .tmt .pset .acts{display:flex;flex-wrap:wrap;gap:6px}
+        .tmt .inl{display:flex;align-items:center;gap:8px;min-width:0} .tmt .inl small{color:var(--mu);font-size:12px;line-height:1.3}
+        .tmt .fld>*{min-width:0}
+        .tmt .pset .inl input.num{width:68px;flex:none}
+        .tmt .inl small{min-width:0}
+        .tmt button.lnk{border:0;padding:0;color:var(--ac);background:none;justify-self:start;font-size:12.5px}
+        .tmt .cat{font-size:10px;color:var(--mu);letter-spacing:.05em;padding:1px 2px;text-transform:uppercase;font-weight:600}
+        .tmt .mv{color:var(--ok);font-weight:700;white-space:nowrap}
+        .tmt a.go,.tmt .gd .lk a.go{display:inline-block;font-size:12px;font-weight:700;color:#141516 !important;background:var(--ac);border:0;border-radius:999px;padding:3px 11px;text-decoration:none !important;line-height:1.35;white-space:nowrap}
+        .tmt .tl-r{display:flex;align-items:center;gap:8px}
+        .tmt .ov{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:12px;color:var(--mu)} .tmt .ov select{flex:1;font-size:13px;padding:5px 7px}
+        .tmt .sks{display:flex;flex-direction:column;gap:8px}
+        .tmt .sk{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px}
+        .tmt .sk-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+        .tmt .sk-lv{font-weight:800;font-size:18px;font-variant-numeric:tabular-nums} .tmt .sk-lv small{font-size:11px;color:var(--mu);font-weight:600}
+        .tmt .sk .pb{margin-top:4px}
+        .tmt .sk-sub{font-size:12px;color:var(--mu);margin-top:5px;font-variant-numeric:tabular-nums}
+        .tmt .sk-h{font-size:12.5px;margin-top:6px;font-variant-numeric:tabular-nums}
+        .tmt .sk-f{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px;font-size:12px;color:var(--mu)}
+        .tmt .mr{padding:9px 0;border-bottom:1px solid var(--ln)} .tmt .mr:last-child{border-bottom:0}
+        .tmt .mr-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+        .tmt .mr-l{font-variant-numeric:tabular-nums;font-weight:700;font-size:13px}
+        .tmt .pips{display:grid;grid-template-columns:repeat(10,1fr);gap:3px;margin:6px 0 4px}
+        .tmt .pips i{height:5px;border-radius:2px;background:var(--sf2)} .tmt .pips i.on{background:var(--ac)}
+        .tmt input,.tmt select{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--sf);border:1px solid var(--ln);border-radius:4px;padding:7px 9px;min-width:0}
+        .tmt input[type=search]{width:100%;border-radius:8px;padding:9px 10px;font-size:15px}
+        .tmt input.num{width:120px}
+        .tmt .acts{display:flex;flex-wrap:wrap;gap:6px}
+        .tmt .acts button{padding:5px 9px;font-size:12px}
+        .tmt .list{display:flex;flex-direction:column;gap:8px}
+        .tmt .list .count{margin-bottom:-2px}
+        .tmt .card{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px;cursor:pointer}
+        .tmt .card.have{opacity:.62}
+        .tmt .card.goal{border-color:var(--ac)}
+        .tmt .top{display:flex;gap:10px;align-items:flex-start}
+        .tmt .star{border:0;background:none;padding:0 2px;font-size:18px;line-height:1;color:var(--mu)}
+        .tmt .star.on{color:var(--ac)}
+        .tmt .nm{flex:1;min-width:0;font-weight:700}
+        .tmt .ds{color:var(--mu);font-size:13px;font-weight:400}
+        .tmt .rt{text-align:right;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap;display:flex;flex-direction:column;gap:2px;align-items:flex-end}
+        .tmt .ease{font-weight:700;font-size:15px;color:var(--ac)}
+        .tmt .chips{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:3px}
+        .tmt .tag{font-weight:700;font-size:10px;letter-spacing:.07em;text-transform:uppercase;border:1px solid currentColor;border-radius:3px;padding:1px 5px}
+        .tmt .tag.honor{color:var(--ho)} .tmt .tag.medal{color:var(--me)} .tmt .tag.t{color:var(--mu)}
+        .tmt .tag.event{color:var(--bad)} .tmt .tag.money{color:var(--ok)}
+        .tmt .nv{margin-top:4px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--ac)}
+        .tmt .plan{display:flex;flex-direction:column;gap:10px}
+        .tmt .pset{display:grid;grid-template-columns:auto 1fr;gap:10px 12px;align-items:center;background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:12px}
+        .tmt .fld{display:contents}
+        .tmt .fld>span{font-size:12px;color:var(--mu);white-space:nowrap}
+        .tmt .pset input.num{width:100%;max-width:110px;font-variant-numeric:tabular-nums}
+        .tmt .seg{display:flex;background:var(--bg);border:1px solid var(--ln);border-radius:8px;padding:2px;gap:2px;min-width:0}
+        .tmt .seg button{flex:1 1 auto;border:0;border-radius:6px;padding:7px 5px;font-size:12.5px;color:var(--mu);background:transparent;white-space:nowrap;min-width:0;overflow:hidden;text-overflow:ellipsis}
+        .tmt .seg button.on{background:var(--sf2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--ln)}
+        .tmt .hero{display:flex;align-items:center;gap:16px;padding:16px;border-radius:12px;background:linear-gradient(135deg,#2a2416,#1e2022 70%);border:1px solid #4a3c1c}
+        .tmt .hero-main{display:flex;align-items:baseline;gap:6px}
+        .tmt .hero .big{font-size:40px;font-weight:800;line-height:1;color:var(--ac);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+        .tmt .hero .unit{font-size:15px;font-weight:700;color:var(--ac)}
+        .tmt .hero-sub{font-size:13px;color:var(--mu);line-height:1.5}
+        .tmt .hero-sub b{color:var(--ink)}
+        .tmt .miles{display:grid;grid-template-columns:repeat(auto-fit,minmax(60px,1fr));gap:6px}
+        .tmt .ms{background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:8px 6px;text-align:center}
+        .tmt .ms b{display:block;font-size:18px;font-variant-numeric:tabular-nums}
+        .tmt .ms small{display:block;font-size:10.5px;color:var(--mu);text-transform:uppercase;letter-spacing:.05em;margin-top:2px}
+        .tmt .ms.all{border-color:#4a3c1c} .tmt .ms.all b{color:var(--ac)}
+        .tmt h3.sec{margin:8px 0 0;font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.09em}
+        .tmt .split{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:4px 12px}
+        .tmt .sp{padding:10px 0;border-bottom:1px solid var(--ln)} .tmt .sp:last-child{border-bottom:0}
+        .tmt .sp-top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+        .tmt .sp-name{font-weight:600;min-width:0}
+        .tmt .sw-b{margin-right:8px;padding:1px 8px;border-radius:10px;border:1px solid var(--ln);background:transparent;color:var(--mu);font:600 11px/18px inherit;cursor:pointer;vertical-align:1px}
+        .tmt .sw-b.on{border-color:var(--ac);color:var(--ac)} .tmt .sp.off .sp-name{color:var(--mu);font-weight:500} .tmt .sk-n{margin-left:6px;font-size:12px;font-weight:500;color:var(--mu)}
+        .tmt .sp-val{white-space:nowrap;font-variant-numeric:tabular-nums} .tmt .sp-val b{font-size:15px} .tmt .sp-val span{color:var(--mu);font-size:12px;margin-left:6px;display:inline-block;min-width:30px;text-align:right}
+        .tmt .sp-bar{height:5px;background:var(--sf2);border-radius:3px;margin:6px 0 4px;overflow:hidden}
+        .tmt .sp-bar i{display:block;height:100%;background:var(--ac);border-radius:3px}
+        .tmt .sp-sub{font-size:12px;color:var(--mu);font-variant-numeric:tabular-nums}
+        .tmt .q{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--sf2);color:var(--mu);font-size:10px;font-weight:700;margin-left:6px;vertical-align:1px}
+        .tmt .path{display:flex;flex-direction:column}
+        .tmt .ph{display:flex;justify-content:space-between;align-items:baseline;padding:12px 0 2px;font-weight:700;font-size:14px}
+        .tmt .ph span:last-child{font-weight:400;font-size:12px;color:var(--mu)}
+        .tmt ol.tl{list-style:none;margin:0;padding:0 0 0 20px;position:relative}
+        .tmt ol.tl::before{content:"";position:absolute;left:5px;top:16px;bottom:16px;width:2px;background:var(--ln);border-radius:1px}
+        .tmt ol.tl li{position:relative;padding:9px 0}
+        .tmt ol.tl li::before{content:"";position:absolute;left:-19px;top:14px;width:8px;height:8px;border-radius:50%;background:var(--bg);border:2px solid var(--ac)}
+        .tmt .tl-top{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+        .tmt .tl-top b{font-size:14px;min-width:0}
+        .tmt .day{font-size:12px;font-weight:700;color:var(--ac);white-space:nowrap;font-variant-numeric:tabular-nums}
+        .tmt .tl-sub{font-size:12px;color:var(--mu);margin-top:1px;font-variant-numeric:tabular-nums}
+        .tmt .aw{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+        .tmt .pill{font-size:11.5px;padding:3px 8px;border-radius:999px;background:var(--sf);border:1px solid var(--ln);color:var(--ink);line-height:1.3}
+        .tmt .pill.medal{border-color:#5a4632} .tmt .pill.honor{border-color:#33435c}
+        .tmt .use{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+        .tmt .u{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 8px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:0}
+        .tmt .u.on{border-color:#4a3c1c}
+        .tmt .u b{font-size:20px;font-variant-numeric:tabular-nums} .tmt .u.on b{color:var(--ac)}
+        .tmt .u small{font-size:10.5px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em;line-height:1.25}
+        .tmt .u .ds{font-size:11px;line-height:1.3}
+        .tmt .u button{margin-top:auto;padding:4px 12px;font-size:12px;border-radius:999px}
+        .tmt .u small,.tmt .u .ds{margin-bottom:4px}
+        .tmt .u button[aria-pressed="true"]{background:var(--sf2);color:var(--ac);border-color:#4a3c1c}
+        .tmt button.more{width:100%;padding:10px}
+        .tmt .got{color:var(--ok);font-weight:700}
+        .tmt .pb{margin-top:6px;display:flex;align-items:center;gap:8px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--mu)}
+        .tmt .pb .bar{flex:1;height:6px;background:var(--sf2);border-radius:3px;overflow:hidden}
+        .tmt .pb .bar i{display:block;height:100%;background:var(--ac)}
+        .tmt .pb .bar i.full{background:var(--ok)}
+        .tmt .gd{margin-top:10px;padding-top:10px;border-top:1px solid var(--ln);font-size:13px}
+        .tmt .gd h4{margin:0 0 6px;color:var(--ac);font-size:13px;text-transform:uppercase;letter-spacing:.05em}
+        .tmt .gd ul{margin:6px 0;padding-left:18px} .tmt .gd li{margin-bottom:3px}
+        .tmt .gd .lk{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+        .tmt .gd a{color:var(--ink) !important;border:1px solid var(--ln);border-radius:6px;padding:4px 9px;text-decoration:none !important;font-weight:700;font-size:12px}
+        .tmt .warn{color:var(--me);font-weight:700}
+        .tmt .keybox{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--sf);border:1px solid var(--ln);border-radius:6px;padding:12px}
+        .tmt .keybox input{font-family:ui-monospace,Menlo,monospace;letter-spacing:.1em;flex:1 1 180px}
+        .tmt details.tos{flex-basis:100%;background:var(--bg)}
+        .tmt .tos table{width:100%;border-collapse:collapse;margin-top:8px}
+        .tmt .tos td{padding:5px 4px!important;border:0!important;border-bottom:1px solid var(--ln)!important;background:transparent!important;color:var(--ink)!important;font-size:12.5px!important;vertical-align:top!important;text-align:left!important}
+        .tmt .tos td:first-child{color:var(--mu)!important;white-space:nowrap;font-weight:600!important}
+        .tmt details{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:9px 12px}
+        .tmt summary{cursor:pointer;color:var(--mu);font-size:13px}
+        .tmt details .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}
+        #tmt-nb{position:fixed;left:calc(8px + env(safe-area-inset-left,0px));right:calc(8px + env(safe-area-inset-right,0px));top:calc(8px + env(safe-area-inset-top,0px));z-index:999989;
+          display:flex;align-items:center;gap:10px;padding:9px 8px 9px 12px;border-radius:12px;background:#2a2416 !important;border:1px solid #6b5626;color:#ecebe7 !important;
+          font:600 13px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,.5);text-align:left}
+        #tmt-nb .nb-t{flex:1;min-width:0;color:#ecebe7 !important}
+        #tmt-nb .nb-b{white-space:nowrap;background:#e2b04a !important;color:#141516 !important;border-radius:999px;padding:5px 11px;text-decoration:none !important;font-weight:700;font-size:12px}
+        #tmt-nb .nb-x{background:none !important;border:0;color:#9a9da3 !important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
+        `;
+        const style = document.createElement("style"); style.textContent = css; document.head.appendChild(style);
+
+        const views = []; // {el, mode}
+
+        function makeView(mode) {
+          const el = document.createElement("div");
+          el.className = "tmt " + mode;
+          el.innerHTML = `<div class="hd"><h2>Merit <b>Tracker</b></h2>
+            <button type="button" class="cog" data-a="cog" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+            <button type="button" data-a="refresh">Refresh</button>
+            ${mode === "overlay" ? '<button type="button" data-a="close">Close</button>' : '<button type="button" data-a="fold"></button>'}</div><div class="body"></div>`;
+          el.addEventListener("click", onClick);
+          el.addEventListener("input", onInput);
+          el.addEventListener("change", onInput);
+          el.addEventListener("toggle", e => { const d = e.target; if (d && d.dataset && d.dataset.d) d.open ? openDetails.add(d.dataset.d) : openDetails.delete(d.dataset.d); }, true);
+          el.addEventListener("keydown", e => {
+            const c = e.target.closest(".card");
+            if (c && e.target === c && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleCard(c.dataset.k); }
+          });
+          const v = { el, mode };
+          views.push(v);
+          return v;
+        }
+
+        // Floating button + overlay (every page)
+        const btn = document.createElement("button");
+        btn.id = "tmt-btn"; btn.textContent = "MERITS"; btn.type = "button";
+        document.body.appendChild(btn);
+        let overlay = null;
+        btn.addEventListener("click", () => {
+          if (overlay) return;
+          overlay = makeView("overlay");
+          document.body.appendChild(overlay.el);
+          document.documentElement.style.overflow = "hidden";
+          renderView(overlay);
+          if (getKey() && !awards.length) loadAll(false);
+        });
+        function closeOverlay() {
+          if (!overlay) return;
+          overlay.el.remove(); views.splice(views.indexOf(overlay), 1); overlay = null;
+          document.documentElement.style.overflow = "";
+        }
+
+        // #20 Inline box on Torn's Awards page
+        if (/^\/awards\.php/.test(location.pathname)) {
+          const tryMount = (n) => {
+            const host = document.querySelector(".content-wrapper") || document.querySelector("#mainContainer") || document.querySelector(".content");
+            if (!host && n < 20) return setTimeout(() => tryMount(n + 1), 250);
+            const v = makeView("inline");
+            const parent = host || document.body;
+            const anchor = host ? (host.querySelector(".content-title") || null) : null;
+            if (anchor && anchor.nextSibling) parent.insertBefore(v.el, anchor.nextSibling); else parent.insertBefore(v.el, parent.firstChild);
+            renderView(v);
+            if (getKey() && !awards.length && LS.get("tmt_inline_open", true)) loadAll(false);
+          };
+          setTimeout(() => tryMount(0), 0);
+        }
+
+        function setMsg(t, err) { msg = { text: t, err: !!err }; }
+        function renderMsg() { views.forEach(v => { const m = v.el.querySelector(".msg.main"); if (m) { m.textContent = msg.text; m.className = "msg main" + (msg.err ? " err" : ""); } }); }
+        function renderAll() { views.forEach(renderView); }
+
+
+        function settingsHTML() {
+          const num = (f, id, min, max, ph) => `<input id="${id}" class="num" type="number" min="${min}" max="${max}" inputmode="numeric" data-f="${f}" value="${state[f] === 0 || state[f] ? state[f] : ""}" placeholder="${ph}">`;
+          const skip = new Set(state.skipCrimes || []);
+          const crimes = [...Object.values(CRIMES).map(c => [c.k, c.name]), ["bust", "Jail busts"]];
+          const budget = Math.max(1, Number(state.nerveBudget) || NERVE_PER_DAY);
+          return `<div class="sett">
+            <h3 class="sec">Nerve plan</h3>
+            <div class="pset">
+              <label class="fld" for="tmt-budget"><span>Nerve / day</span><input id="tmt-budget" class="num" type="number" min="1" inputmode="numeric" data-f="nerveBudget" value="${budget}"></label>
+              <div class="fld"><span>Estimate</span>${segHTML("nerveMode", [["rate", "My success rate"], ["min", "All succeed"]])}</div>
+              <div class="fld"><span>Show</span>${segHTML("planScope", [["all", "Full path"], ["next", "Next 25"]])}</div>
+            </div>
+            <p class="msg" style="margin-top:8px">Crimes to plan with (Off = leave out):</p>
+            <div class="crl">${crimes.map(([k, n]) => `<button type="button" class="sw-b${skip.has(k) ? "" : " on"}" data-a="skipcrime" data-k="${esc(k)}" aria-pressed="${!skip.has(k)}">${esc(n)}</button>`).join("")}</div>
+            <h3 class="sec">Awards list</h3>
+            <div class="pset">
+              <label class="fld" for="tmt-wp"><span>Progress weight</span><span class="inl">${num("wProg", "tmt-wp", 0, 100, "60")}<small>%</small></span></label>
+              <label class="fld" for="tmt-wu"><span>No progress known</span><span class="inl">${num("wUnk", "tmt-wu", 0, 100, "75")}<small>%</small></span></label>
+              <label class="fld" for="tmt-mp"><span>Money penalty</span><span class="inl">${num("moneyPen", "tmt-mp", 0, 100, "10")}<small>points</small></span></label>
+              <label class="fld" for="tmt-pop"><span>Player count</span><span class="inl"><input id="tmt-pop" class="num" type="number" min="0" inputmode="numeric" data-f="customPop" value="${state.customPop || ""}" placeholder="auto"><small>now ${fmt(popInfo.n)}</small></span></label>
+            </div>
+            <h3 class="sec">Pop-ups</h3>
+            <div class="pset"><div class="fld"><span>Nerve-full banner</span>${segHTML("nerveBanner", [["true", "On"], ["false", "Off"]])}</div></div>
+            ${det("settings", "How the numbers work", `
+            <p class="msg" style="margin-top:10px"><b>Ease score</b> (0–100): ${clampN(state.wProg, 0, 100, 60)}% your progress + ${100 - clampN(state.wProg, 0, 100, 60)}% how common the award is. When your progress isn't known it's ${clampN(state.wUnk, 0, 100, 75)}% of the commonness score. Money awards −${clampN(state.moneyPen, 0, 100, 10)}, event awards 0. Goals (★) are always listed first.</p>
+            <p class="msg" style="margin-top:6px"><b>% of players</b> uses ${fmt(popInfo.n)} players (${esc(popInfo.src)}).</p>
+            <p class="msg" style="margin-top:6px"><b>Progress</b> is matched from each award's requirement to your personal stats. If a bar uses the wrong stat, open the award and pick the right one under "Wrong stat?". The ▲ chip shows progress since your first refresh today (or over the last few days).</p>
+            <p class="msg" style="margin-top:6px"><b>Nerve-full banner:</b> while you browse Torn, checks your nerve bar at most every 5 minutes and shows a reminder when it's full.</p>
+            <p class="msg" style="margin-top:6px"><b>Tags:</b> ${Object.values(TAGS).map(t => `${t.label}: ${t.tip}`).join(" ")}</p>`)}
+            <div class="row"><button type="button" data-a="debug">Copy debug data</button><span class="msg">Award wording + your stat names, to fix progress matching. Your API key is not included.</span></div>
+          </div>`;
+        }
+
+        // Torn's API terms ask for this table wherever you enter a key (torn.com/api.html).
+        function tosHTML() {
+          const rows = [["Data Storage", "No / Only locally (this browser)"], ["Data Sharing", "Nobody"], ["Purpose of Use", "Personal gain (tracking your own awards, merits and nerve)"],
+            ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (Public works with fewer features)"]];
+          return `<details class="tos"><summary>API key terms (ToS)</summary><table><tbody>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table></details>`;
+        }
+        function renderView(v) {
+          const body = v.el.querySelector(".body");
+          if (v.mode === "inline") {
+            const open = LS.get("tmt_inline_open", true);
+            v.el.querySelector('[data-a="fold"]').textContent = open ? "Hide" : "Show";
+            body.hidden = !open;
+            if (!open) return;
+          }
+          if (!getKey()) {
+            body.innerHTML = `<div class="keybox"><input class="tmt-key" type="password" maxlength="16" placeholder="16-character API key" autocomplete="off"><button type="button" class="pri" data-a="savekey">Save key</button>
+              <p class="msg" style="flex-basis:100%">Create a key under Settings → API Keys in Torn. A Limited key shows your progress; Public works without it. Stored in this browser only, sent only to api.torn.com.</p>${tosHTML()}</div>`;
+            return;
+          }
+          const pool = awards.filter(a => a.have || !unobtainable(a));
+          const n = f => pool.filter(f).length;
+          const planner = PLANNERS.includes(state.status) || state.status === "settings", tab = state.status === "settings" ? "" : planner ? state.status : "awards";
+          v.el.querySelectorAll(".hd .cog").forEach(c => c.classList.toggle("on", state.status === "settings"));
+          const nFilt = (state.kind !== "all") + (state.tag !== "all") + (!state.hideLimited) + (state.sort !== "ease");
+          const tile = (s, val, sub, label) => `<button type="button" class="ti${state.status === s ? " on" : ""}" data-a="show" data-s="${s}"><span class="tv"><b>${fmt(val)}</b>${sub ? `<span>/${fmt(sub)}</span>` : ""}</span><small>${label}</small></button>`;
+          body.innerHTML = `
+            <div class="seg tabs" role="tablist">${TABS.map(([k, l]) => `<button type="button" role="tab" data-a="tab" data-v="${k}" class="${tab === k ? "on" : ""}" aria-selected="${tab === k}">${l}</button>`).join("")}</div>
+            ${planner && !msg.err ? "" : `<p class="msg main${msg.err ? " err" : ""}">${esc(msg.text)}</p>`}
+            ${awards.length && !planner ? `<div class="tiles">
+              ${tile("have", n(a => a.kind === "honor" && a.have), n(a => a.kind === "honor"), "Honors")}
+              ${tile("have", n(a => a.kind === "medal" && a.have), n(a => a.kind === "medal"), "Medals")}
+              ${tile("missing", n(a => !a.have), "", "To earn")}
+              ${tile("close", n(a => !a.have && a.prog && a.prog.pct >= 75), "", "75%+")}
+              ${tile("goals", awards.filter(a => goals.has(a.key) && !a.have).length, "", "Goals")}
+            </div>` : ""}
+            ${planner ? "" : `<div class="bar">
+              <select class="view" data-f="status" aria-label="Which awards">${VIEWS.map(([val, label]) => `<option value="${val}">${label}</option>`).join("")}</select>
+              <button type="button" class="fbtn${state.showFilters ? " on" : ""}" data-a="filters" aria-expanded="${!!state.showFilters}">Filters${nFilt ? `<i>${nFilt}</i>` : ""}</button>
+            </div>`}
+            ${planner ? "" : `<input type="search" data-f="q" placeholder="Search ${fmt(awards.length || 0)} awards" value="${esc(state.q)}" aria-label="Search awards">`}
+            ${!planner && state.showFilters ? `<div class="pset">
+              <label class="fld" for="tmt-sort"><span>Sort</span><select id="tmt-sort" data-f="sort">${SORTS.map(([val, label]) => `<option value="${val}">${label}</option>`).join("")}</select></label>
+              <div class="fld"><span>Type</span>${segHTML("kind", [["all", "Both"], ["honor", "Honors"], ["medal", "Medals"]])}</div>
+              <label class="fld" for="tmt-tag"><span>Tag</span><select id="tmt-tag" data-f="tag"><option value="all">Any tag</option><option value="nerve">Uses nerve</option>${Object.entries(TAGS).map(([k, t]) => `<option value="${k}">${t.label}</option>`).join("")}</select></label>
+              <div class="fld"><span>Event &amp; legacy</span>${segHTML("hideLimited", [["true", "Hide"], ["false", "Show"]])}</div>
+              <div class="fld"><span>List</span><div class="acts">
+                <button type="button" data-a="expandall">Expand all</button><button type="button" data-a="collapseall">Collapse all</button>
+                <button type="button" data-a="copycsv">Copy CSV</button><button type="button" data-a="dlcsv">Download CSV</button></div></div>
+              ${nFilt ? `<div class="fld"><span></span><button type="button" class="lnk" data-a="resetf">Reset filters</button></div>` : ""}
+            </div>` : ""}
+            <div class="list"></div>
+            ${player ? `<p class="msg">Signed in as ${esc(player.name)} [${player.id}].</p>` : ""}`;
+          ["status", "sort", "tag"].forEach(f => { const el = body.querySelector(`[data-f="${f}"]`); if (el) el.value = state[f]; });
+          renderList(v);
+        }
+
+        function overrideHTML(a) {
+          const ps0 = lastCtx && lastCtx.ps;
+          if (!ps0 || a.have) return "";
+          const cur = overrides[a.key] || "";
+          const keys = Object.keys(ps0).filter(k => typeof ps0[k] === "number").sort((x, y) => (STAT_LABELS[x] || x).localeCompare(STAT_LABELS[y] || y));
+          return `<label class="ov" for="ov-${a.key}"><span>Wrong stat?</span><select id="ov-${a.key}" data-f="override" data-k="${a.key}">
+            <option value="">Automatic${!cur && a.prog ? ": " + esc(a.prog.label) : !cur ? " (none found)" : ""}</option>
+            <option value="none"${cur === "none" ? " selected" : ""}>No progress bar</option>
+            ${keys.map(k => `<option value="${k}"${cur === k ? " selected" : ""}>${esc(STAT_LABELS[k] || k)} (${short(ps0[k])})</option>`).join("")}</select></label>`;
+        }
+
+        function cardHTML(a, i) {
+          const open = expanded.has(a.key), g = guideFor(a), isGoal = goals.has(a.key);
+          const wiki = "https://wiki.torn.com/index.php?title=Special:Search&go=Go&search=" + encodeURIComponent(a.name);
+          const p = a.prog, mv = movedTxt(a.moved);
+          const pbar = p && !a.have ? `<div class="pb"><span class="bar"><i class="${p.pct >= 100 ? "full" : ""}" style="width:${p.pct}%"></i></span><span>${short(p.cur)} / ${short(p.target)}${p.days ? " days" : ""}</span>${mv ? `<span class="mv">▲ ${mv}</span>` : ""}</div>` : "";
+          const nn = a.nerve && a.nerve.min != null ? nerveNeed(a.nerve) : null;
+          const nchip = nn != null ? `<div class="nv" title="Nerve to finish">⚡ ${short(nn)} nerve${a.nerve.real !== a.nerve.min ? (useRate() ? ` (min ${short(a.nerve.min)})` : ` (~${short(a.nerve.real)} at your rate)`) : ""} · ${daysTxt(nn / NERVE_PER_DAY)}</div>` : "";
+          const right = a.have
+            ? `<span class="got">HAVE</span><span>${a.earned ? dateTxt(a.earned) : ""}</span>`
+            : `<span class="ease" title="Ease score">${a.ease}</span><span>${pctTxt(a.pctPlayers)} have</span>`;
+          let body = "";
+          if (open) {
+            const tips = specificTips(a, lastCtx);
+            const nv = a.nerve;
+            const go = nv && nv.url ? `<a href="${esc(nv.url)}">Go: ${esc(nv.realVia || "crimes")}</a>` : "";
+            body = `<div class="gd"><h4>How to get it</h4>
+              <div><b>Requirement:</b> ${esc(a.desc || "Not listed. Check the wiki.")}</div>
+              ${p ? `<div><b>Your progress:</b> ${fmt(p.cur)} of ${fmt(p.target)} ${esc(p.label.toLowerCase())} (${Math.floor(p.pct)}%)${!a.have && p.pct < 100 ? `, ${fmt(Math.max(0, Math.ceil(p.target - p.cur)))} to go` : ""}.${a.moved && (a.moved.today > 0 || a.moved.week > 0) ? ` Today +${fmt(Math.round(a.moved.today * 100) / 100)}${a.moved.span ? `, last ${a.moved.span} day${a.moved.span === 1 ? "" : "s"} +${fmt(Math.round(a.moved.week * 100) / 100)}` : ""}.` : ""}</div>` : `<div class="ds">${a.tag === "legacy" ? "Crimes 1.0 award: Torn doesn't count Crimes 2.0 crimes toward it, so there's no progress to show." : "This one needs a specific action or achievement, not a running count, so there's no progress bar."}</div>`}
+              ${nv ? (nv.min != null ? `<div><b>Minimum nerve to finish:</b> ${fmt(nv.min)} (${fmt(nv.remaining)} more ${nv.skill ? "skill levels" : "successes"} via ${esc(nv.minVia)}${nv.skill ? "" : ", if every attempt succeeds"}), ${daysTxt(nv.min / NERVE_PER_DAY)} of natural regen.</div>
+              ${nv.skill ? "" : `<div><b>At your success rate:</b> ${fmt(nv.real)} nerve via ${esc(nv.realVia)}, ${daysTxt(nv.real / NERVE_PER_DAY)} of natural regen. ${nv.rate ? `(${Math.round(nv.rate * 100)}% of your ${nv.rateSrc === "recent" ? "recent" : fmt(nv.rateInfo.total)} attempts succeed.)` : `(Not enough attempts yet to know your rate${nv.rateInfo ? `: ${fmt(nv.rateInfo.total)} of ${MIN_ATTEMPTS_FOR_RATE} needed` : ""}, so this assumes every attempt succeeds.)`}${nv.action === "bust" ? " Faction upgrades can cut busts to as little as 2 nerve." : ""}</div>`}` : `<div class="ds">⚡ ${esc(nv.unknown)}</div>`) : ""}
+              ${unobtainable(a) ? `<div class="warn">${a.tag === "legacy" ? "Legacy Crimes 1.0 award. Likely can't be earned on Crimes 2.0." : "Event, competition or limited award. Only available at certain times, if at all."}</div>` : ""}
+              <ul>${tips.concat(tips.length ? g.tips.slice(0, 1) : g.tips).map(t => `<li>${esc(t)}</li>`).join("")}</ul>
+              <div class="ds">${TAGS[a.tag].label}: ${esc(TAGS[a.tag].tip)}</div>
+              <div class="ds">Area: ${esc(a.cat || g.area)} · Rarity: ${esc(a.rarity || "—")} · ${fmt(a.circ)} holders (${pctTxt(a.pctPlayers)} of players) · Ease ${a.ease} · #${i + 1} in this list · ID ${a.id}</div>
+              <div class="lk">${go}<a href="${wiki}" target="_blank" rel="noopener">Torn wiki</a></div>
+              ${overrideHTML(a)}</div>`;
+          }
+          return `<div class="card ${a.have ? "have" : ""} ${isGoal ? "goal" : ""}" data-k="${a.key}" tabindex="0" aria-expanded="${open}">
+            <div class="top">
+              <button type="button" class="star ${isGoal ? "on" : ""}" data-a="goal" data-k="${a.key}" aria-label="${isGoal ? "Remove from" : "Add to"} goals" aria-pressed="${isGoal}">${isGoal ? "★" : "☆"}</button>
+              <div class="nm"><div class="chips"><span class="tag ${a.kind}">${a.kind}</span><span class="tag t ${a.tag}">${TAGS[a.tag].label}</span>${a.cat ? `<span class="cat">${esc(a.cat)}</span>` : ""}</div>${esc(a.name)}<div class="ds">${esc(a.desc)}</div>${pbar}${nchip}</div>
+              <div class="rt">${right}</div></div>
+            ${body}
+          </div>`;
+        }
+
+        function renderList(v) {
+          const box = v.el.querySelector(".list"); if (!box) return;
+          if (state.status === "settings") { box.innerHTML = settingsHTML(); return; }
+          if (!awards.length) { box.innerHTML = `<p class="msg">${loading ? "Loading your awards…" : "No data yet. Tap Refresh."}</p>`; return; }
+          if (state.status === "plan") { box.innerHTML = planHTML(); return; }
+          if (state.status === "skills") { box.innerHTML = skillsHTML(); return; }
+          if (state.status === "merits") { box.innerHTML = meritsHTML(); return; }
+          const list = visible();
+          if (!list.length) {
+            box.innerHTML = `<p class="msg">${state.status === "goals" ? "No goals yet. Tap ☆ on any award to add it." : state.status === "close" ? "Nothing at 75% or more yet." : state.status === "moving" ? "No progress recorded yet. This fills in as you refresh on different days." : "No awards match these filters."}</p>`;
+            return;
+          }
+          // Show every award: the first batch right away, the rest in small batches so the panel stays responsive.
+          const BATCH = 120;
+          const token = (v.renderToken = (v.renderToken || 0) + 1);
+          box.innerHTML = `<p class="msg count">${fmt(list.length)} award${list.length === 1 ? "" : "s"}</p>` + list.slice(0, BATCH).map(cardHTML).join("");
+          let i = BATCH;
+          const more = () => {
+            if (v.renderToken !== token || i >= list.length) return;
+            box.insertAdjacentHTML("beforeend", list.slice(i, i + BATCH).map((a, j) => cardHTML(a, i + j)).join(""));
+            i += BATCH;
+            (window.requestAnimationFrame || setTimeout)(more);
+          };
+          if (list.length > BATCH) (window.requestAnimationFrame || setTimeout)(more);
+        }
+        const renderLists = () => views.forEach(renderList);
+
+        function toggleCard(k) {
+          expanded.has(k) ? expanded.delete(k) : expanded.add(k);
+          saveExpanded(); renderLists();
+          views.forEach(v => { const c = v.el.querySelector(`.card[data-k="${k}"]`); if (c && v.el.contains(document.activeElement)) c.focus({ preventScroll: true }); });
+        }
+
+        function onClick(e) {
+          const a = e.target.closest("[data-a]");
+          const root = e.currentTarget;
+          if (a) {
+            const act = a.dataset.a;
+            if (act === "close") closeOverlay();
+            else if (act === "fold") { LS.set("tmt_inline_open", !LS.get("tmt_inline_open", true)); renderAll(); if (LS.get("tmt_inline_open", true) && getKey() && !awards.length) loadAll(false); }
+            else if (act === "refresh") loadAll(true);
+            else if (act === "savekey") {
+              const v = root.querySelector(".tmt-key").value.trim();
+              if (v.length !== 16) { const m = root.querySelector(".keybox .msg"); m.textContent = "An API key is 16 characters."; m.style.color = "#ff7b6b"; return; }
+              HUB.setKey(v); renderAll(); loadAll(true);
+            }
+            else if (act === "goal") { const k = a.dataset.k; goals.has(k) ? goals.delete(k) : goals.add(k); saveGoals(); renderAll(); }
+            else if (act === "show") { state.status = a.dataset.s; saveFilters(); renderAll(); }
+            else if (act === "tab") { const t = a.dataset.v; if (t === "awards") state.status = state.lastView || "missing"; else { if (!PLANNERS.includes(state.status) && state.status !== "settings") state.lastView = state.status; state.status = t; } saveFilters(); renderAll(); }
+            else if (act === "filters") { state.showFilters = !state.showFilters; saveFilters(); renderAll(); }
+            else if (act === "resetf") { Object.assign(state, { kind: "all", tag: "all", hideLimited: true, sort: "ease" }); saveFilters(); renderAll(); }
+            else if (act === "expandall") { visible().forEach(x => expanded.add(x.key)); saveExpanded(); renderLists(); }
+            else if (act === "collapseall") { expanded.clear(); saveExpanded(); renderLists(); }
+            else if (act === "copycsv") copyCSV();
+            else if (act === "dlcsv") downloadCSV();
+            else if (act === "debug") copyDebug();
+            else if (act === "cog") {
+              if (state.status === "settings") state.status = prevStatus || "plan"; else { prevStatus = state.status; state.status = "settings"; }
+              renderAll();
+            }
+            else if (act === "skipcrime") {
+              const k = a.dataset.k, sk = new Set(state.skipCrimes || []);
+              sk.has(k) ? sk.delete(k) : sk.add(k); state.skipCrimes = [...sk]; saveFilters(); renderAll();
+            }
+            else if (act === "set") {
+              const f = a.dataset.f, val = a.dataset.v;
+              state[f] = val === "true" ? true : val === "false" ? false : val;
+              saveFilters();
+              if (f === "nerveBanner") { const st = LS.get("tmt_nb", {}); st.next = 0; LS.set("tmt_nb", st); }
+              renderAll();
+            }
+            return;
+          }
+          if (e.target.closest("a, input, select, label, summary, details")) return;
+          const card = e.target.closest(".card");
+          if (card) toggleCard(card.dataset.k);
+        }
+        function onInput(e) {
+          const f = e.target.dataset && e.target.dataset.f; if (!f) return;
+          if (f === "q") { state.q = e.target.value; renderLists(); return; }
+          if (e.target.tagName === "SELECT" && e.type !== "change") return;
+          // Number boxes apply when you leave them (iOS closes its keypad on re-render otherwise).
+          const numOnChange = ["nerveBudget", "customPop", "wProg", "wUnk", "moneyPen", "meritAvail"];
+          if (numOnChange.includes(f) && e.type !== "change") return;
+          if (f === "nerveBudget") state.nerveBudget = Math.max(1, Number(e.target.value) || 288);
+          else if (f === "customPop") { state.customPop = Math.max(0, Number(e.target.value) || 0); saveFilters(); applyPopulation(LS.get("tmt_pop", null)); renderAll(); return; }
+          else if (f === "wProg" || f === "wUnk" || f === "moneyPen") {
+            const d = { wProg: 60, wUnk: 75, moneyPen: 10 }[f];
+            state[f] = e.target.value === "" ? d : clampN(e.target.value, 0, 100, d);
+            saveFilters(); awards.forEach(x => { x.ease = easeFor(x); }); renderAll(); return;
+          }
+          else if (f === "meritAvail") {
+            const info = meritInfo(); const v = Number(e.target.value);
+            if (info && e.target.value !== "" && !isNaN(v)) LS.set("tmt_merit_fix", { offset: Math.round(v) - info.est, ts: Date.now() });
+            renderAll(); return;
+          }
+          else if (f === "override") {
+            if (e.type !== "change") return;
+            const k = e.target.dataset.k, val = e.target.value;
+            if (val) overrides[k] = val; else delete overrides[k];
+            saveOverrides();
+            const aw = awards.find(x => x.key === k); if (aw) rematch(aw);
+            renderAll(); return;
+          }
+          else if (f === "status") { if (e.type !== "change") return; state.status = e.target.value; saveFilters(); renderAll(); return; }
+          else state[f] = e.target.value;
+          saveFilters(); renderAll();
+        }
+
+        nerveBanner();
+      })();
+    },
+    sel: ".tmt.overlay",
+    open() { const b = document.getElementById("tmt-btn"); if (b) b.click(); },
+    status() { const n = HUB.LS.get("tmt_next", null), nb = HUB.LS.get("tmt_nb", null); return (nb && nb.max ? (nb.full ? "Nerve full · " : "") : "") + (n && n.name ? "Next merit step: " + n.name : "Awards, nerve plan, crime skills, merits"); },
+  });
+
+  // =====================================================================
+  // Travel planner (was a separate script)
+  // =====================================================================
+  HUB.add({
+    id: "travel", name: "Travel planner", icon: "✈️", desc: "Best trips, a day plan, stock trends and the abroad shop helper",
+    init() {
+      (function () {
+        "use strict";
+        if (window.__ttpLoaded) return;
+        window.__ttpLoaded = true;
+
+        const VERSION = "1.30.0";
+        const PDA_KEY = HUB.PDA_KEY;
+        const LS = {
+          get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+          del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+        };
+        const pdaKey = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
+        const getKey = HUB.getKey;
+
+        // ---------- Game data ----------
+        // min = standard one-way minutes; ticket = standard ticket price (torntravel.com handbook).
+        const COUNTRIES = {
+          mex: { name: "Mexico", flag: "🇲🇽", min: 25, ticket: 2760 },
+          cay: { name: "Cayman Islands", flag: "🇰🇾", min: 33, ticket: 3720 },
+          can: { name: "Canada", flag: "🇨🇦", min: 39, ticket: 4360 },
+          haw: { name: "Hawaii", flag: "🌺", min: 127, ticket: 14250 },
+          uni: { name: "United Kingdom", flag: "🇬🇧", min: 151, ticket: 16920 },
+          arg: { name: "Argentina", flag: "🇦🇷", min: 158, ticket: 17770 },
+          swi: { name: "Switzerland", flag: "🇨🇭", min: 166, ticket: 18620 },
+          jap: { name: "Japan", flag: "🇯🇵", min: 213, ticket: 23930 },
+          chi: { name: "China", flag: "🇨🇳", min: 229, ticket: 25740 },
+          uae: { name: "UAE", flag: "🇦🇪", min: 257, ticket: 26700 },
+          sou: { name: "South Africa", flag: "🇿🇦", min: 281, ticket: 31590 },
+        };
+        const DEST_CODE = { "mexico": "mex", "cayman islands": "cay", "canada": "can", "hawaii": "haw", "united kingdom": "uni", "argentina": "arg", "switzerland": "swi", "japan": "jap", "china": "chi", "united arab emirates": "uae", "uae": "uae", "south africa": "sou" };
+        const METHODS = {
+          standard: { label: "Standard", mult: 1, base: 10 },
+          airstrip: { label: "Airstrip", mult: 0.7, base: 15 },
+          private: { label: "Private (WLT)", mult: 0.5, base: 15 },
+          business: { label: "Business Class", mult: 0.3, base: 15 },
+        };
+        const BOOK_MULT = 0.75;
+        const TYPE_GROUPS = [
+          ["plushie", "Plushies", t => t === "Plushie"],
+          ["flower", "Flowers", t => t === "Flower"],
+          ["drug", "Drugs", t => t === "Drug"],
+          ["weapon", "Weapons & armor", t => /^(Primary|Secondary|Melee|Temporary|Defensive|Armor|Weapon)$/.test(t)],
+          ["other", "Other", () => true],
+        ];
+        const groupOf = type => TYPE_GROUPS.find(([, , f]) => f(type || ""))[0];
+
+        // ---------- Settings ----------
+        const DEFAULTS = {
+          tab: "trips", method: "auto", book: "auto", capOverride: "", special: "auto", tourism: false,
+          tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false,
+          types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
+          countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
+          blacklist: [], until: "23:00", from: "", safeRank: true, learn: true, shopHelper: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
+        };
+        let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
+        cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
+        cfg.countries = Object.assign({}, DEFAULTS.countries, cfg.countries);
+        const save = () => LS.set("ttp_cfg", cfg);
+
+        // ---------- Network ----------
+        // Torn's API allows cross-origin fetch. YATA needs Torn PDA's helper or the userscript manager's request.
+        function crossGet(url) {
+          if (typeof window.PDA_httpGet === "function") return window.PDA_httpGet(url).then(r => JSON.parse(r.responseText));
+          if (typeof GM_xmlhttpRequest === "function") {
+            return new Promise((resolve, reject) => GM_xmlhttpRequest({
+              method: "GET", url, timeout: 20000,
+              onload: r => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(new Error("Bad data from " + url)); } },
+              onerror: () => reject(new Error("Couldn't reach " + new URL(url).host)),
+              ontimeout: () => reject(new Error(new URL(url).host + " timed out")),
+            }));
+          }
+          if (window.flutter_inappwebview && window.flutter_inappwebview.callHandler) {
+            return window.flutter_inappwebview.callHandler("PDA_httpGet", url).then(r => JSON.parse(r.responseText));
+          }
+          return fetch(url).then(r => r.json()).catch(() => { throw new Error("Couldn't reach " + new URL(url).host + " from this browser. In Tampermonkey, allow the connection when asked."); });
+        }
+        const timed = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timed out")), ms))]);
+        async function api(path) {
+          const key = getKey(); if (!key) throw Object.assign(new Error("NOKEY"), { code: -1 });
+          const url = "https://api.torn.com/" + path + (path.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key) + "&comment=TravelPlanner";
+          let d;
+          d = await HUB.fetchTorn(url, "normal"); // shared API queue
+          if (d && d.error) {
+            throw Object.assign(new Error("Torn API error " + d.error.code + ": " + d.error.error), { code: d.error.code });
+          }
+          return d;
+        }
+
+        // ---------- Data ----------
+        let yata = LS.get("ttp_yata", null);        // { fetched, stocks: { mex: { update, stocks: [{id,name,quantity,cost}] } }, next: { "mex:260": epochSec }, src, ok }
+        let model = LS.get("ttp_model", null);      // { ts, items: { "mex:260": [intervalSec, lastRestockSec, sellPerMin, lowConfidence] } }
+        let items = LS.get("ttp_items", null);      // { ts, v, map: { id: [name, type, marketValue, shopSellPrice] } }
+        let me = null;                              // { cash, perks, travel, status }
+        let meLast = LS.get("ttp_me", null);        // last known perks, so timing alerts work before a refresh
+        const live = {};                            // id -> { ts, price }
+        let loading = false, errMsg = "";
+
+        // Abroad stock comes from two public feeds with the same layout, YATA and Prombot. Per country the newer
+        // reading wins. Prombot also carries a next-restock time per item.
+        const STOCK_URLS = { yata: "https://yata.yt/api/v1/travel/export/", prom: "https://api.prombot.co.uk/api/travel" };
+        // A time in any common form (epoch seconds, epoch ms, date text) → epoch seconds, or 0.
+        const secs = v => { let n = typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim()) ? Date.parse(v) / 1000 : Number(v); if (n > 1e11) n /= 1000; return isFinite(n) && n > 0 ? n : 0; };
+        function mergeStock(got) {
+          const now = Date.now() / 1000, stocks = {}, next = {}, src = {};
+          Object.keys(COUNTRIES).forEach(code => {
+            let best = null; const all = [];
+            Object.keys(got).forEach(k => {
+              const c = got[k] && got[k].stocks && got[k].stocks[code];
+              if (!c || !Array.isArray(c.stocks)) return;
+              const update = secs(c.update);
+              if (!update || update > now + 600) return; // no time, or a time that can't be right
+              const list = c.stocks.map(it => ({ id: Number(it.id), name: it.name, quantity: Math.max(0, Number(it.quantity) || 0), cost: Number(it.cost) || 0 })).filter(it => it.id > 0 && it.cost > 0);
+              if (!list.length) return;
+              c.stocks.forEach(it => { const t = it.nextRestock == null ? 0 : secs(it.nextRestock); if (t > now && t < now + 48 * 3600) next[code + ":" + Number(it.id)] = Math.round(t); });
+              all.push({ update, stocks: list });
+              if (!best || update > best.update) best = { update, stocks: list, k };
+            });
+            // One feed can leave an item out (often when it's sold out): fill those in from the other feed.
+            if (best) all.forEach(o => { if (o.stocks !== best.stocks && o.update > now - 24 * 3600) o.stocks.forEach(it => { if (!best.stocks.some(b => b.id === it.id)) best.stocks.push(it); }); });
+            if (best) { stocks[code] = { update: best.update, stocks: best.stocks }; src[code] = best.k; }
+          });
+          return { stocks, next, src };
+        }
+        async function loadYata(force) {
+          if (!force && yata && Date.now() - yata.fetched < 120e3) return;
+          const want = cfg.outside ? ["yata", "prom"] : ["yata"], got = {}, ok = {};
+          await Promise.all(want.map(k => timed(crossGet(STOCK_URLS[k]), k === "yata" ? 15000 : 8000).then(d => { got[k] = d && d.stocks ? d : null; }).catch(() => { got[k] = null; })));
+          want.forEach(k => { ok[k] = !!got[k]; });
+          const m = mergeStock(got);
+          if (!Object.keys(m.stocks).length) throw new Error(want.length > 1 ? "No stock data from YATA or Prombot." : "YATA sent no stock data.");
+          // Keep restock times from an earlier download that are still ahead, in case Prombot missed this round.
+          const nowS = Date.now() / 1000, keep = {};
+          if (cfg.outside && yata && yata.next) Object.entries(yata.next).forEach(([k, t]) => { if (t > nowS) keep[k] = t; });
+          // A country missing from this round keeps its last reading.
+          const stocks = Object.assign({}, yata && yata.stocks, m.stocks);
+          yata = { fetched: Date.now(), stocks, next: Object.assign(keep, m.next), src: m.src, ok };
+          LS.set("ttp_yata", yata);
+          recordStock(yata);
+          try { departTick(); } catch (e) {}
+        }
+        // Community restock model: per item, a restock interval and the last restock seen, plus an average sell
+        // rate. Entries the model itself marks as low reliability are left out.
+        const MODEL_URL = "https://raw.githubusercontent.com/russianrob/torn-foreign-restock/main/restock-model.json";
+        let modelTry = 0;
+        async function loadModel(force) {
+          if (!cfg.outside) return;
+          if (model && Date.now() - model.ts < (force ? 5 : 15) * 60e3) return;
+          if (!force && Date.now() - modelTry < 5 * 60e3) return;
+          modelTry = Date.now();
+          const d = await timed(crossGet(MODEL_URL), 15000);
+          const out = {};
+          Object.entries((d && d.items) || {}).forEach(([code, list]) => {
+            if (!COUNTRIES[code] || !list || typeof list !== "object") return;
+            Object.entries(list).forEach(([id, e]) => {
+              if (!e || !(Number(id) > 0)) return;
+              const iv = Number(e.interval), last = secs(e.last), rate = Number(e.sellRate);
+              const okIv = iv >= 300 && iv <= 48 * 3600 && last > 0 && (e.rel || "low") !== "low";
+              const okRate = !!e.sellReady && rate > 0 && rate < 1e5;
+              if (okIv || okRate) out[code + ":" + Number(id)] = [okIv ? Math.round(iv) : 0, okIv ? Math.round(last) : 0, okRate ? +rate.toFixed(3) : 0, okRate && e.srel === "low" ? 1 : 0];
+            });
+          });
+          if (!Object.keys(out).length) throw new Error("The restock model had no usable items.");
+          model = { ts: Date.now(), items: out };
+          LS.set("ttp_model", model);
+          try { departTick(); } catch (e) {}
+        }
+        // What the outside sources say about one item: minutes until its next restock, and how fast it sells.
+        // If Prombot and the model both give a restock time, the earlier one is used.
+        function outside(code, id) {
+          if (!cfg.outside) return null;
+          const k = code + ":" + id, now = Date.now() / 1000;
+          let next = null, src = "", interval = null, rate = null, rateLow = false;
+          const pn = yata && yata.next && yata.next[k];
+          if (pn > now) { next = (pn - now) / 60; src = "Prombot"; }
+          const m = model && Date.now() - model.ts < 24 * 36e5 && model.items && model.items[k];
+          if (m) {
+            if (m[0]) {
+              const since = now - m[1]; let left = since < 0 ? -since : m[0] - (since % m[0]);
+              if (left <= 0) left = m[0];
+              interval = m[0] / 60;
+              if (left < 48 * 3600 && (next == null || left / 60 < next)) { next = left / 60; src = "community model"; }
+            }
+            if (m[2] > 0) { rate = m[2]; rateLow = !!m[3]; }
+          }
+          return next == null && rate == null ? null : { next, src, interval, rate, rateLow };
+        }
+        async function loadItems(force) {
+          if (!force && items && items.v === 2 && Date.now() - items.ts < 6 * 36e5) return;
+          const map = {};
+          try {
+            const d = await api("v2/torn/items");
+            const arr = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
+            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; });
+          } catch (e) {
+            if (e.code === -1 || e.code === 2) throw e;
+            const d = await api("torn/?selections=items");
+            Object.entries(d.items || {}).forEach(([id, v]) => { map[id] = [v.name, v.type, v.market_value || 0, v.sell_price || 0]; });
+          }
+          items = { ts: Date.now(), v: 2, map };
+          LS.set("ttp_items", items);
+        }
+        async function loadMe() {
+          let d;
+          try { d = await api("user/?selections=profile,perks,money,travel"); }
+          catch (e) { if (e.code === 16 || e.code === 4) d = await api("user/?selections=profile,travel"); else throw e; }
+          me = { cash: d.money_onhand, travel: d.travel || null, status: d.status || null, perks: parsePerks(d), fetched: Date.now() };
+          LS.set("ttp_where", Object.assign({ t: Date.now() }, where())); // lets the shop helper skip API calls when you're home
+          meLast = { perks: me.perks, t: Date.now() }; LS.set("ttp_me", meLast);
+        }
+
+        // Has the Sports Administration course been completed (it unlocks the Nikeh shop)? Two small lookups,
+        // cached: the course's id from Torn's course list, then your completed courses.
+        let edu = LS.get("ttp_edu", null); // { t, nikeh }
+        async function loadEdu(force) {
+          if (!force && edu && Date.now() - edu.t < 6 * 36e5) return;
+          let id = Number(LS.get("ttp_course_sa", 0)) || 0;
+          if (!id) {
+            const d = await api("torn/?selections=education"), e = (d && d.education) || {};
+            const k = Object.keys(e).find(x => /sports administration/i.test(String((e[x] && e[x].name) || "")));
+            if (!k) throw new Error("Sports Administration course not found");
+            id = Number(k); LS.set("ttp_course_sa", id);
+          }
+          const u = await api("user/?selections=education");
+          if (!Array.isArray(u.education_completed)) throw new Error("no education list");
+          edu = { t: Date.now(), nikeh: u.education_completed.map(Number).includes(id) };
+          LS.set("ttp_edu", edu);
+        }
+
+        // Capacity, travel method and book from perk text (the API has no capacity field).
+        function parsePerks(d) {
+          const lists = ["job_perks", "property_perks", "stock_perks", "merit_perks", "education_perks", "enhancer_perks", "company_perks", "faction_perks", "book_perks"];
+          const has = lists.some(l => Array.isArray(d[l]));
+          if (!has) return null;
+          const all = l => (d[l] || []).map(String);
+          let method = "standard";
+          if (all("stock_perks").some(p => /private jet/i.test(p))) method = "private";
+          else if (all("property_perks").some(p => /airstrip/i.test(p))) method = "airstrip";
+          let bonus = 0, flower = 0, plushie = 0; const lines = [];
+          lists.forEach(l => all(l).forEach(p => {
+            const m = p.match(/\+\s*(\d+)\s*(?:extra\s+)?(travel item|item capacity|flowers?|plushies?)/i);
+            if (!m) return;
+            const n = +m[1];
+            if (/flower/i.test(p)) { flower += n; lines.push(p.trim()); }
+            else if (/plushie/i.test(p)) { plushie += n; lines.push(p.trim()); }
+            else if (/travel|capacity/i.test(p)) { bonus += n; lines.push(p.trim()); }
+          }));
+          const book = all("book_perks").some(p => /travel time|flight time|travel.*faster/i.test(p));
+          return { method, bonus, flower, plushie, book, lines };
+        }
+
+        // #106 Always-on stock log: a GitHub job of yours reads the public stock feeds every 10 minutes and saves
+        // the history; this fills the gaps in your own log from when Torn wasn't open. history.json (10 days) the
+        // first time, then recent.json (36 h). Only public shop stock: no key or personal data involved.
+        let rlog = LS.get("ttp_rlog", null); // { repo, got (ms), ts (s, the job's last run), full, err }
+        const logRepo = () => String(cfg.logRepo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/+$/g, "");
+        async function loadRemoteLog(force) {
+          const repo = logRepo();
+          if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+          const fresh = rlog && rlog.repo === repo;
+          if (fresh && !rlog.err && Date.now() - rlog.got < (force ? 2 : 15) * 60e3) return;
+          const file = fresh && rlog.full ? "recent.json" : "history.json";
+          let d;
+          try { d = await timed(crossGet(`https://raw.githubusercontent.com/${repo}/main/${file}?t=${Math.floor(Date.now() / 60e3)}`), 20000); }
+          catch (e) { rlog = Object.assign({}, fresh ? rlog : { repo }, { got: Date.now(), err: "not reached" }); LS.set("ttp_rlog", rlog); return; }
+          if (!d || !d.s) { rlog = Object.assign({}, fresh ? rlog : { repo }, { got: Date.now(), err: "no data yet" }); LS.set("ttp_rlog", rlog); return; }
+          const saved = LS.get(HIST_KEY, null); if (saved && saved.v === 1 && saved.base === hist.base) hist = saved;
+          const lo = minNow() - KEEP_MIN;
+          Object.entries(d.s).forEach(([k, ra]) => {
+            const [code] = k.split(":"); if (!COUNTRIES[code] || !Array.isArray(ra)) return;
+            const pts = [], a = hist.s[k] || [];
+            for (let i = 0; i < a.length; i += 2) pts.push([a[i], a[i + 1]]);
+            for (let i = 0; i + 1 < ra.length; i += 2) { const t = ra[i] - hist.base; if (t >= lo) pts.push([t, Number(ra[i + 1]) || 0]); }
+            pts.sort((x, y) => x[0] - y[0]);
+            const out = []; pts.forEach(p => { const n = out.length; if (n && p[0] - out[n - 2] < 2) return; out.push(p[0], p[1]); });
+            if (out.length) hist.s[k] = out;
+          });
+          Object.entries(d.up || {}).forEach(([code, t]) => { const r = t - hist.base; if (COUNTRIES[code] && (hist.up[code] == null || r > hist.up[code])) hist.up[code] = r; });
+          pruneHist(KEEP_MIN); trendCache.clear(); saveHist();
+          rlog = { repo, got: Date.now(), ts: Number(d.ts) || 0, full: true, err: "" };
+          LS.set("ttp_rlog", rlog);
+        }
+        async function refresh(force) {
+          if (loading) return;
+          if (!getKey()) { render(); return; }
+          loading = true; errMsg = ""; render();
+          const errs = [];
+          await Promise.all([
+            loadYata(force).catch(e => errs.push("Abroad stock: " + e.message)),
+            loadModel(force).catch(() => {}), // optional; Settings shows whether it loaded
+            loadRemoteLog(force).catch(() => {}),
+            loadItems(force).catch(e => errs.push(e.message)),
+            loadMe().catch(e => errs.push(e.message)),
+            loadEdu(force).catch(() => {}), // optional: only used to mark the Nikeh shop as locked
+          ]);
+          errMsg = errs.filter(m => !/NOKEY/.test(m)).join(" · ");
+          loading = false; render();
+          autoCheckExports();
+        }
+
+        // Look up the Item Market price for these items (one API call each): the average of the five cheapest
+        // listings, which is steadier than the single lowest one. `liveRun` drives the button label.
+        let liveRun = null; // { code, done, total }
+        async function checkLive(ids, code) {
+          if (liveRun) return;
+          ids = ids.slice(0, 40);
+          liveRun = { code, done: 0, total: ids.length }; render();
+          for (const id of ids) {
+            try {
+              if (!(live[id] && Date.now() - live[id].ts < 60e3)) {
+                const d = await api("v2/market/" + id + "/itemmarket?limit=20");
+                const bk = ((d.itemmarket && d.itemmarket.listings) || d.listings || []).map(l => [Number(l.price), Math.max(1, Number(l.amount) || 1)]).filter(l => l[0] > 0).sort((a, b) => a[0] - b[0]);
+                const ls = bk.map(l => l[0]);
+                // price = average of the five cheapest listings; book = every listing seen (price, how many), cheapest first
+                if (ls.length) { const top = ls.slice(0, 5); live[id] = { ts: Date.now(), price: Math.round(top.reduce((a, b) => a + b, 0) / top.length), low: ls[0], n: top.length, book: bk }; }
+              }
+            } catch (e) { if (e.code === 5 || e.code === 2) break; }
+            liveRun.done++; render();
+          }
+          liveRun = null; render();
+        }
+        // Exports are only trusted once the real listings have been looked at. After a refresh, quietly check the
+        // few exports that look profitable on paper (at most 10 lookups, and not again for 15 minutes).
+        function autoCheckExports() {
+          if (cfg.exports === false || liveRun || !yata || !items || !me) return;
+          try {
+            const ids = [...new Set(exportRows(setup()).filter(r => r.est && r.each > 0).sort((a, b) => b.profit - a.profit).map(r => r.it.id))].slice(0, 10);
+            if (ids.length) checkLive(ids, "auto");
+          } catch (e) { /* optional */ }
+        }
+
+        // ---------- Stock trends ----------
+        // Every YATA reading is logged on this device so the planner can learn, per item, how fast it
+        // sells, how long it stays empty before a restock, and how often it's in stock. Readings come from the
+        // planner while it's open and, with "Learn stock trends" on, from one YATA check every 10 minutes while
+        // a Torn page is open. Stored compactly: { base minute, last update per country, "code:id": [t, qty, …] }.
+        // Kept for 10 days: the last 24 h in full, older readings thinned to the moments that matter for timing
+        // (sold out, back in stock, restocks, and the reading just before each) plus one reading every 6 hours.
+        const HIST_KEY = "ttp_hist", KEEP_MIN = 10 * 24 * 60, FULL_MIN = 24 * 60, LEARN_EVERY = 10 * 60e3;
+        const newHist = () => ({ v: 1, base: Math.floor(Date.now() / 60000), up: {}, s: {} });
+        let hist = LS.get(HIST_KEY, null);
+        if (!hist || hist.v !== 1) hist = newHist();
+        const trendCache = new Map();
+        const minNow = () => Date.now() / 60000 - hist.base;
+        const rise = (a, b) => b > a + Math.max(25, a * 0.25); // a restock, not players selling a few back
+        function pruneHist(keep, full) {
+          const cut = minNow() - keep, fullCut = minNow() - (full == null ? FULL_MIN : full);
+          Object.keys(hist.s).forEach(k => {
+            const a = hist.s[k]; let i = 0;
+            while (i + 2 < a.length && a[i + 2] < cut) i += 2;
+            if (i) a.splice(0, i);
+            if (!a.length || a[a.length - 2] < cut) { delete hist.s[k]; return; }
+            // Thin readings older than the full-detail window.
+            let n = 0; while (n < a.length && a[n] < fullCut) n += 2;
+            if (n < 6) return;
+            const ev = j => j >= 2 && j < n && ((a[j + 1] === 0) !== (a[j - 1] === 0) || rise(a[j - 1], a[j + 1]));
+            const out = []; let lastT = -1e9;
+            for (let j = 0; j < n; j += 2) {
+              if (j === 0 || j === n - 2 || ev(j) || ev(j + 2) || a[j] - lastT >= 360) { out.push(a[j], a[j + 1]); lastT = a[j]; }
+            }
+            if (out.length < n) a.splice(0, n, ...out);
+          });
+        }
+        function saveHist() {
+          try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); }
+          catch (e) { // storage full: fall back to 3 days, then 12 hours
+            pruneHist(3 * 24 * 60, 12 * 60);
+            try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); }
+            catch (e2) { pruneHist(12 * 60, 12 * 60); try { localStorage.setItem(HIST_KEY, JSON.stringify(hist)); } catch (e3) {} }
+          }
+        }
+        function recordStock(y) {
+          if (!y || !y.stocks) return;
+          const saved = LS.get(HIST_KEY, null); // another tab may have logged since we loaded
+          if (saved && saved.v === 1 && saved.base === hist.base) hist = saved;
+          let changed = false;
+          Object.entries(y.stocks).forEach(([code, c]) => {
+            if (!COUNTRIES[code] || !c || !c.update) return;
+            const t = Math.round(c.update / 60 - hist.base);
+            if (hist.up[code] != null && t <= hist.up[code]) return;
+            hist.up[code] = t; changed = true;
+            (c.stocks || []).forEach(it => {
+              const k = code + ":" + it.id, q = Math.max(0, Math.round(Number(it.quantity) || 0));
+              const a = hist.s[k] || (hist.s[k] = []), n = a.length;
+              if (!n) { a.push(t, q); return; }
+              const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null;
+              const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq); // sold out / back / restock
+              if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 30) a[n - 2] = t;     // extend a flat run
+              else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q) && !lastSig) { a[n - 2] = t; a[n - 1] = q; } // too soon: replace
+              else a.push(t, q);
+            });
+          });
+          if (!changed) return;
+          pruneHist(KEEP_MIN);
+          trendCache.clear();
+          saveHist();
+        }
+        const median = arr => arr.length ? arr.slice().sort((x, y) => x - y)[Math.floor(arr.length / 2)] : null;
+        const nextTick = m => { const abs = hist.base + m; return Math.ceil(abs / 15) * 15 - hist.base; }; // restocks land on :00/:15/:30/:45
+
+        // What the log says about one item: share of time in stock, sell rate, usual wait before a restock.
+        function trend(code, id) {
+          const k = code + ":" + id;
+          if (trendCache.has(k)) return trendCache.get(k);
+          const a = hist.s[k];
+          let r = null;
+          if (a && a.length >= 4) {
+            const P = []; for (let i = 0; i < a.length; i += 2) P.push([a[i], a[i + 1]]);
+            const now = minNow(), last = P[P.length - 1];
+            let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
+            P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(45, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
+            // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
+            const rates = [], waits = [], peaks = [], lasts = [];
+            let peak = null, zeroAt = null;
+            for (let i = 1; i < P.length; i++) {
+              const [t0, q0] = P[i - 1], [t1, q1] = P[i];
+              if (rise(q0, q1)) {
+                if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, nextTick(t0) - zeroAt));
+                if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
+                zeroAt = null;
+              } else if (q0 === 0 && q1 === 0) {
+                if (t1 - t0 > 90) zeroAt = null; // a gap while empty: a whole restock may have come and gone unseen
+              } else if (q1 === 0 && q0 > 0) {
+                zeroAt = t1 - t0 <= 90 ? t0 + (t1 - t0) / 2 : null;
+                if (peak && zeroAt != null && zeroAt > peak[0]) { rates.push(peak[1] / (zeroAt - peak[0])); lasts.push(zeroAt - peak[0]); }
+                peak = null;
+              }
+            }
+            // The current decline since the last restock, up to the first empty reading.
+            let j = P.length - 1;
+            while (j > 0 && !rise(P[j - 1][1], P[j][1])) j--;
+            let run = P.slice(j);
+            const z = run.findIndex(p => p[1] === 0);
+            if (z > 0) run = run.slice(0, z + 1);
+            let rateNow = null;
+            if (run.length >= 3) {
+              const drop = run[0][1] - run[run.length - 1][1], dt = run[run.length - 1][0] - run[0][0];
+              if (drop >= 5 && dt >= 15) rateNow = drop / dt;
+            }
+            let emptySince = null;
+            if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && P[i][0] - P[i - 1][0] <= 90) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
+            const histRate = median(rates);
+            r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
+              peak: median(peaks), sellMin: median(lasts), restocks: waits.length, waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
+          }
+          trendCache.set(k, r);
+          return r;
+        }
+
+        // Chance the item still has `need` units when you land, if you leave `leaveIn` minutes from now.
+        // Trips leaving soon use the live projection; later trips use how often the item has been in stock.
+        // Until there's enough history: 90% for a short flight down to 30% for a 3.5 h+ flight.
+        const rateTxt = v => (v >= 1 ? Math.round(v) : v >= 0.1 ? v.toFixed(1) : v.toFixed(2)) + "/min";
+        const prior = ow => Math.max(0.3, Math.min(0.9, 1 - ow / 300));
+        // Minutes until you're standing in this country, if you're already there or flying to it; otherwise null.
+        function etaMin(code) {
+          const w = where();
+          if (w.code !== code) return null;
+          return w.state === "abroad" ? 0 : w.state === "outbound" ? Math.max(0, (w.landAt - Date.now() / 1000) / 60) : null;
+        }
+        function chance(code, it, need, s, leaveIn) {
+          // Already on the way (or there): what counts is the time left until you land, not a full flight from Torn.
+          const eta = leaveIn <= 0.5 ? etaMin(code) : null;
+          return Object.assign(chanceAt(code, it, need, s, leaveIn, eta), { eta });
+        }
+        function chanceAt(code, it, need, s, leaveIn, eta) {
+          const ow = eta != null ? eta : oneWay(code, s), arrive = leaveIn + ow;
+          const tr = trend(code, it.id), x = outside(code, it.id);
+          const learned = tr && tr.span >= 6 * 60;
+          if (leaveIn > 45) return learned && tr.inStock != null ? { p: Math.min(0.95, tr.inStock), why: "share", tr } : { p: prior(ow), why: "prior", tr };
+          const own = !!tr && tr.span >= 60;                    // this device's log can project the item
+          if (!own && !x) return { p: prior(ow), why: "prior", tr };
+          const age = own ? Math.max(0, minNow() - tr.last) : Math.max(0, ageMin(code) || 0); // minutes since the reading
+          const rate = own && tr.rate ? tr.rate : x && x.rate ? x.rate : null, ext = !!rate && !(own && tr.rate);
+          const soft = p => ext && x.rateLow ? 0.5 + (p - 0.5) * 0.7 : p; // a low-confidence outside rate counts for less
+          if (it.qty > 0) {
+            if (rate) {
+              const left = it.qty - rate * (arrive + age) * 1.15; // 15% margin for bursts of buyers
+              if (left >= need) return { p: soft(0.9), why: "left", left, tr, rate, ext };
+              if (left > 0) return { p: 0.55, why: "left", left, tr, rate, ext };
+              const out = it.qty / rate - age; // minutes from now until it's empty
+              if (own && tr.wait != null) { if (out + tr.wait < arrive - 5) return { p: 0.45, why: "refill", out, tr, rate, ext }; }
+              else if (x && x.next != null && x.next < arrive - 5) return { p: 0.45, why: "refillx", out, back: x.next, src: x.src, tr, rate, ext };
+              return { p: soft(0.1), why: "gone", out, tr, rate, ext };
+            }
+            if (!own) return { p: prior(ow), why: "prior", tr };
+            return { p: learned ? Math.min(0.95, Math.max(0.8, tr.inStock || 0)) : 0.8, why: "steady", tr };
+          }
+          if (own && tr.wait != null && tr.emptySince != null) {
+            const back = nextTick(tr.emptySince + tr.wait) - minNow();
+            return back <= arrive - 5 ? { p: 0.5, why: "restock", back, tr } : { p: 0.05, why: "empty", back, tr };
+          }
+          if (x && x.next != null) return x.next <= arrive - 5 ? { p: 0.5, why: "restock", back: x.next, src: x.src, tr } : { p: 0.05, why: "empty", back: x.next, src: x.src, tr };
+          return own ? { p: 0.1, why: "empty", tr } : { p: prior(ow), why: "prior", tr };
+        }
+        // Expected profit: chance the main item is there × the plan, plus the rest × the best backup without it.
+        // The load to buy if the main item is gone. Items that are themselves likely gone by landing are left
+        // out, and the rest are valued at their own odds, so a backup can't rest on stock that won't be there.
+        function backupLoad(code, s, leaveIn, mainId) {
+          const ex = new Set([mainId]); let b;
+          for (let k = 0; k < 8; k++) {
+            b = loadout(code, s, null, ex);
+            const odds = b.picks.map(p => ({ p, c: chance(code, p.it, p.n, s, leaveIn).p }));
+            const gone = odds.filter(o => o.c < 0.45);
+            if (!gone.length) {
+              b.odds = odds; b.exp = b.net - odds.reduce((t, o) => t + (1 - o.c) * o.p.n * o.p.it.unit, 0);
+              return b;
+            }
+            gone.forEach(o => ex.add(o.p.it.id));
+          }
+          b.odds = []; b.exp = b.net; return b;
+        }
+        function withRisk(l, s, leaveIn) {
+          if (!l.picks.length) return Object.assign(l, { risk: null, exp: l.net, expHour: l.perHour });
+          const top = l.picks.reduce((a, b) => b.n * b.it.unit > a.n * a.it.unit ? b : a);
+          const c = chance(l.code, top.it, top.n, s, leaveIn);
+          const b = backupLoad(l.code, s, leaveIn, top.it.id);
+          const exp = c.p * l.net + (1 - c.p) * b.exp;
+          return Object.assign(l, { risk: Object.assign(c, { top, backup: b }), exp, expHour: exp / (l.mins / 60) });
+        }
+        // Safe ranking (on unless switched off in Settings): trips are valued at their expected profit, counting
+        // the chance the main item is gone when you land. Off = assume everything is in stock ("most profit").
+        const safe = () => cfg.safeRank !== false;
+        // What a trip is worth: what you bring home, plus (when a trip carries one) what you sell on the way out.
+        const outProfit = l => cfg.exports !== false && l.out ? l.out.profit : 0;
+        const val = l => (safe() ? l.exp : l.net) + outProfit(l);
+        const valHour = l => (safe() ? l.expHour : l.perHour) + (l.mins ? outProfit(l) / (l.mins / 60) : 0);
+
+        function riskTag(r) {
+          if (!r) return "";
+          if (r.why === "prior") return `<span class="tag mu" title="Not enough stock history yet">Learning</span>`;
+          return r.p >= 0.75 ? `<span class="tag live">Likely there</span>` : r.p >= 0.45 ? `<span class="tag warn">May sell out</span>` : `<span class="tag bad">Likely gone</span>`;
+        }
+        // One or two sentences on the main item's stock outlook.
+        function outlook(l, s) {
+          const r = l.risk; if (!r) return "";
+          const nm = esc(r.top.it.name), tr = r.tr, rv = r.rate || (tr && tr.rate), rate = rv ? `${rateTxt(rv)}${r.ext ? " (community average)" : ""}` : "";
+          const at = m => clock((hist.base + minNow() + m) * 60);
+          const there = r.eta != null && r.eta < 1;
+          const ow = r.eta == null ? `${dur(oneWay(l.code, s))} flight` : there ? "you're there now" : `you land in ${dur(r.eta)}`;
+          const land = there ? "now" : "when you land", pre = there ? "before you can buy" : "before you land";
+          let t;
+          if (r.why === "prior") t = `Still learning ${nm}'s stock (needs about an hour of readings for a projection, 6 h for patterns). Until then it assumes a ${Math.round(r.p * 100)}% chance it's there ${r.eta == null ? `after a ${ow}` : land}.`;
+          else if (r.why === "share") t = `${nm} was in stock ${Math.round(r.p * 100)}% of the time over the last ${Math.round(tr.span / 60)} h.`;
+          else if (r.why === "left") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. About ${Math.max(0, Math.round(r.left)).toLocaleString()} left ${land} (${ow})${r.left < r.top.n ? `, less than your ${r.top.n}` : ""}.`;
+          else if (r.why === "gone") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}, so it likely sells out around ${at(r.out)}, ${pre} (${ow}).`;
+          else if (r.why === "refillx") t = r.back > r.out ? `${nm} likely sells out around ${at(r.out)}, but a restock is expected around ${at(r.back)} (${r.src}), before you land.`
+            : `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. A restock is expected around ${at(r.back)} (${r.src}), before you land, but it may sell out again by then.`;
+          else if (r.why === "refill") t = `${nm} likely sells out around ${at(r.out)}, but it usually restocks about ${Math.round(tr.wait)} min after selling out, so it may be back when you land.`;
+          else if (r.why === "steady") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock and not dropping noticeably lately.`;
+          else if (r.why === "restock" && r.src) t = `${nm} is sold out, but a restock is expected around ${at(r.back)} (${r.src}), before you land.`;
+          else if (r.why === "restock") t = `${nm} is sold out, but usually restocks after about ${Math.round(tr.wait)} min: around ${at(r.back)}, before you land.`;
+          else t = `${nm} is sold out${r.back != null ? ` and isn't expected back until around ${at(r.back)}${r.src ? ` (${r.src})` : ""}` : ""}.`;
+          if (tr && tr.span >= 6 * 60 && r.why !== "share" && tr.inStock != null) t += ` In stock ${Math.round(tr.inStock * 100)}% of the last ${Math.round(tr.span / 60)} h.`;
+          return t;
+        }
+        function histInfo() {
+          const ks = Object.keys(hist.s);
+          if (!ks.length) return { items: 0, hours: 0 };
+          const first = Math.min(...ks.map(k => hist.s[k][0]));
+          return { items: ks.length, hours: Math.max(0, (minNow() - first) / 60) };
+        }
+
+        // Background learning: one YATA check every 10 minutes while a Torn page is open and visible.
+        async function learnTick() {
+          if (!cfg.learn || root || document.visibilityState === "hidden") return;
+          const y = LS.get("ttp_yata", null);
+          if (y && Date.now() - y.fetched < LEARN_EVERY) return;
+          try { await loadYata(true); } catch (e) { /* try again next time */ }
+          loadModel(false).catch(() => {});
+          loadRemoteLog(false).catch(() => {});
+        }
+
+        // ---------- Restock-timed departures ----------
+        // For an item, when should you take off? Uses the log's sell rate, how long a restock lasts and the usual
+        // wait between selling out and restocking. Restocks land on quarter-hour ticks; aim to land just after one.
+        // Minutes after the expected restock to land (your setting; negative = land early and wait there).
+        const landAfter = () => { const n = Number(cfg.landAfter); return cfg.landAfter === "" || cfg.landAfter == null || !isFinite(n) ? 2 : Math.max(-30, Math.min(60, n)); };
+        const gapWord = m => { const n = Math.round(m); return n > 0 ? `${n} min after` : n < 0 ? `${-n} min before` : "right on"; };
+        const gapTxt = m => { const n = Math.round(m); return n > 0 ? `${n} min after it` : n < 0 ? `${-n} min before it` : "right as it restocks"; };
+        // Sell rate and restock timing come from this device's log once it has watched the item restock; until
+        // then from the outside sources (Prombot's next restock, the community model), marked ext / rateExt.
+        // win (optional): flying hours as minutes from now, { min: earliest take-off, max: latest take-off that
+        // still gets you home by the plan's end }. A departure is never suggested outside them.
+        // #110 How long a restock usually lasts before it sells out, in minutes, best source first:
+        // 1) your log saw restocks run out, 2) usual restock size ÷ sell rate (your log or the community model),
+        // 3) share of time in stock × restock cycle (needs a log at least one cycle long), 4) a tenth of the cycle.
+        function lasts(code, it, cycleMin) {
+          const tr = trend(code, it.id), x = outside(code, it.id);
+          if (tr && tr.sellMin) return { min: tr.sellMin, src: "your log" };
+          const rate = (tr && tr.rate) || (x && x.rate) || null;
+          if (tr && tr.peak && rate) return { min: tr.peak / rate, src: "sell rate" };
+          if (cycleMin && tr && tr.inStock != null && tr.span >= cycleMin) return { min: tr.inStock * cycleMin, src: "time in stock" };
+          return cycleMin ? { min: cycleMin * 0.1, src: "guess" } : null;
+        }
+        function predict(code, it, s, win) {
+          const tr = trend(code, it.id), x = outside(code, it.id), ow = oneWay(code, s);
+          if (!tr && !x) return { kind: "unknown", ow };
+          const now = minNow(), age = tr ? Math.max(0, now - tr.last) : Math.max(0, ageMin(code) || 0);
+          const rate = (tr && tr.rate) || (x && x.rate) || null, rateExt = !!rate && !(tr && tr.rate);
+          const own = !!tr && tr.wait != null;                   // seen it sell out and restock here
+          const ls = lasts(code, it, null), lastsFor = ls ? ls.min : null; // minutes a restock usually lasts (measured only)
+          const base = { tr, x, ow, rate, rateExt };
+          let restock, out = null, overdue = false, ext = false, skipped = false;
+          if (it.qty > 0) {
+            if (!rate) return Object.assign(base, { kind: tr ? "steady" : "open" });
+            out = it.qty / rate - age;                          // minutes from now until it sells out
+            if (out >= ow * 1.15 + 5) return Object.assign(base, { kind: "lasts", out, leaveBy: out / 1.15 - 5 - ow });
+            if (own) restock = nextTick(now + Math.max(0, out) + tr.wait) - now;
+            else if (x && x.next != null) { restock = x.next; ext = true; }
+            else return Object.assign(base, { kind: "sellsout", out });
+          } else if (own && tr.emptySince != null) {
+            restock = nextTick(tr.emptySince + tr.wait) - now;
+            if (restock < 0) { overdue = true; restock = nextTick(now) - now; }
+          } else if (x && x.next != null) { restock = x.next; ext = true; }
+          else return Object.assign(base, { kind: "empty" });
+          const cycle = ext ? x.interval : lastsFor ? lastsFor + tr.wait : null;
+          let leaveIn = restock + landAfter() - ow;
+          // Too late to land on this restock? Fine if it should still have stock when you land; otherwise aim for the next one.
+          if (leaveIn < 0) {
+            const late = -leaveIn;
+            if (lastsFor && late <= lastsFor * 0.5) leaveIn = 0;
+            else if (cycle) {
+              let g = 0; while (leaveIn < 0 && g++ < 50) { restock += cycle; leaveIn += cycle; }
+              if (!ext) restock = nextTick(now + restock) - now;
+              leaveIn = Math.max(0, restock + landAfter() - ow); skipped = true;
+            }
+            else return Object.assign(base, { kind: "miss", restock, ext });
+          }
+          if (win && leaveIn < win.min) { // can't leave yet (not home, or before your start time)
+            const late = win.min - leaveIn;
+            if (lastsFor && late <= lastsFor * 0.5) leaveIn = win.min;
+            else if (cycle) {
+              let g = 0; while (leaveIn < win.min && g++ < 200) { restock += cycle; leaveIn += cycle; }
+              if (!ext) { restock = nextTick(now + restock) - now; leaveIn = Math.max(win.min, restock + landAfter() - ow); }
+              skipped = true; overdue = false;
+            }
+            else return Object.assign(base, { kind: "miss", restock, ext });
+          }
+          return Object.assign(base, { kind: "timed", restock, leaveIn, landIn: leaveIn + ow, overdue, lastsFor, out, ext, skipped, after: !!win && leaveIn > win.max });
+        }
+        // Each country's most profitable items on a full load, whether or not they're in stock right now.
+        function timingRows(s) {
+          const rows = [];
+          enabledCountries().forEach(code => {
+            const mins = tripMin(code, s), ticket = ticketCost(code, s);
+            shop(code).filter(it => usable(it) && it.unit > 0).map(it => {
+              const cap = s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0);
+              const n = Math.max(0, Math.min(cap, isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : cap));
+              const net = n * it.unit - ticket;
+              return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket };
+            }).filter(r => r.n > 0 && r.net > 0).sort((a, b) => b.net - a.net).slice(0, 2).forEach(r => {
+              // Already there or flying there: no take-off to time. What matters is the next restock against when you land.
+              const eta = etaMin(code);
+              rows.push(Object.assign(r, { p: eta != null ? { kind: "there", eta, ow: oneWay(code, s), rs: nextRestock(code, r.it) } : predict(code, r.it, s, flyWin(code, s)) }));
+            });
+          });
+          const rank = r => r.p.kind === "there" ? -1 : (r.p.kind === "timed" && !r.p.after) || r.p.kind === "lasts" || r.p.kind === "steady" ? 0 : 1;
+          return rows.sort((a, b) => rank(a) - rank(b) || b.perHour - a.perHour);
+        }
+        const isDepart = (code, id) => (cfg.departs || []).some(d => d.code === code && d.id === id);
+        const nowSec = () => Date.now() / 1000;
+        const inTxt = m => m <= 0.5 ? "now" : "in " + dur(m);
+        function timingText(r, s) {
+          const p = r.p, tr = p.tr, x = p.x, at = m => clock(nowSec() + m * 60), qty = r.it.qty.toLocaleString();
+          const rate = p.rate ? `${rateTxt(p.rate)}${p.rateExt ? " (community average)" : ""}` : "";
+          const seen = tr && tr.restocks ? ` Seen ${tr.restocks} restock${tr.restocks === 1 ? "" : "s"}${tr.waitLo != null && tr.waitHi > tr.waitLo ? `, ${Math.round(tr.waitLo)}–${Math.round(tr.waitHi)} min after selling out` : `, about ${Math.round(tr.wait)} min after selling out`}.` : "";
+          const xNext = x && x.next != null ? `${at(x.next)} (${x.src})` : "";
+          if (p.kind === "timed") {
+            const what = r.it.qty > 0 ? `${qty} left${p.out != null ? `, likely gone by ${at(Math.max(0, p.out))}` : ""}.` : p.overdue ? "Sold out, restock due any time." : "Sold out.";
+            const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}.`;
+            if (p.after) return `${what} ${when}<br>That's outside your flying hours (home by ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
+            const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
+            return `${what} ${when}<br>${go}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
+          }
+          if (p.kind === "there") {
+            const here = p.eta < 1, land = here ? "You're there now." : `You land at <b>${at(p.eta)}</b>.`, rs = p.rs;
+            const stock = r.it.qty > 0 ? `${qty} in stock.` : "Sold out.";
+            if (!rs) return `${stock} ${land}${r.it.qty > 0 ? "" : " No restock estimate for it yet."}`;
+            if (rs.due) return `${stock} ${land} A restock is due any time.`;
+            const gap = Math.round(rs.min - p.eta), when = `<b>${at(rs.min)}</b> (${rs.src})`;
+            if (gap > 0) return `${stock} ${land} Next restock expected about ${when}, ${here ? `in ${dur(rs.min)}` : `${dur(gap)} after you land`}${r.it.qty > 0 ? "." : ": <b>wait there for it</b>."}`;
+            return `${stock} ${land} Next restock expected about ${when}, ${dur(-gap)} before you land.`;
+          }
+          if (p.kind === "lasts") return `${qty} in stock, selling about ${rate}. <b>Leave any time in the next ${dur(Math.max(0, p.leaveBy))}</b> and it should still be there.`;
+          if (p.kind === "steady") return `${qty} in stock and not dropping noticeably. <b>Leave any time.</b>`;
+          if (p.kind === "open") return `${qty} in stock. No sell rate known for it yet, so it can't be timed.${xNext ? ` Next restock expected about ${xNext}.` : ""}`;
+          if (p.kind === "sellsout") return `${qty} left, likely gone around ${at(Math.max(0, p.out))}, before you'd land. No restock time known for this item yet, so the next one can't be timed.`;
+          if (p.kind === "miss") return `You'd land too long after the next restock (${at(p.restock)}) and there isn't enough history to time the one after.`;
+          if (p.kind === "empty") return `Sold out. No restock time known for this item yet. The log needs to watch it sell out and come back once.`;
+          return "No stock history for this item yet.";
+        }
+        function timingHTML(s) {
+          const rows = timingRows(s), h = histInfo();
+          if (!rows.length) return `${destHTML(s)}<p class="msg">Nothing profitable in your picked destinations.</p>`;
+          return `${destHTML(s)}
+            <div class="card"><div class="fg">
+              <label for="ttp-land">Land after restock (minutes)<span class="h">0 = right on it. Tap − below 0 to land early and wait there</span></label><span class="fx"><button type="button" class="stp" data-a="landstep" data-d="-1" aria-label="One minute earlier">−</button><input id="ttp-land" type="number" min="-30" max="60" step="1" data-f="landAfter" value="${esc(landAfter())}"><button type="button" class="stp" data-a="landstep" data-d="1" aria-label="One minute later">+</button></span>
+            </div></div>
+            <div class="list">${rows.map(r => {
+              const on = isDepart(r.code, r.it.id), can = r.p.kind === "timed" && !r.p.after && r.p.leaveIn > 0.5;
+              const tag = r.p.kind === "there" ? `<span class="tag here">${r.p.eta < 1 ? "You're here" : "On your way"}</span>` : r.p.kind === "timed" && r.p.after ? '<span class="tag mu">After hours</span>' : r.p.kind === "timed" ? (r.p.leaveIn <= 0.5 ? '<span class="tag live">Leave now</span>' : `<span class="tag here">Leave ${clock(nowSec() + r.p.leaveIn * 60)}</span>`)
+                : r.p.kind === "lasts" || r.p.kind === "steady" ? '<span class="tag live">In stock</span>' : r.p.kind === "open" ? '<span class="tag mu">In stock now</span>' : '<span class="tag mu">Can\'t time yet</span>';
+              return `<div class="row"><div class="r1"><span class="nm">${flagName(r.code)}${tag}</span><span class="ph">${short(r.perHour)}/hr</span></div>
+                <div class="r2">${r.n}× ${esc(r.it.name)} · <b>${short(r.net)}</b> a trip · costs ${short(r.need)} · ${dur(r.p.ow)} flight</div>
+                <div class="r2">${timingText(r, s)}</div>
+                ${can || on ? `<div class="acts" style="margin-top:8px"><button type="button" data-a="depart" data-code="${r.code}" data-id="${r.it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "Alert set ✓" : "Alert me when it's time"}</button></div>` : ""}</div>`;
+            }).join("")}</div>
+            <p class="msg">${timingHours() ? `Flying hours: ${(() => { const f = flyHours(s); return `${f.start - nowSec() < 60 ? "now" : clock(f.start)} to home by ${clock(f.end)}`; })()} (set on Plan; switch off in Settings to see all hours).` : "Showing take-offs at any hour (plan hours are off in Settings)."} Alerts are added to the Plan${timingHours() ? "" : " only if they fit its hours"}.</p>
+            <p class="msg">Best two items per country. Times are estimates from ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : h.hours < 48 ? Math.round(h.hours) + " h" : Math.round(h.hours / 24) + " days"} of stock history${cfg.outside ? " and outside sources" : ""}.</p>`;
+        }
+        // Depart alerts: a banner on any Torn page when it's time to leave (only while you're in Torn).
+        let depEl = null; const depFired = {};
+        function departTick() {
+          const list = cfg.departs || [];
+          const hide = () => { if (depEl) { depEl.remove(); depEl = null; } };
+          if (!list.length || !yata || !items) return hide();
+          const w = LS.get("ttp_where", null);
+          if (w && w.state !== "home" && Date.now() - w.t < 6 * 36e5) return hide();
+          const s = setup(), lead = Number(cfg.departLead) || 0;
+          const due = list.map(d => { const it = shop(d.code).find(x => x.id === d.id); return it ? { d, it, p: predict(d.code, it, s, flyWin(d.code, s)) } : null; })
+            .filter(x => x && x.p.kind === "timed" && !x.p.after && x.p.leaveIn <= lead).sort((a, b) => a.p.leaveIn - b.p.leaveIn);
+          if (!due.length) return hide();
+          const x = due[0], key = x.d.code + ":" + x.d.id + ":" + Math.round((hist.base + minNow() + x.p.restock) / 15);
+          if (!depEl) {
+            depEl = document.createElement("div"); depEl.id = "ttp-depbar"; depEl.setAttribute("role", "status");
+            depEl.addEventListener("click", e => { const b = e.target.closest("[data-d]"); if (!b) return; cfg.departs = (cfg.departs || []).filter(d => !(d.code === b.dataset.code && d.id === +b.dataset.id)); save(); hide(); render(); });
+            HUB.stack().appendChild(depEl);
+          }
+          depEl.innerHTML = `<div><b>✈ ${x.p.leaveIn <= 0.5 ? "Leave now" : "Leave " + inTxt(x.p.leaveIn)} for ${esc(COUNTRIES[x.d.code].name)}</b><br><span class="m">Lands ${clock(nowSec() + x.p.landIn * 60)}, ${gapWord(x.p.landIn - x.p.restock)} the ${esc(x.it.name)} restock expected about ${clock(nowSec() + x.p.restock * 60)}.</span></div>
+            <div class="a"><a class="go" href="${TRAVEL_URL}">Travel agency</a><button type="button" data-d="1" data-code="${x.d.code}" data-id="${x.d.id}">Done</button></div>`;
+          if (!depFired[key]) { depFired[key] = 1; try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) {} depBeep(); }
+        }
+        let depAudio = null;
+        function depBeep() {
+          try {
+            depAudio = depAudio || new (window.AudioContext || window.webkitAudioContext)();
+            const o = depAudio.createOscillator(), g = depAudio.createGain();
+            o.frequency.value = 660; g.gain.value = 0.08; o.connect(g); g.connect(depAudio.destination); o.start(); o.stop(depAudio.currentTime + 0.25);
+          } catch (e) {}
+        }
+
+        // ---------- Model ----------
+        function setup() {
+          const p = (me && me.perks) || (meLast && meLast.perks);
+          const method = cfg.method === "auto" ? (p ? p.method : "standard") : cfg.method;
+          const book = cfg.book === "auto" ? !!(p && p.book) : cfg.book === "on";
+          let general = METHODS[method].base + (p ? p.bonus : 0);
+          let flower = p ? p.flower : 0, plushie = p ? p.plushie : 0;
+          if (cfg.special !== "auto") { flower = cfg.special === "flower" ? 5 : 0; plushie = cfg.special === "plushie" ? 5 : 0; }
+          if (cfg.capOverride !== "" && Number(cfg.capOverride) > 0) general = Number(cfg.capOverride);
+          if (cfg.tourism) general *= 2;
+          const cash = cfg.maxCash !== "" && Number(cfg.maxCash) >= 0 ? Number(cfg.maxCash) : (me && me.cash != null ? me.cash : Infinity);
+          return { method, book, general, flower, plushie, cash, mult: METHODS[method].mult * (book ? BOOK_MULT : 1) };
+        }
+        const oneWay = (code, s) => Math.max(1, Math.round(COUNTRIES[code].min * s.mult));
+        const tripMin = (code, s) => 2 * oneWay(code, s) + Number(cfg.transfer || 0);
+        function ticketCost(code, s) {
+          if (s.method === "standard") return COUNTRIES[code].ticket;
+          if (s.method === "business") { const bct = items && Object.entries(items.map).find(([, v]) => v[0] === "Business Class Ticket"); return bct ? bct[1][2] : 0; }
+          return 0;
+        }
+        // What a city shop in Torn pays for an item (fixed price, no fee, no waiting for a buyer).
+        // Torn's item list gives some items a sell price even though no shop takes them. Checked in game: none buys Xanax.
+        const NO_SHOP = new Set(["xanax"]);
+        const npcOf = id => (items && items.map[id] && !NO_SHOP.has(String(items.map[id][0]).toLowerCase()) && Number(items.map[id][3])) || 0;
+        // How an item is valued: "best" = whichever pays more, the Item Market (after your fee) or a city shop;
+        // "npc" = shop price only; "market" = market only.
+        let saleMode = "best";
+        const withMode = (m, fn) => { const old = saleMode; saleMode = m; try { return fn(); } finally { saleMode = old; } };
+        // Which shop in Torn buys each contraband item (Torn wiki, Nov 2026). "Nikeh?" = not stated on the wiki;
+        // a guess from Nikeh's own description, which asks for "exotic ingredients".
+        const SHOP_FOR = { "natural pearls": "Jewelry Store", "ambergris lump": "Jewelry Store", "uncut diamonds": "Jewelry Store",
+          "insulin": "Pharmacy", "ephedrine powder": "Pharmacy", "ergotamine ampoule": "Pharmacy", "safrole oil": "Pharmacy",
+          "bearer bond": "Pawn Shop", "counterfeit manga": "Pawn Shop",
+          "pangolin scales": "Nikeh", "tiger bone powder": "Nikeh", "whale meat": "Nikeh",
+          "bear gall": "Nikeh?", "shark fin": "Nikeh?", "turtle shell": "Nikeh?" };
+        const shopOfName = n => SHOP_FOR[String(n || "").toLowerCase()] || "";
+        const shopOf = it => shopOfName(it.name);
+        // Nikeh Performance only opens after the Sports Administration course. edu.nikeh: true/false, or edu null = not known.
+        // Nikeh unlocked? Your Settings choice if you've made one, otherwise your education (unknown = yes).
+        const nikehOn = () => cfg.nikeh != null ? !!cfg.nikeh : !(edu && edu.nikeh === false);
+        const lockedName = n => /^Nikeh/.test(shopOfName(n)) && !nikehOn();
+        const shopLocked = it => lockedName(it.name);
+        const npcUse = id => (items && items.map[id] && lockedName(items.map[id][0]) ? 0 : npcOf(id)); // a shop you can't enter pays nothing
+        const sellOf = id => {
+          if (saleMode === "npc") return npcOf(id);
+          const base = live[id] ? live[id].price : (items && items.map[id] ? items.map[id][2] : 0);
+          const mkt = base * (1 - (Number(cfg.tax) || 0) / 100);
+          return saleMode === "best" && cfg.shopSale !== false ? Math.max(mkt, npcUse(id)) : mkt;
+        };
+        const viaShop = id => saleMode !== "market" && cfg.shopSale !== false && npcUse(id) > 0 && npcUse(id) >= withMode("market", () => sellOf(id));
+        const ageMin = code => yata && yata.stocks[code] && yata.stocks[code].update ? (Date.now() / 1000 - yata.stocks[code].update) / 60 : null;
+
+        // All shop items in a country with your numbers.
+        function shop(code) {
+          const st = yata && yata.stocks[code] && yata.stocks[code].stocks || [];
+          return st.map(s => {
+            const info = items && items.map[s.id];
+            const type = info ? info[1] : "";
+            const sell = sellOf(s.id);
+            return { id: s.id, name: s.name || (info && info[0]) || ("Item " + s.id), type, group: groupOf(type), qty: Number(s.quantity) || 0, cost: Number(s.cost) || 0, sell, unit: sell - (Number(s.cost) || 0), live: !!live[s.id], shop: viaShop(s.id) };
+          });
+        }
+        const usable = it => cfg.types[it.group] && !cfg.blacklist.includes(it.id) && it.cost > 0 && it.sell > 0;
+
+        // Best load for one trip: fill flower/plushie bonus slots first, then general slots, within stock and cash.
+        function loadout(code, s, onlyId, exclude) {
+          const pool = shop(code).filter(it => usable(it) && it.unit > 0 && (onlyId == null || it.id === onlyId) && !(exclude && exclude.has(it.id)) && (!cfg.respectStock || it.qty > 0));
+          const tryOrder = order => {
+            let gen = s.general, fl = s.flower, pl = s.plushie, cash = s.cash; const picks = [];
+            for (const it of [...pool].sort(order)) {
+              const stock = cfg.respectStock ? it.qty : Infinity;
+              const special = it.group === "flower" ? fl : it.group === "plushie" ? pl : 0;
+              const n = Math.min(stock, special + gen, it.cost > 0 ? Math.floor(cash / it.cost) : Infinity);
+              if (n <= 0) continue;
+              const fromSpecial = Math.min(n, special);
+              if (it.group === "flower") fl -= fromSpecial; else if (it.group === "plushie") pl -= fromSpecial;
+              gen -= n - fromSpecial; cash -= n * it.cost;
+              picks.push({ it, n });
+              if (gen <= 0 && fl <= 0 && pl <= 0) break;
+            }
+            const profit = picks.reduce((t, p) => t + p.n * p.it.unit, 0);
+            return { picks, profit, spend: picks.reduce((t, p) => t + p.n * p.it.cost, 0) };
+          };
+          const a = tryOrder((x, y) => y.unit - x.unit), b = tryOrder((x, y) => y.unit / y.cost - x.unit / x.cost);
+          const best = b.profit > a.profit ? b : a;
+          const ticket = ticketCost(code, s), mins = tripMin(code, s);
+          const net = best.profit - ticket;
+          return Object.assign(best, { code, ticket, net, mins, perHour: net / (mins / 60), units: best.picks.reduce((t, p) => t + p.n, 0) });
+        }
+        const enabledCountries = () => Object.keys(COUNTRIES).filter(c => cfg.countries[c]);
+        // Trips leaving Torn now, best first (by expected profit per hour in Safe mode).
+        function trips(s) { return enabledCountries().map(c => withOut(withRisk(loadout(c, s), s, 0), s)).sort((a, b) => valHour(b) - valHour(a)); }
+
+        // Work something out as if every item were in stock (for showing what a sold-out item would make).
+        const anyStock = fn => { const rs = cfg.respectStock; cfg.respectStock = false; try { return fn(); } finally { cfg.respectStock = rs; } };
+        const stockFirst = (a, b) => (a.out ? 1 : 0) - (b.out ? 1 : 0) || b.perHour - a.perHour; // in stock first, sold out at the bottom
+        // Every item every picked country sells, in four groups: buyable now, sold out, more than your cash,
+        // and not worth it (loses money, type switched off, hidden, or no price known).
+        function itemRows(s, codes) {
+          const rows = [], rich = Object.assign({}, s, { cash: Infinity });
+          // Types switched off in Settings (e.g. weapons & armor) are left out completely.
+          (codes || enabledCountries()).forEach(c => shop(c).filter(it => it.cost > 0 && cfg.types[it.group]).forEach(it => {
+            const out = it.qty <= 0, base = { it, code: c, out };
+            const why = !cfg.types[it.group] ? "type" : cfg.blacklist.includes(it.id) ? "hidden" : !(it.sell > 0) ? "noprice" : it.unit <= 0 ? "loss" : "";
+            if (why === "loss" && cfg.hideLoss) return;
+            if (why) return rows.push(Object.assign(base, { g: 3, why, n: 0, perHour: it.unit }));
+            const get = st => out ? anyStock(() => loadout(c, st, it.id)) : loadout(c, st, it.id);
+            let l = get(s), g = out ? 1 : 0;
+            if (!l.units) { l = get(rich); g = 2; }                 // can't afford even one: show the full load
+            if (!l.units || l.net <= 0) return cfg.hideLoss ? undefined : rows.push(Object.assign(base, { g: 3, why: "loss", n: 0, perHour: it.unit }));
+            rows.push(Object.assign(base, { g, n: l.units, net: l.net, perHour: l.perHour, mins: l.mins, need: l.spend + l.ticket }));
+          }));
+          return rows.sort((a, b) => a.g - b.g || b.perHour - a.perHour);
+        }
+
+        // ---- Exports: take items out of Torn and sell them to the shop abroad that stocks them ----
+        // Torn's rule (wiki, Travel): shops abroad buy back what they sell. A Black Market (drugs and contraband)
+        // pays its current price; every other shop pays 75% of its price. Everything you take uses a travel slot.
+        const CONTRABAND = new Set(["obsidian point", "bearer bond", "insulin", "bear gall", "quartz point", "shark fin", "turtle shell", "basalt point", "chert point", "patagonian fossil", "meteorite fragment", "chalcedony point", "ephedrine powder", "safrole oil", "ergotamine ampoule", "counterfeit manga", "whale meat", "tiger bone powder", "pangolin scales", "ambergris lump", "natural pearls", "uncut diamonds", "quartzite point"]);
+        // Torn's Traveling 2.0 announcement: cars, Halloween Baskets, parcels, presents and suitcases can't be
+        // taken abroad (suitcases add their slots automatically), so they are never offered as exports.
+        const noExport = it => it.type === "Car" || /suitcase|halloween basket|parcel|\bpresent\b/i.test(String(it.name || ""));
+        const isBlack = it => it.type === "Drug" || CONTRABAND.has(String(it.name || "").toLowerCase());
+        const tornPrice = id => live[id] ? live[id].price : (items && items.map[id] ? Number(items.map[id][2]) || 0 : 0); // what it costs to buy in Torn
+        // Each row: buy on the Item Market in Torn, carry out, sell to the shop abroad. `alt` = another country
+        // that sells the item cheaper than Torn's market right now (needs a trip there first to bring it home).
+        // The Item Market's real listings for an item, if looked up in the last 15 minutes: [[price, amount], …].
+        const liveBook = id => (live[id] && live[id].book && Date.now() - live[id].ts < 15 * 60e3 ? live[id].book : null);
+        // Each row: buy on the Item Market in Torn, carry out, sell to the shop abroad.
+        //  - With the real listings (after a refresh): walks them cheapest first and only counts units that cost less
+        //    than the shop pays, so one cheap listing can't make a whole load look profitable.
+        //  - Without them: an estimate from the item's market value, flagged `est` and never counted in a trip.
+        // `alt` = another country selling the item cheaper than Torn's market (needs a trip there first).
+        function exportRows(s, codes) {
+          const rows = [], all = Object.keys(COUNTRIES);
+          (codes || enabledCountries()).forEach(c => shop(c).filter(it => it.cost > 0 && !noExport(it) && cfg.types[it.group] && !cfg.blacklist.includes(it.id)).forEach(it => {
+            const black = isBlack(it), pays = black ? it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
+            const cap = s.general + (it.group === "flower" ? s.flower : 0) + (it.group === "plushie" ? s.plushie : 0);
+            const cash = isFinite(s.cash) ? Math.max(0, s.cash - ticketCost(c, s)) : Infinity;
+            let mkt, each, n, need, profit, short = false, est = !book, avail = null;
+            if (book) {
+              let cost = 0, got = 0; avail = 0;
+              for (const [p, a] of book) {
+                if (p >= pays) break;
+                avail += a;
+                const take = Math.min(a, cap - got, Math.floor((cash - cost) / p));
+                if (take > 0) { got += take; cost += take * p; }
+              }
+              short = avail > 0 && got === 0;                    // some pay, but you can't afford one
+              n = got; need = cost; profit = got * pays - cost;
+              mkt = got ? Math.round(cost / got) : book[0][0];   // what you'd really pay per item
+              each = got ? Math.round(profit / got) : pays - book[0][0];
+              if (short) { n = Math.min(cap, avail); need = n * book[0][0]; profit = 0; }
+            } else {
+              mkt = tornPrice(it.id);
+              each = mkt > 0 ? pays - mkt : -Infinity;
+              const can = each > 0 ? Math.min(cap, Math.floor(cash / mkt)) : 0;
+              n = can > 0 ? can : cap; short = each > 0 && can <= 0;
+              profit = each > 0 ? n * each : 0; need = each > 0 ? n * mkt : 0;
+            }
+            let alt = null;
+            all.forEach(o => { if (o === c) return; const x = shop(o).find(y => y.id === it.id); if (x && x.qty > 0 && x.cost > 0 && x.cost < pays && (!(mkt > 0) || x.cost < mkt) && (!alt || x.cost < alt.price)) alt = { price: x.cost, from: o }; });
+            if (!(mkt > 0) && !alt) return;                       // no Torn price known: nothing to say
+            rows.push({ it, code: c, black, pays, mkt, each, alt, cap, n, short, est, avail, profit, need, mins: tripMin(c, s) });
+          }));
+          // Order: checked and pays; pays on paper (unchecked); more than your cash; only from another country; loses money.
+          const grp = r => r.each > 0 ? (r.short ? 2 : r.est ? 1 : 0) : r.alt ? 3 : 4;
+          return rows.sort((a, b) => grp(a) - grp(b) || b.profit - a.profit || (b.alt ? b.pays - b.alt.price : 0) - (a.alt ? a.pays - a.alt.price : 0) || b.each - a.each);
+        }
+        // The best thing to buy on the market and sell at this destination on the way out (null if nothing pays).
+        function bestExport(code, s) { return exportRows(s, [code]).find(r => r.each > 0 && !r.short && !r.est) || null; }
+        // No export for the country you're already in or flying to: it's too late to buy anything for that flight.
+        const withOut = (l, s) => { l.out = etaMin(l.code) != null ? null : bestExport(l.code, s); return l; };
+        const outLine = l => cfg.exports !== false && l.out ? `<div class="r2 xo">Export: take ${l.out.n}× ${esc(l.out.it.name)} from the market (${short(l.out.need)}), sell there for <b>+${short(l.out.profit)}</b></div>` : "";
+
+        // Where you are: in Torn, abroad, or flying (and when you could next leave Torn).
+        function where() {
+          const t = me && me.travel, st = me && me.status;
+          const now = Date.now() / 1000;
+          const code = t && DEST_CODE[String(t.destination || "").toLowerCase()];
+          if (t && t.time_left > 0) {
+            if (!code) return { state: "returning", landAt: now + t.time_left };
+            return { state: "outbound", code, landAt: now + t.time_left };
+          }
+          if (code && (!st || /abroad/i.test(st.state || "") || !/okay|hospital|jail/i.test(st.state || ""))) return { state: "abroad", code };
+          return { state: "home" };
+        }
+
+        // Flying hours: from when you can next take off (now, your "From" time, or when you're back home) until
+        // the "Fly until" time. Same rules as the plan below.
+        function flyHours(s, anyTime) { // anyTime: ignore the "From" time (you still can't leave before you're home)
+          const w = where(), now = Date.now() / 1000;
+          let start = now;
+          if (w.state === "outbound" || w.state === "abroad") start = (w.state === "outbound" ? w.landAt : now) + (oneWay(w.code, s) + Number(cfg.transfer || 0)) * 60;
+          else if (w.state === "returning") start = w.landAt;
+          const at = (hhmm, after) => {
+            const [hh, mm] = String(hhmm).split(":").map(Number);
+            const d = new Date();
+            if (cfg.tct) d.setUTCHours(hh, mm, 0, 0); else d.setHours(hh, mm, 0, 0);
+            let t = d.getTime() / 1000;
+            while (t <= after) t += 86400;
+            return t;
+          };
+          if (!anyTime && cfg.from && /^\d{1,2}:\d{2}$/.test(cfg.from)) { const f = at(cfg.from, now - 60); if (f - now < 20 * 3600) start = Math.max(start, f); }
+          return { start, end: at(cfg.until || "23:00", start) };
+        }
+        // Take-off window in minutes from now. The Timing tab and its alerts follow your plan hours unless that is
+        // switched off in Settings; the Plan itself always does (strict).
+        const timingHours = () => cfg.timingHours !== false;
+        const flyWin = (code, s, strict) => {
+          const any = !strict && !timingHours(), f = flyHours(s, any), now = Date.now() / 1000;
+          return { min: Math.max(0, (f.start - now) / 60), max: any ? Infinity : (f.end - now) / 60 - tripMin(code, s) };
+        };
+
+        // Plan: the most profit you can make before your end time, coming back to Torn.
+        function plan(s) {
+          const w = where(), now = Date.now() / 1000;
+          const steps = [];
+          let start = now;
+          if (w.state === "outbound" || w.state === "abroad") {
+            const land = w.state === "outbound" ? w.landAt : now;
+            const l = withRisk(loadout(w.code, s), s, 0); // chance() counts only the time left until you land there
+            const back = land + (oneWay(w.code, s) + Number(cfg.transfer || 0)) * 60;
+            steps.push({ code: w.code, leave: land, abroad: land, back, l, first: w.state });
+            start = back;
+          } else if (w.state === "returning") start = w.landAt;
+          const at = (hhmm, after) => {
+            const [hh, mm] = String(hhmm).split(":").map(Number);
+            const d = new Date();
+            if (cfg.tct) d.setUTCHours(hh, mm, 0, 0); else d.setHours(hh, mm, 0, 0);
+            let t = d.getTime() / 1000;
+            while (t <= after) t += 86400;
+            return t;
+          };
+          if (cfg.from && /^\d{1,2}:\d{2}$/.test(cfg.from)) { const f = at(cfg.from, now - 60); if (f - now < 20 * 3600) start = Math.max(start, f); }
+          const end = at(cfg.until || "23:00", start);
+          const W = Math.floor((end - start) / 60);
+          // Trips you set an alert for on the Timing tab are fixed: they leave at their timed take-off, and the
+          // other trips are planned in the time before, between and after them.
+          const fixed = [], dropped = [];
+          (cfg.departs || []).forEach(d => {
+            const it = shop(d.code).find(x => x.id === d.id); if (!it) return;
+            const p = predict(d.code, it, s, flyWin(d.code, s, true));
+            if (p.kind !== "timed" || p.after) return;
+            const top = loadout(d.code, s);
+            // The item is often sold out right now (that's why it's timed), so its load ignores today's stock.
+            const only = () => { const rs = cfg.respectStock; cfg.respectStock = false; try { return loadout(d.code, s, d.id); } finally { cfg.respectStock = rs; } };
+            const l = withRisk(top.picks.length && top.picks[0].it.id === d.id ? top : only(), s, 60);
+            if (!l.picks.length) return;
+            l.exp = l.net; l.risk = null; // timed to land on the restock, so it counts at full value
+            withOut(l, s);
+            const leave = Math.max(start, now + p.leaveIn * 60);
+            fixed.push({ code: d.code, leave, abroad: leave + oneWay(d.code, s) * 60, back: leave + l.mins * 60, l, fixed: { it, restock: now + p.restock * 60 } });
+          });
+          fixed.sort((a, b) => a.leave - b.leave);
+          const keep = [];
+          fixed.forEach(f => { const last = keep[keep.length - 1]; if (f.back > end + 30 || (last && f.leave < last.back)) dropped.push(f); else keep.push(f); });
+          // Values use each item's usual availability (later trips can't use today's live stock).
+          // Later trips can't use today's live stock, so an item sold out right now still counts (at its usual odds).
+          const anyStock = fn => { const rs = cfg.respectStock; cfg.respectStock = false; try { return fn(); } finally { cfg.respectStock = rs; } };
+          const opts = enabledCountries().map(c => withOut(withRisk(anyStock(() => loadout(c, s)), s, 60), s)).filter(t => val(t) > 0 && t.mins <= W);
+          // #91 Restock timing. For a trip whose main item restocks on a pattern (your log or the community
+          // model), its odds depend on when you land: high just after a restock, low once it usually sells out.
+          // Each step picks the best profit per minute among: leave now, or wait so you land just after the next
+          // restock (and fly a short trip in the wait if one fits). Odds drift back to the usual average for
+          // restocks further ahead, since each predicted restock is less certain than the one before.
+          const cycCache = new Map();
+          const cyc = (code, it) => {
+            const k = code + ":" + it.id; if (cycCache.has(k)) return cycCache.get(k);
+            let r = null;
+            const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id);
+            const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
+            if (nr && nr.min != null && C && C >= 30) {
+              const L = lasts(code, it, C);
+              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src };
+            }
+            cycCache.set(k, r); return r;
+          };
+          const pAt = (cy, T, base) => {
+            const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
+            const w = Math.exp(-Math.max(0, j) / 3), aim = since < cy.D ? 0.85 : 0.05;
+            return Math.max(0, Math.min(1, base + (aim - base) * w));
+          };
+          const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
+          const liveCache = new Map();
+          const valAt = (o, dep) => {
+            if (!safe() || !o.risk) return { v: val(o), l: o };
+            if ((dep - now) / 60 <= 45) { // the next trip: today's live stock beats any pattern
+              const k = o.code + ":" + Math.round(dep / 60);
+              if (!liveCache.has(k)) liveCache.set(k, withOut(withRisk(loadout(o.code, s), s, Math.max(0, (dep - now) / 60)), s));
+              const l = liveCache.get(k); return { v: val(l), l, live: true };
+            }
+            const cy = cyc(o.code, o.risk.top.it); if (!cy) return { v: val(o), l: o };
+            const p = pAt(cy, dep + oneWay(o.code, s) * 60, o.risk.p), exp = p * o.net + (1 - p) * o.risk.backup.exp;
+            const l = Object.assign({}, o, { exp, expHour: exp / (o.mins / 60), risk: Object.assign({}, o.risk, { p }) });
+            return { v: val(l), l };
+          };
+          // #96 You switched the next trip to the safer option: fly that first (as many times as it said), then
+          // plan the rest of the day around it. The pick lapses once its trips should be over.
+          const fp = cfg.firstPick && cfg.firstPick.until > now && enabledCountries().includes(cfg.firstPick.code) ? cfg.firstPick : null;
+          let forcedLeft = fp ? Math.max(1, Number(fp.n) || 1) : 0;
+          const schedule = (t0, gapEnd) => {
+            const out = []; let t = t0;
+            for (let guard = 0; guard < 200 && t < gapEnd; guard++) {
+              if (forcedLeft > 0) {
+                const o = opts.find(x => x.code === fp.code) || withOut(withRisk(anyStock(() => loadout(fp.code, s)), s, 60), s);
+                if (o && o.mins && t + o.mins * 60 <= gapEnd) {
+                  const r = valAt(o, t), ow = oneWay(o.code, s) * 60;
+                  const step = { code: o.code, leave: t, abroad: t + ow, back: t + o.mins * 60, l: r.l, wait: 0, picked: true };
+                  if (r.live) step.now = r.l;
+                  out.push(step); t = step.back; forcedLeft--; continue;
+                }
+                forcedLeft = 0;
+              }
+              let best = null;
+              const consider = (v, span, first) => { if (v > 0 && span > 0 && (!best || v / span > best.v / best.span)) best = { v, span, first }; };
+              const nowV = opts.map(o => t + o.mins * 60 <= gapEnd ? valAt(o, t) : null);
+              opts.forEach((o, i) => {
+                if (nowV[i]) consider(nowV[i].v, o.mins * 60, { o, dep: t, r: nowV[i] });
+                const cy = safe() && o.risk ? cyc(o.code, o.risk.top.it) : null; if (!cy) return;
+                const nl = nextLand(cy, t + oneWay(o.code, s) * 60), dep = nl.land - oneWay(o.code, s) * 60;
+                if (dep - t < 5 * 60 || dep - t > cy.C || dep + o.mins * 60 > gapEnd) return;
+                const r = valAt(o, dep), timed = { o, dep, r, restock: nl.restock };
+                consider(r.v, dep - t + o.mins * 60, timed);
+                opts.forEach((f, k) => { if (nowV[k] && f.mins * 60 <= dep - t) consider(nowV[k].v + r.v, dep - t + o.mins * 60, { o: f, dep: t, r: nowV[k] }); });
+              });
+              if (!best) break;
+              const f = best.first, ow = oneWay(f.o.code, s) * 60;
+              const step = { code: f.o.code, leave: f.dep, abroad: f.dep + ow, back: f.dep + f.o.mins * 60, l: f.r.l, wait: (f.dep - t) / 60 };
+              if (f.r.live) step.now = f.r.l;
+              if (f.restock) { const cy = cyc(f.o.code, f.o.risk.top.it); step.timed = { it: f.o.risk.top.it, restock: f.restock, lasts: cy ? cy.D / 60 : null, src: cy && cy.Dsrc }; }
+              out.push(step); t = step.back;
+            }
+            return { out, spare: Math.max(0, (gapEnd - t) / 60) };
+          };
+          let t = start, idle = 0;
+          keep.concat([null]).forEach(f => {
+            const gapEnd = f ? f.leave : end, r = schedule(t, gapEnd);
+            r.out.forEach(x => { x.spare = r.spare; steps.push(x); t = x.back; });
+            if (f) { steps.push(f); t = f.back; } else idle = r.spare;
+          });
+          const total = steps.reduce((n, x) => n + val(x.l), 0);
+          return { steps, total, start, shownStart: steps.length && steps[0].first ? now : start, end, idle, W, dropped };
+        }
+
+        // ---------- Formatting ----------
+        const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+        const money = n => (n < 0 ? "-$" : "$") + Math.round(Math.abs(n)).toLocaleString();
+        const short = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e9 ? +(a / 1e9).toFixed(2) + "b" : a >= 1e6 ? +(a / 1e6).toFixed(2) + "m" : a >= 1e4 ? +(a / 1e3).toFixed(1) + "k" : Math.round(a).toLocaleString()); };
+        const dur = m => { m = Math.round(m); const h = Math.floor(m / 60), r = m % 60; return h ? `${h}h ${String(r).padStart(2, "0")}m` : `${r}m`; };
+        const clock = ts => { // local time as 7:26 PM; Torn time (TCT) stays 24-hour
+          const d = new Date(ts * 1000);
+          if (cfg.tct) return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+          const h = d.getHours();
+          return (h % 12 || 12) + ":" + String(d.getMinutes()).padStart(2, "0") + (h < 12 ? " AM" : " PM");
+        };
+        const dayTag = () => "";
+        const ago = m => m == null ? "unknown" : m < 1 ? "just now" : m < 60 ? Math.round(m) + " min ago" : Math.round(m / 60) + " h ago";
+        const flagName = code => `${COUNTRIES[code].flag} ${esc(COUNTRIES[code].name)}`;
+        const marketLink = id => "https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=" + id;
+        const TRAVEL_URL = "https://www.torn.com/page.php?sid=travel";
+
+        // ---------- UI ----------
+        const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
+        const css = `
+        #ttp-btn{position:fixed;right:calc(10px + env(safe-area-inset-right,0px));bottom:calc(115px + env(safe-area-inset-bottom,0px));z-index:999990;
+          font:700 12px/1 ${FONT};letter-spacing:.08em;background:#1f2124;color:#6db8ea;border:1px solid #6db8ea;border-radius:18px;padding:9px 13px;box-shadow:0 2px 10px rgba(0,0,0,.5);cursor:pointer}
+        .ttp{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#6db8ea;--acd:#1d3445;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;
+          position:fixed;inset:0;z-index:999995;background:var(--bg);color:var(--ink);font:14px/1.45 ${FONT};display:flex;flex-direction:column;text-align:left;-webkit-text-size-adjust:100%;
+          padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+        .ttp *{box-sizing:border-box}
+        .ttp .hd{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ln);background:var(--sf)}
+        .ttp .hd h2{margin:0;flex:1;font:800 17px/1 ${FONT};text-transform:uppercase;letter-spacing:.04em;color:var(--ink)}
+        .ttp .hd h2 b{color:var(--ac)}
+        .ttp .hd h2{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .ttp .hd .cog{display:inline-flex;align-items:center;justify-content:center;width:40px;height:36px;padding:0;color:var(--mu)}
+        .ttp .hd .cog.on{background:var(--acd);border-color:var(--ac);color:var(--ac)}
+        .ttp button{font:600 13px ${FONT};border-radius:6px;padding:7px 11px;border:1px solid var(--ln);background:transparent;color:var(--ink);cursor:pointer}
+        .ttp button:focus-visible,.ttp a:focus-visible,.ttp .row:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+        .ttp button.pri{background:var(--ac);border-color:var(--ac);color:#0f1a22}
+        .ttp .body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 40px;display:flex;flex-direction:column;gap:12px}
+        .ttp .msg{margin:0;font-size:13px;color:var(--mu)} .ttp .err{color:var(--bad)}
+        .ttp input,.ttp select{font:14px ${FONT};color:var(--ink);background:var(--sf);border:1px solid var(--ln);border-radius:6px;padding:7px 9px;min-width:0}
+        .ttp .num{font-variant-numeric:tabular-nums}
+        .ttp .status{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
+        .ttp .status .top{display:flex;justify-content:space-between;gap:10px;align-items:center}
+        .ttp .status .top .st{display:flex;align-items:baseline;gap:6px;min-width:0;white-space:nowrap}
+        .ttp .status .top .st b{min-width:0;overflow:hidden;text-overflow:ellipsis} .ttp .status .top .btn,.ttp .status .top .sub{flex:none}
+        .ttp .status .top b{font-size:15px} .ttp .status .sub{font-size:12px;color:var(--mu);white-space:nowrap}
+        .ttp .chips{display:flex;flex-wrap:wrap;gap:6px}
+        .ttp .chip{font-size:12px;color:var(--mu);background:var(--sf2);border-radius:999px;padding:3px 9px;font-variant-numeric:tabular-nums}
+        .ttp .chip b{color:var(--ink);font-weight:600}
+        .ttp .seg{display:flex;background:var(--sf);border:1px solid var(--ln);border-radius:9px;padding:3px;gap:3px}
+        .ttp .seg button{flex:1;border:0;border-radius:7px;padding:8px 6px;font-size:13px;color:var(--mu)}
+        .ttp .seg button.on{background:var(--sf2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--ln)}
+        .ttp .hero{display:flex;gap:14px;align-items:center;padding:14px;border-radius:12px;background:linear-gradient(135deg,#17293a,#1d2023 70%);border:1px solid #2b4a63}
+        .ttp .hero .big{font-size:30px;font-weight:800;color:var(--ac);font-variant-numeric:tabular-nums;line-height:1;letter-spacing:-.02em}
+        .ttp .hero .sub{font-size:13px;color:var(--mu);line-height:1.45} .ttp .hero .sub b{color:var(--ink)}
+        .ttp .list{display:flex;flex-direction:column;gap:8px}
+        .ttp .row{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px;cursor:pointer}
+        .ttp .row.here{border-color:#2b4a63}
+        .ttp .row.neg{opacity:.55}
+        .ttp .r1{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+        .ttp .r1 .nm{font-weight:700;min-width:0}
+        .ttp .r1 .ph{font-weight:800;color:var(--ac);white-space:nowrap;font-variant-numeric:tabular-nums}
+        .ttp .r2{font-size:12.5px;color:var(--mu);margin-top:3px;font-variant-numeric:tabular-nums}
+        .ttp .r2 b{color:var(--ink);font-weight:600}
+        .ttp .tag{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}
+        .ttp .tag.here{background:var(--acd);color:var(--ac)} .ttp .tag.warn{background:#3a3120;color:var(--warn)} .ttp .tag.live{background:#1f3328;color:var(--ok)}
+        .ttp .det{margin-top:10px;padding-top:10px;border-top:1px solid var(--ln);display:flex;flex-direction:column;gap:8px}
+        .ttp table{width:100%;border-collapse:collapse;font:12.5px/1.4 ${FONT};color:var(--ink);font-variant-numeric:tabular-nums}
+        .ttp table th,.ttp table td{padding:7px 4px!important;border:0!important;border-bottom:1px solid var(--ln)!important;background:transparent!important;color:var(--ink)!important;
+          font:12.5px/1.4 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:right;vertical-align:top!important;white-space:nowrap;height:auto!important}
+        .ttp table th{font-size:10.5px!important;font-weight:700!important;color:var(--mu)!important;text-transform:uppercase;letter-spacing:.05em;vertical-align:bottom!important}
+        .ttp table td:first-child,.ttp table th:first-child{text-align:left;white-space:normal}
+        .ttp table.it td{padding:2px 3px 8px!important;font-size:12.5px} .ttp table.it tr.v td{color:var(--mu)!important}
+        .ttp table.it tr.h td{border-bottom:0!important;padding:8px 3px 0!important;text-align:left!important;white-space:normal!important}
+        .ttp table.it .hl{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+        .ttp table.it .n a{color:var(--ink)!important;text-decoration:none;font-weight:600;font-size:13.5px}
+        .ttp table.it a.pl{color:var(--ac)!important} .ttp table.it .ld{color:var(--mu);white-space:nowrap} .ttp table.it .ld .x{margin-left:10px;color:var(--mu)!important}
+        .ttp table.it.c6 td,.ttp table.it.c6 th{padding-left:2px!important;padding-right:2px!important} .ttp table.it.c6 tr.v td{font-size:12px}
+        .ttp table.it tr.v td.best{color:var(--ink)!important;font-weight:700}
+        .ttp table.it tr.v.na td{border-bottom:0!important;padding-bottom:2px!important}
+        .ttp table.it tr.a td{text-align:left!important;white-space:normal!important;color:var(--mu)!important;font-size:12px;padding:0 3px 8px!important}
+        .ttp .det .sec{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mu);margin:14px 2px 0}
+        .ttp table.it tr.v td.pos{color:var(--ok)!important} .ttp table.it tr.v td.neg{color:var(--bad)!important}
+        .ttp table td.pos{color:var(--ok)!important} .ttp table td.neg{color:var(--bad)!important}
+        .ttp table td .msg{font-size:12px;color:var(--mu)!important}
+        .ttp table td a.x,.ttp table td button.x{color:var(--mu)!important}
+        .ttp .tw{overflow-x:auto}
+        .ttp .acts{display:flex;flex-wrap:wrap;gap:6px}
+        .ttp .acts a,.ttp a.btn{display:inline-block;font-weight:600;font-size:13px;border:1px solid var(--ln);border-radius:6px;padding:6px 10px;color:var(--ink);text-decoration:none}
+        .ttp a.btn.pri{background:var(--ac);border-color:var(--ac);color:#0f1a22}
+        .ttp .x{border:0;background:none;color:var(--mu);font-size:12px;padding:2px 4px;text-decoration:underline}
+        .ttp h3.sec{margin:6px 0 0;font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.09em}
+        .ttp ol.tl{list-style:none;margin:0;padding:0 0 0 20px;position:relative}
+        .ttp ol.tl::before{content:"";position:absolute;left:5px;top:16px;bottom:16px;width:2px;background:var(--ln)}
+        .ttp ol.tl li{position:relative;padding:9px 0}
+        .ttp ol.tl li[data-a=toggle]{cursor:pointer}
+        .ttp .hint{font-size:12px;font-weight:600;color:var(--ac);margin-top:4px}
+        .ttp .bk{font-size:13px;line-height:1.45;background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:8px 10px}
+        .ttp .bk b{color:var(--ink)}
+        .ttp td .tag{margin-left:4px}
+        .ttp .row.out,.ttp tr.out{opacity:.62} .ttp .list .sec{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mu);margin:10px 2px 2px}
+        .ttp .ph.neg{color:var(--bad)} .ttp .r2.so{color:var(--mu)} .ttp .r2.xo{color:var(--ok)}
+        .ttp .tag.bad{background:#3a2222;color:var(--bad)} .ttp .tag.mu{background:var(--sf2);color:var(--mu)}
+        .ttp .bk.warn{border-color:#5a4a26;background:#2a2518}
+        .ttp .bk.good{border-color:#2c5a3f;background:#1a2a21}
+        .ttp .seg[role=tablist] button{padding-left:2px;padding-right:2px}
+        .ttp .seg[role=tablist] button{flex:1 1 0}
+        #ttp-depbar{position:fixed;left:calc(8px + env(safe-area-inset-left,0px));right:calc(8px + env(safe-area-inset-right,0px));top:calc(8px + env(safe-area-inset-top,0px));z-index:999989;
+          background:#1d2b38 !important;color:#eceae6 !important;border:1px solid #2b4a63;border-radius:12px;padding:9px 10px 9px 12px;box-shadow:0 4px 16px rgba(0,0,0,.55);
+          font:13px/1.35 ${FONT};display:flex;flex-direction:column;gap:7px;text-align:left}
+        #ttp-depbar b{color:#eceae6 !important} #ttp-depbar .m{color:#a9b4bf !important;font-size:12px}
+        #ttp-depbar .a{display:flex;gap:8px;align-items:center}
+        #ttp-depbar a.go{background:#6db8ea !important;color:#0f1a22 !important;border-radius:999px;padding:5px 12px;text-decoration:none !important;font-weight:700;font-size:12.5px}
+        #ttp-depbar button{font:600 12.5px ${FONT};border-radius:6px;padding:5px 10px;border:1px solid #3b5368;background:transparent !important;color:#eceae6 !important;cursor:pointer}
+        .ttp .dh{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:-4px}
+        .ttp .dh b{font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.09em} .ttp .dh .msg{font-size:11.5px;text-align:right}
+        .ttp .dest{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+        .ttp .dest button{display:flex;flex-direction:column;align-items:center;gap:1px;padding:5px 1px 4px;border-radius:8px;background:var(--sf);border:1px solid var(--ln);
+          color:var(--mu);font-size:11px;font-weight:700;line-height:1.15;min-width:0;letter-spacing:.02em}
+        .ttp .dest button .n{display:flex;align-items:center;justify-content:center;gap:3px;white-space:nowrap}
+        .ttp .dest button .f{font-size:13px;line-height:1}
+        .ttp .dest button small{font-size:10.5px;font-weight:500;color:var(--mu);white-space:nowrap;font-variant-numeric:tabular-nums}
+        .ttp .dest button.on{background:var(--acd);border-color:#2b4a63;color:var(--ink)}
+        .ttp .dest button:not(.on) .f{opacity:.35;filter:grayscale(1)}
+        .ttp .mode-row{display:flex;align-items:center;gap:10px} .ttp .mode-row .seg{flex:1} .ttp .mode-row .msg{flex:0 1 auto;max-width:48%;font-size:12px;line-height:1.3}
+        .ttp ol.tl li::before{content:"";position:absolute;left:-19px;top:14px;width:8px;height:8px;border-radius:50%;background:var(--bg);border:2px solid var(--ac)}
+        .ttp .tl-top{display:flex;justify-content:space-between;gap:10px;align-items:baseline}
+        .ttp .tl-top .t{font-size:12px;font-weight:700;color:var(--ac);white-space:nowrap;font-variant-numeric:tabular-nums}
+        .ttp .card{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
+        .ttp .fg{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;align-items:center}
+        .ttp .fg .fx{display:flex;gap:8px;align-items:center;justify-content:flex-end}
+        .ttp .fg .fx .stp{min-width:44px;min-height:44px;padding:0;font-size:20px;line-height:1}
+        .ttp .fg .fx #ttp-land{width:64px;min-width:0;text-align:center}
+        .ttp .fg label{font-size:13px} .ttp .fg .h{font-size:11.5px;color:var(--mu);display:block}
+        .ttp .fg input.n{width:110px;text-align:right;font-variant-numeric:tabular-nums}
+        .ttp .tog{display:flex;flex-wrap:wrap;gap:6px}
+        .ttp .tog button{border-radius:999px;padding:5px 10px;font-size:12.5px;color:var(--mu)}
+        .ttp .tog button.on{background:var(--acd);border-color:#2b4a63;color:var(--ink)}
+        .ttp .keybox{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+        .ttp .keybox input{font-family:ui-monospace,Menlo,monospace;letter-spacing:.1em;flex:1 1 180px}
+        .ttp details summary{cursor:pointer;color:var(--mu);font-size:13px}
+        `;
+        const st = document.createElement("style"); st.textContent = css; document.head.appendChild(st);
+
+        // ---------- Abroad shop helper ----------
+        // On the foreign shop page: outlines the planned item(s), fills in the quantity box once, and marks the
+        // backups. It never presses Buy or anything else: every purchase is still your own tap on Torn's Buy button.
+        // Torn's shop markup isn't documented, so items are found by name (or Torn's per-item form id) and the
+        // quantity box is the nearest input in that item's row.
+        const shopCss = `
+        .ttp-hl{outline:2px solid #6db8ea !important;outline-offset:-2px;border-radius:6px;background-color:rgba(109,184,234,.10) !important}
+        .ttp-hl2{outline:1px dashed #99a0a8 !important;outline-offset:-2px;border-radius:6px}
+        .ttp-badge{display:inline-block;margin-left:6px;font:700 10.5px/1.5 ${FONT};letter-spacing:.04em;text-transform:uppercase;border-radius:4px;padding:0 6px;vertical-align:1px;white-space:nowrap;background:#1d3445 !important;color:#6db8ea !important}
+        .ttp-badge.b2{background:#262a2e !important;color:#c3c8ce !important}
+        #ttp-shopbar{position:fixed;left:calc(8px + env(safe-area-inset-left,0px));right:calc(8px + env(safe-area-inset-right,0px));top:calc(8px + env(safe-area-inset-top,0px));z-index:999989;
+          background:#1d2023 !important;color:#eceae6 !important;border:1px solid #2b4a63;border-radius:12px;padding:9px 10px 9px 12px;box-shadow:0 4px 16px rgba(0,0,0,.55);
+          font:13px/1.35 ${FONT};display:flex;flex-direction:column;gap:7px;text-align:left}
+        #ttp-shopbar b{color:#eceae6 !important} #ttp-shopbar .m{color:#99a0a8 !important;font-size:12px}
+        #ttp-shopbar .a{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+        #ttp-shopbar button{font:600 12.5px ${FONT};border-radius:6px;padding:5px 10px;border:1px solid #32373c;background:transparent !important;color:#eceae6 !important;cursor:pointer}
+        #ttp-shopbar button.pri{background:#6db8ea !important;border-color:#6db8ea;color:#0f1a22 !important}
+        #ttp-shopbar button.x{margin-left:auto;border:0;color:#99a0a8 !important;font-size:15px;padding:2px 6px}`;
+        const QTY_SEL = 'input[type="number"], input[type="text"]:not([type="search"]), input.input-money, input[data-testid*="money-input"]';
+        const shopUI = { plan: null, filled: new Map(), bar: null, obs: null, timer: null, closed: false };
+
+        // Slots still free on this trip: { gen, flower, plushie }, or null if the page doesn't say. Torn's travel
+        // page puts it in a sentence: "You have purchased 14 / 15 items and 5 / 5 extra flowers so far."
+        function capLeft() {
+          const cur = document.querySelector(".travelitems, [class*='travelItems'] [class*='current']");
+          const max = document.querySelector(".travelitemsmax, [class*='travelItems'] [class*='max']");
+          const n = el => el ? Number(String(el.textContent).replace(/[^\d]/g, "")) : NaN;
+          const c = n(cur), m = n(max);
+          if (isFinite(c) && isFinite(m) && m > 0) return { gen: Math.max(0, m - c), flower: 0, plushie: 0 };
+          const txt = (document.querySelector("#travel-root") || document.body).textContent || "";
+          const num = x => Number(String(x).replace(/,/g, ""));
+          const t = /purchased\s+([\d,]+)\s*\/\s*([\d,]+)\s+items/i.exec(txt);
+          if (!t || !(num(t[2]) > 0)) return null;
+          const extra = kind => { const e = new RegExp("([\\d,]+)\\s*\\/\\s*([\\d,]+)\\s+extra\\s+" + kind, "i").exec(txt); return e ? Math.max(0, num(e[2]) - num(e[1])) : 0; };
+          return { gen: Math.max(0, num(t[2]) - num(t[1])), flower: extra("flower"), plushie: extra("plushie") };
+        }
+        const capTotal = c => c ? c.gen + c.flower + c.plushie : null;
+        // Hands out the free slots: flowers and plushies use their extra slots first, then the general ones.
+        function slotter(c) {
+          const left = c && Object.assign({}, c);
+          return p => {
+            if (!left) return p.n;
+            let want = p.n, n = 0;
+            const k = p.it.group === "flower" ? "flower" : p.it.group === "plushie" ? "plushie" : null;
+            if (k) { const a = Math.min(want, left[k]); left[k] -= a; n += a; want -= a; }
+            const g = Math.min(want, left.gen); left.gen -= g;
+            return n + g;
+          };
+        }
+        // Torn keeps hidden copies of parts of the page (other screen sizes, closed panels): only what's on screen counts.
+        const vis = e => !!(e && e.getClientRects().length);
+        const qtyBox = root => (root ? [...root.querySelectorAll(QTY_SEL)].find(vis) : null) || null;
+        function findRow(it, names) {
+          // Torn's travel shop (page.php?sid=travel): each item is an <li> holding a form "item-<id>-form" (hidden
+          // on phones) and, once you tap the row, a buy panel "item-<id>-buyPanel" with the quantity box.
+          const form = document.getElementById(`item-${it.id}-form`), li = form && form.closest("li");
+          if (li && vis(li)) return { row: li, input: qtyBox(document.getElementById(`item-${it.id}-buyPanel`)) || qtyBox(li), nameEl: li.querySelector("[class*='itemName']") || li };
+          let el = document.querySelector(`form[id="item-${it.id}"], form[id^="item-${it.id}-"], button[form="item-${it.id}"]`);
+          const want = it.name.trim().toLowerCase();
+          if (!vis(el)) {
+            const c = [...document.querySelectorAll("button, span, div, p, a, td, h4, h5, strong, b, label")]
+              .filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:) \d+$/, "").trim().toLowerCase() === want && !e.closest(".ttp, #ttp-shopbar, .ttp-badge"));
+            el = c.find(vis) || el || c[0];
+          }
+          if (!el) return null;
+          // Smallest ancestor holding a quantity box, as long as it doesn't also hold other items (that's the whole list).
+          const others = names.filter(n => n !== want);
+          const tooBig = r => { const t = (r.textContent || "").toLowerCase().split(want).join(" "); return others.some(n => t.includes(n)); };
+          let row = el, input = null;
+          for (let i = 0; i < 8 && row && row !== document.body; i++) {
+            if (i && tooBig(row)) { row = null; break; }
+            input = qtyBox(row);
+            if (input) break;
+            row = row.parentElement;
+          }
+          if (!row || !input) {
+            row = el.closest("li, tr, [role='row']") || el.parentElement; input = row && !tooBig(row) ? qtyBox(row) : null;
+            // The quantity box may open as its own row right under the item.
+            const nx = row && row.nextElementSibling;
+            if (!input && nx && !names.some(n => n !== want && (nx.textContent || "").toLowerCase().includes(n))) input = qtyBox(nx);
+          }
+          return row ? { row, input, nameEl: el.tagName === "FORM" ? row : el } : null;
+        }
+        function fillInput(input, n) {
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+          setter.call(input, String(n));
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          input.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+        // #65 The shelf itself is the truest stock there is. Read each item's stock off its row; if that works for
+        // most items, use it in place of YATA's (minutes-old) numbers, and add it to the stock log too.
+        function rowQty(row) {
+          const c = row.cloneNode(true); c.querySelectorAll(".ttp-badge, input, button, [id$='-buyPanel']").forEach(e => e.remove());
+          // Torn's row has no spaces between its cells, so read each piece of text on its own.
+          const parts = []; const w = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+          for (let n = w.nextNode(); n; n = w.nextNode()) { const t = n.nodeValue.replace(/\s+/g, " ").trim(); if (t) parts.push(t); }
+          const txt = parts.join(" | ");
+          const m = /(?:in stock|stock|available|left)\D{0,4}([\d,]+)/i.exec(txt);
+          if (m) return Number(m[1].replace(/,/g, ""));
+          if (/sold out|out of stock/i.test(txt)) return 0;
+          const nums = parts.filter(t => /^\d[\d,]*$/.test(t)).map(t => Number(t.replace(/,/g, "")));
+          return nums.length === 1 ? nums[0] : null;
+        }
+        function syncPageStock(code) {
+          const c = yata && yata.stocks[code]; if (!c || !c.stocks) return null;
+          const list = shop(code), names = list.map(it => it.name.trim().toLowerCase());
+          const got = new Map();
+          list.forEach(it => { const f = findRow(it, names); const q = f && f.row ? rowQty(f.row) : null; if (q != null && isFinite(q)) got.set(it.id, q); });
+          if (got.size < Math.max(2, list.length * 0.6)) return null;            // the page didn't read reliably: keep YATA's
+          const nowS = Math.floor(Date.now() / 1000);
+          c.stocks.forEach(x => { if (got.has(x.id)) x.quantity = got.get(x.id); });
+          c.update = Math.max(Number(c.update) || 0, nowS);
+          recordStock({ stocks: { [code]: { update: nowS, stocks: c.stocks.map(x => ({ id: x.id, quantity: x.quantity })) } } });
+          return got;
+        }
+        function shopPlan() {
+          const w = where(); if (w.state !== "abroad" || !yata || !items) return null;
+          const s = setup();
+          const before = loadout(w.code, s), wanted = before.picks.length ? before.picks.slice().sort((a, b) => b.n * b.it.unit - a.n * a.it.unit)[0].it : null;
+          const shelf = syncPageStock(w.code);
+          const l = withRisk(loadout(w.code, s), s, 0); // you're there: judged on the stock as it is now
+          // #65 Backup on landing: the item the plan came for isn't on the shelf, so the best load from what is there takes over.
+          const gone = wanted && shelf && shelf.has(wanted.id) && shelf.get(wanted.id) < 1 ? wanted : null;
+          if (!l.picks.length) return { code: w.code, main: [], backup: [], l };
+          const cap = capLeft(), take = slotter(cap);
+          const main = [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).map(p => ({ it: p.it, n: take(p) })).filter(p => p.n > 0);
+          const b = l.risk && l.risk.backup, take2 = slotter(cap);
+          const backup = b ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
+          return { code: w.code, main, backup, l, cap: capTotal(cap), capKey: JSON.stringify(cap), gone, shelf: !!shelf };
+        }
+        function annotate() {
+          const p = shopUI.plan; if (!p) return;
+          const names = shop(p.code).map(it => it.name.trim().toLowerCase());
+          const mark = (list, cls, label, fill) => list.map(x => {
+            const f = findRow(x.it, names); if (!f) return Object.assign(x, { found: false });
+            f.row.classList.add(cls);
+            if (!f.row.querySelector(".ttp-badge")) f.nameEl.insertAdjacentHTML("beforeend", `<span class="ttp-badge${cls === "ttp-hl2" ? " b2" : ""}">${label} ${x.n}</span>`);
+            // Fill once per amount: after you buy some, the smaller amount still to buy is filled in next time.
+            if (fill && cfg.autoFill && f.input && shopUI.filled.get(x.it.id) !== x.n && document.activeElement !== f.input && (!f.input.value || f.input.value === "0")) {
+              fillInput(f.input, x.n); shopUI.filled.set(x.it.id, x.n);
+            }
+            return Object.assign(x, { found: true, input: f.input });
+          });
+          p.mainFound = mark(p.main, "ttp-hl", "Plan: buy", true);
+          p.backupFound = mark(p.backup, "ttp-hl2", "Backup:", false);
+          drawBar();
+        }
+        function drawBar() {
+          const p = shopUI.plan; if (!p || shopUI.closed) return;
+          if (!shopUI.bar) {
+            shopUI.bar = document.createElement("div"); shopUI.bar.id = "ttp-shopbar"; shopUI.bar.setAttribute("role", "status");
+            shopUI.bar.addEventListener("click", onBar);
+            HUB.stack().appendChild(shopUI.bar);
+          }
+          const nb = document.getElementById("tmt-nb"); // merit tracker's nerve banner also sits at the top
+          shopUI.bar.style.top = nb ? Math.round(nb.getBoundingClientRect().bottom + 6) + "px" : "";
+          const list = xs => xs.map(x => `${x.n}× ${esc(x.it.name)}`).join(" + ");
+          const cost = xs => xs.reduce((t, x) => t + x.n * x.it.cost, 0);
+          const missing = (p.mainFound || []).filter(x => !x.found);
+          const noInput = (p.mainFound || []).some(x => x.found && !x.input);
+          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}</div><div class="a"><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
+            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">Backup if sold out: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>
+              ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
+              <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
+        }
+        function onBar(e) {
+          const b = e.target.closest("[data-b]"); if (!b) return;
+          const p = shopUI.plan, names = p ? shop(p.code).map(it => it.name.trim().toLowerCase()) : [];
+          const fillAll = xs => {
+            let n = 0; xs.forEach(x => { const f = findRow(x.it, names); if (f && f.input) { fillInput(f.input, x.n); n++; } });
+            shopUI.note = n ? "" : `No quantity box is open for ${xs.map(x => esc(x.it.name)).join(" or ")}. Tap its row first, then tap this again.`;
+            annotate();
+          };
+          if (b.dataset.b === "x") { shopUI.closed = true; shopUI.bar.remove(); shopUI.bar = null; }
+          else if (b.dataset.b === "main") fillAll(p.main);
+          else if (b.dataset.b === "backup") fillAll(p.backup);
+          else if (b.dataset.b === "info") copyShopInfo(b);
+        }
+        // Page structure around the items (no personal data), so the matching can be fixed if Torn's markup differs.
+        function copyShopInfo(btn) {
+          const p = shopUI.plan, names = shop(p.code).map(it => it.name);
+          const chain = el => { const out = []; for (let i = 0; el && el !== document.body && i < 9; i++, el = el.parentElement) out.push(el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 3).join(".") : "")); return out.join(" < "); };
+          const cut = (el, n) => el ? el.outerHTML.replace(/\s+/g, " ").slice(0, n) : null;
+          const hits = names.map(n => {
+            const els = [...document.querySelectorAll("body *")].filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:) \d+$/, "").trim().toLowerCase() === n.toLowerCase() && !e.closest(".ttp, #ttp-shopbar"));
+            const planned = p.main.concat(p.backup).some(x => x.it.name === n);
+            return { name: n, matches: els.length, seen: els.slice(0, 3).map(el => { const row = el.closest("li, tr, [role='row']") || el.parentElement;
+              return { visible: vis(el), chain: chain(el), row: planned ? cut(row, 1800) : undefined, next: planned ? cut(row && row.nextElementSibling, 900) : undefined }; }) };
+          });
+          const boxes = [...document.querySelectorAll(QTY_SEL)];
+          const info = { script: "Torn Travel Planner " + VERSION, path: location.pathname + location.search + location.hash, body: Object.assign({}, document.body.dataset), width: innerWidth,
+            inputs: boxes.length, inputsVisible: boxes.filter(vis).length, inputSeen: boxes.slice(0, 6).map(b => ({ visible: vis(b), chain: chain(b), html: cut(b, 300) })),
+            forms: [...document.querySelectorAll("form[id]")].slice(0, 10).map(f => f.id), cap: capLeft(), plan: p.main.map(x => x.it.name), items: hits };
+          const txt = JSON.stringify(info, null, 1);
+          const done = () => { btn.textContent = "Copied"; };
+          (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject()).then(done).catch(() => {
+            const ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select(); try { document.execCommand("copy"); done(); } catch (e) {} ta.remove();
+          });
+        }
+        async function shopHelper() {
+          if (!cfg.shopHelper || !getKey()) return;
+          const ds = document.body.dataset || {}, last = LS.get("ttp_where", null);
+          if (ds.traveling === "true") return;                                        // in the air: no shop
+          const maybeAbroad = ds.abroad === "true" || /sid=travel/.test(location.href) ||
+            (ds.abroad == null && /index\.php|^\/?$/.test(location.pathname) && last && Date.now() - last.t < 12 * 36e5 &&
+              (last.state === "abroad" || (last.state === "outbound" && Date.now() / 1000 >= last.landAt)));
+          if (!maybeAbroad) return;                                                   // only abroad / on the travel page
+          try { await Promise.all([loadMe(), loadYata(false), loadItems(false)]); } catch (e) { return; }
+          shopUI.plan = shopPlan();
+          if (!shopUI.plan) return;
+          const st2 = document.createElement("style"); st2.textContent = shopCss; document.head.appendChild(st2);
+          annotate();
+          // Torn redraws the shop as you use it, so re-apply marks after changes (for 15 minutes).
+          // Cheap check first: only redo the marks if one is missing or something wasn't found yet.
+          const needed = () => { const p = shopUI.plan; if (!p.mainFound) return true; if (p.capKey !== JSON.stringify(capLeft())) return true; /* you bought or sold something */ const f = p.mainFound.filter(x => x.found).length; return f < p.main.length || p.mainFound.some(x => x.found && !x.input) || document.querySelectorAll(".ttp-hl").length < f; };
+          shopUI.obs = new MutationObserver(() => { clearTimeout(shopUI.timer); shopUI.timer = setTimeout(() => { if (!needed()) return; shopUI.obs.disconnect();
+            // Slots changed (you bought or sold): work the plan out again and redo the marks from scratch.
+            if (shopUI.plan.capKey !== JSON.stringify(capLeft())) {
+              const np = shopPlan();
+              if (np) { document.querySelectorAll(".ttp-badge").forEach(e => e.remove()); document.querySelectorAll(".ttp-hl, .ttp-hl2").forEach(e => e.classList.remove("ttp-hl", "ttp-hl2")); shopUI.plan = np; shopUI.note = ""; }
+            }
+            annotate(); shopUI.obs.observe(document.body, { childList: true, subtree: true }); }, 400); });
+          shopUI.obs.observe(document.body, { childList: true, subtree: true });
+          setTimeout(() => shopUI.obs.disconnect(), 15 * 60e3);
+        }
+
+        const btn = document.createElement("button"); btn.id = "ttp-btn"; btn.type = "button"; btn.textContent = "TRAVEL"; document.body.appendChild(btn);
+
+        let root = null, timer = null;
+        const open = new Set();
+        btn.addEventListener("click", () => {
+          if (root) return;
+          root = document.createElement("div"); root.className = "ttp";
+          root.innerHTML = `<div class="hd"><h2>Travel <b>Planner</b></h2><button type="button" class="cog" data-a="tab" data-v="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button><button type="button" data-a="refresh">Refresh</button><button type="button" data-a="close">Close</button></div><div class="body"></div>`;
+          document.body.appendChild(root);
+          document.documentElement.style.overflow = "hidden";
+          root.addEventListener("click", onClick);
+          root.addEventListener("change", onChange);
+          // Redraw once you're done with a field (e.g. after tapping the checkmark on the time picker).
+          root.addEventListener("focusout", () => setTimeout(() => { if (pendingRender && !editing()) render(); }, 0));
+          root.addEventListener("keydown", e => {
+            const r = e.target.closest && e.target.closest("[data-a=toggle]");
+            if (r && e.target === r && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); r.click(); }
+          });
+          render(); refresh(false);
+          timer = setInterval(() => refresh(false), 120e3);
+        });
+        function close() { if (!root) return; root.remove(); root = null; clearInterval(timer); document.documentElement.style.overflow = ""; }
+
+        let pendingRender = false;
+        const editing = () => { const a = document.activeElement; return root && a && root.contains(a) && a.tagName === "INPUT" && /^(time|number|text|password|search)$/.test(a.type); };
+        function render() {
+          if (!root) return;
+          if (editing()) { pendingRender = true; return; }
+          pendingRender = false;
+          const cog = root.querySelector(".hd .cog"); if (cog) { cog.classList.toggle("on", cfg.tab === "settings"); cog.setAttribute("aria-pressed", cfg.tab === "settings"); }
+          if (cfg.tab === "items" || cfg.tab === "exports" || cfg.tab === "shops") cfg.tab = "trips"; // those tabs now live inside the Overview (internally still "trips")
+          const body = root.querySelector(".body");
+          const y = body.scrollTop;
+          if (!getKey()) {
+            body.innerHTML = `<div class="card"><b>Add your API key</b><div class="keybox"><input id="ttp-key" type="password" maxlength="16" placeholder="16-character API key" autocomplete="off"><button type="button" class="pri" data-a="savekey">Save</button></div>
+              <p class="msg">A Limited key lets the planner read your cash, perks and travel status. Stored in this browser only, sent only to api.torn.com.</p>${tosHTML()}</div>`;
+            return;
+          }
+          const s = setup();
+          body.innerHTML = statusHTML(s) +
+            `<div class="seg" role="tablist">${[["trips", "Overview"], ["timing", "Timing"], ["plan", "Plan"]].map(([k, l]) => `<button type="button" data-a="tab" data-v="${k}" class="${cfg.tab === k ? "on" : ""}" role="tab" aria-selected="${cfg.tab === k}">${l}</button>`).join("")}</div>` +
+            (!yata || !items ? `<p class="msg">${loading ? "Loading abroad stock and prices…" : "No data yet. Tap Refresh."}</p>` :
+              cfg.tab === "trips" ? tripsHTML(s) : cfg.tab === "timing" ? timingHTML(s) : cfg.tab === "plan" ? planHTML(s) : settingsHTML(s));
+          body.scrollTop = y;
+        }
+
+        function statusHTML(s) {
+          const w = where();
+          const p = me && me.perks;
+          const now = Date.now() / 1000;
+          const state = w.state === "outbound" ? `${dur((w.landAt - now) / 60)} to ${COUNTRIES[w.code].flag} ${esc(({ cay: "Cayman", uni: "UK", sou: "S. Africa" })[w.code] || COUNTRIES[w.code].name)}` :
+            w.state === "abroad" ? `In ${flagName(w.code)}` : w.state === "returning" ? `${dur((w.landAt - now) / 60)} to Torn` : "In Torn";
+          const age = yata ? Math.max(...Object.keys(COUNTRIES).map(c => ageMin(c) || 0)) : null;
+          return `<div class="status">
+            <div class="top"><span class="st"><b>${state}</b><span class="sub">· stock ${yata ? (age < 1 ? "now" : age < 60 ? Math.round(age) + "m" : dur(age)) : "—"}</span></span><a class="btn" href="${TRAVEL_URL}">Agency</a></div>
+            ${me && !p ? `<p class="msg">Your key can't read perks, so capacity and travel method use your settings.</p>` : ""}
+            ${errMsg ? `<p class="msg err">${esc(errMsg)}</p>` : loading ? `<p class="msg">Updating…</p>` : ""}
+          </div>`;
+        }
+
+        // Torn's API terms ask for this table wherever you enter a key (torn.com/api.html).
+        function tosHTML() {
+          const rows = [["Data Storage", "No / Only locally (this browser)"], ["Data Sharing", "Nobody"], ["Purpose of Use", "Personal gain (planning your own trips)"],
+            ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (needs money, perks and travel)"]];
+          return `<details class="tos"><summary>API key terms (ToS)</summary><div class="tw"><table><tbody>${rows.map(([k, v]) => `<tr><td>${k}</td><td style="text-align:left;white-space:normal">${v}</td></tr>`).join("")}</tbody></table></div>
+            <p class="msg">Abroad stock is downloaded from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
+        }
+        function loadText(l) { return l.picks.length ? l.picks.map(p => `${p.n}× ${esc(p.it.name)}`).join(" + ") : "Nothing worth buying"; }
+
+        // Quick destination picker on the Trips, Items and Plan tabs (same setting as Settings → Destinations).
+        // From "All", tapping a country shows only that one; tap more to add them, "All" to reset.
+        const DEST_SHORT = { mex: "MEX", cay: "CAY", can: "CAN", haw: "HAW", uni: "UK", arg: "ARG", swi: "SWI", jap: "JPN", chi: "CHN", uae: "UAE", sou: "SA" };
+        const hm = m => { const t = Math.round(m); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; }; // 180 → 3:00
+        function destHTML(s) {
+          const codes = Object.keys(COUNTRIES), n = codes.filter(c => cfg.countries[c]).length, all = n === codes.length;
+          return `<div class="dh"><b>Destinations · ${all ? "all" : `${n} of ${codes.length}`}</b><span class="msg">${all ? "Tap one to show only it" : "Tap to add or remove"}</span></div>
+            <div class="dest" role="group" aria-label="Destinations">
+              <button type="button" data-a="destall" class="${all ? "on" : ""}" aria-pressed="${all}"><span class="n"><span class="f">🌍</span>ALL</span><small>${codes.length}</small></button>
+              ${codes.map(c => { const on = !!cfg.countries[c] && !all; return `<button type="button" data-a="dest" data-k="${c}" class="${on || all ? "on" : ""}" aria-pressed="${!!cfg.countries[c]}" aria-label="${esc(COUNTRIES[c].name)}"><span class="n"><span class="f">${COUNTRIES[c].flag}</span>${DEST_SHORT[c]}</span><small>${hm(oneWay(c, s))}</small></button>`; }).join("")}
+            </div>`;
+        }
+        function modeHTML() { return ""; }
+
+        function tripsHTML(s) {
+          const list = trips(s), w = where();
+          if (!list.length) return `${destHTML(s)}<p class="msg">No destinations picked. Tap ALL or a country above.</p>`;
+          return `${modeHTML()}${destHTML(s)}
+            <div class="list">${list.map(l => tripRow(l, s, w)).join("")}</div>
+            <p class="msg">Profit after ${cfg.tax}% tax${s.method === "standard" ? " and ticket" : ""}. ${safe() ? "Ranked by expected profit" : "Assumes everything is in stock"}${cfg.exports !== false ? ", export and import" : ""}. Tap a country for details.</p>`;
+        }
+
+        // Sold-out items in a country that would be worth flying for, best first.
+        function soldOut(code, s) {
+          return shop(code).filter(it => usable(it) && it.unit > 0 && it.qty <= 0).map(it => ({ it, solo: anyStock(() => loadout(code, s, it.id)) }))
+            .filter(r => r.solo.units && r.solo.net > 0).sort((a, b) => b.solo.net - a.solo.net);
+        }
+        function soldOutLine(code, s) {
+          const o = soldOut(code, s); if (!o.length) return "";
+          return `<div class="r2 so">Sold out: ${o.slice(0, 3).map(r => `${esc(r.it.name)} (${short(r.solo.net)} a trip)`).join(", ")}${o.length > 3 ? ` and ${o.length - 3} more` : ""}</div>`;
+        }
+        function tripRow(l, s, w) {
+          const key = "c:" + l.code, isOpen = open.has(key), here = (w.state === "abroad" || w.state === "outbound") && w.code === l.code;
+          const low = (!l.risk || l.risk.why === "prior") && l.picks.some(p => p.it.qty < p.n * 2);
+          const r = l.risk;
+          return `<div class="row ${here ? "here" : ""} ${val(l) <= 0 ? "neg" : ""}" data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
+            <div class="r1"><span class="nm">${flagName(l.code)}${here ? `<span class="tag here">${w.state === "abroad" ? "You're here" : "Landing here"}</span>` : ""}${riskTag(r)}${low ? '<span class="tag warn">Low stock</span>' : ""}</span><span class="ph">${val(l) > 0 ? short(valHour(l)) + "/hr" : "—"}</span></div>
+            <div class="r2">${outProfit(l) ? "Import: " : ""}${loadText(l)}</div>${outLine(l)}
+            <div class="r2">${outProfit(l) ? `<b>${short(l.net + outProfit(l))}</b> both ways (${short(outProfit(l))} export + ${short(l.net)} import)` : `<b>${short(l.net)}</b> a trip`} · costs ${short(Math.max(l.spend, outProfit(l) ? l.out.need : 0) + l.ticket)}</div>
+            ${safe() && r ? `<div class="r2">Expect <b>${short(l.exp)}</b>: ${Math.round(r.p * 100)}% chance of the full plan, otherwise ${r.backup.picks.length ? `${short(r.backup.exp)} without ${esc(r.top.it.name)}` : `nothing worth buying (${short(r.backup.net)})`}</div>` : ""}
+            ${isOpen ? shopHTML(l.code, s, l) : ""}
+          </div>`;
+        }
+
+        // When an item is next expected to restock: { min (from now), due, src } or null if nothing is known.
+        // Sold out: from your log (usual wait after selling out) or the outside sources. In stock: when it
+        // should sell out plus the usual wait, or the outside sources' next restock.
+        function nextRestock(code, it) {
+          const tr = trend(code, it.id), x = outside(code, it.id), now = minNow(), own = !!tr && tr.wait != null;
+          if (it.qty <= 0) {
+            if (own && tr.emptySince != null) { const r = nextTick(tr.emptySince + tr.wait) - now; return { min: Math.max(0, r), due: r < 0, src: "your log" }; }
+            return x && x.next != null ? { min: x.next, src: x.src } : null;
+          }
+          const rate = (tr && tr.rate) || (x && x.rate) || null;
+          if (own && rate) return { min: nextTick(now + Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait) - now, src: "your log" };
+          return x && x.next != null ? { min: x.next, src: x.src } : null;
+        }
+        // Short clock for table cells: 3:45a / 3:45p (Torn time stays 24-hour).
+        const clockS = ts => cfg.tct ? clock(ts) : clock(ts).replace(" AM", "a").replace(" PM", "p");
+
+        // Every item a country sells: stock, price there, what the Item Market and a Torn shop pay, profit each,
+        // and what a full load of just that item makes. Buyable first, then sold out, too dear, not worth it.
+        function itemTable(code, s, l, extra) {
+          const rows = itemRows(s, [code]), planned = new Set(((l && l.picks) || []).map(p => p.it.id));
+          const WHY = { loss: "loses money", type: "type off", hidden: "hidden", noprice: "no price" };
+          const run = liveRun && liveRun.code === code;
+          // Two lines per item: its name (tap it for the Item Market), tags and full-load profit; then the numbers.
+          return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div><div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>Shop</th><th>/hr</th></tr></thead><tbody>
+            ${rows.map(r => { const it = r.it, mkt = tornPrice(it.id), npc = npcOf(it.id), hid = cfg.blacklist.includes(it.id), dim = r.g ? " out" : "", rs = nextRestock(code, it);
+              const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
+              const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
+              return `<tr class="h${dim}"><td colspan="6"><span class="hl"><span class="n"><a href="${marketLink(it.id)}"${planned.has(it.id) ? ' class="pl"' : ""}>${esc(it.name)}</a></span><span class="ld">${load}${ea}<button type="button" class="x" data-a="${hid ? "unhide" : "hide"}" data-id="${it.id}">${hid ? "unhide" : "hide"}</button></span></span></td></tr>
+                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src) : ""}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</td><td>${short(it.cost)}</td>
+                <td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td><td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
+                <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>`; }).join("")}
+            </tbody></table></div>
+            <p class="msg">Blue = in your plan. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings.</p>
+            ${extra || ""}
+            <div class="acts"><button type="button" data-a="live" data-code="${code}" data-ids="${rows.map(r => r.it.id).join(",")}"${liveRun ? " disabled" : ""}>${run ? `Checking ${liveRun.done}/${liveRun.total}…` : "Refresh market prices"}</button><a href="${TRAVEL_URL}" class="btn pri">Fly to ${esc(COUNTRIES[code].name)}</a></div>`;
+        }
+        function shopHTML(code, s, l) {
+          const main = l || loadout(code, s);
+          return `<div class="det" data-stop="1">
+            ${main.risk ? `<div class="bk ${main.risk.p < 0.45 ? "warn" : ""}"><b>Stock outlook:</b> ${outlook(main, s)}</div>` : ""}
+            ${main.picks.length ? skippedNote(code, s, main) : ""}
+            ${itemTable(code, s, main, cfg.exports !== false ? exportTable(code, s) : "")}
+          </div>`;
+        }
+
+        // What you can buy on the Item Market and sell at this country's shops on the flight out. Same two-line
+        // layout as the import table.
+        function exportTable(code, s) {
+          const rows = exportRows(s, [code]);
+          if (!rows.length) return `<div class="sec">Export to ${esc(COUNTRIES[code].name)}</div><p class="msg">No prices loaded for this country's items yet.</p>`;
+          return `<div class="sec">Export to ${esc(COUNTRIES[code].name)}</div>
+            <div class="tw"><table class="it"><thead><tr><th>Market</th><th>Shop pays</th><th>Each</th></tr></thead><tbody>
+            ${rows.map(r => { const ok = r.each > 0, dim = ok && !r.short && !r.est ? "" : " out", altEach = r.alt ? r.pays - r.alt.price : 0;
+              const load = !ok ? (r.alt ? "not from market" : "loses money") : r.short ? `need ${short(r.need)}` : r.est ? `maybe ${r.n}× +${short(r.profit)}` : `${r.n}× ${short(r.need)} → +${short(r.profit)}`;
+              return `<tr class="h${dim}"><td colspan="3"><span class="hl"><span class="n"><a href="${marketLink(r.it.id)}">${esc(r.it.name)}</a><span class="tag ${r.black ? "live" : "mu"}">${r.black ? "Black Market" : "75%"}</span>${ok && r.est ? '<span class="tag warn">unchecked</span>' : ok && !r.short && r.n < r.cap ? `<span class="tag mu">only ${r.n} cheap</span>` : ""}</span><span class="ld">${load}</span></span></td></tr>
+                <tr class="v${dim}${r.alt ? " na" : ""}"><td>${r.mkt > 0 ? short(r.mkt) : "—"}</td><td class="best">${short(r.pays)}</td><td class="${ok ? "pos" : "neg"}">${r.mkt > 0 ? short(r.each) : "—"}</td></tr>
+                ${r.alt ? `<tr class="a${dim}"><td colspan="3">${flagName(r.alt.from)} sells it for ${short(r.alt.price)}: +${short(altEach)} each if you bring it home first</td></tr>` : ""}`; }).join("")}
+            </tbody></table></div>
+            <p class="msg">Buy on the Item Market, sell here. Profit counts only the listings cheaper than the shop pays, so Market is your real average cost. "Unchecked" = a guess from market value until you tap Refresh market prices; it isn't counted in the trip.</p>`;
+        }
+
+        // What to buy instead if the planned item(s) are gone when you land.
+        function skippedNote(code, s, l) {
+          const top = l.picks.length ? l.picks.reduce((a, b) => b.n * b.it.unit > a.n * a.it.unit ? b : a) : null;
+          const b = top ? loadout(code, s, null, new Set([top.it.id])) : l;
+          const floor = b.picks.length ? Math.min(...b.picks.map(p => p.it.unit)) : 0;
+          const skipped = shop(code).filter(it => (!cfg.types[it.group] || cfg.blacklist.includes(it.id)) && it.cost > 0 && it.sell > 0 && it.unit > floor && (!cfg.respectStock || it.qty > 0))
+            .sort((x, y) => y.unit - x.unit);
+          if (!skipped.length) return "";
+          const offGroups = [...new Set(skipped.filter(it => !cfg.types[it.group]).map(it => it.group))];
+          const hidden = skipped.some(it => cfg.blacklist.includes(it.id) && cfg.types[it.group]);
+          const names = skipped.slice(0, 4).map(it => `${esc(it.name)} (${short(it.unit)} each)`).join(", ") + (skipped.length > 4 ? ` and ${skipped.length - 4} more` : "");
+          const label = g => TYPE_GROUPS.find(t => t[0] === g)[1];
+          return `<div class="bk warn"><b>Not used:</b> ${names}. ${skipped.length === 1 ? "It's" : "They're"} worth more per item than the backup, but ${offGroups.length ? `${offGroups.map(label).join(" and ")} ${offGroups.length === 1 ? "is" : "are"} turned off in Settings → Item types` : ""}${offGroups.length && hidden ? ", and some are" : hidden ? (skipped.length === 1 ? "you hid it" : "you hid them") : ""}${offGroups.length && hidden ? " hidden" : ""}.
+            ${offGroups.length ? `<div class="acts" style="margin-top:6px">${offGroups.map(g => `<button type="button" data-a="tog" data-o="types" data-k="${g}">Turn on ${esc(label(g))}</button>`).join("")}</div>` : ""}</div>`;
+        }
+        function backupHTML(code, s, l) {
+          return `<div class="det" data-stop="1">${skippedNote(code, s, l)}${itemTable(code, s, l)}</div>`;
+        }
+
+        // The next trip's main item is likely gone: is there another destination whose main item is likely in
+        // stock and that makes more, in the same time, than this trip's backup load? Uses live stock, leaving
+        // at the same time. `spare` = unused minutes at the end of the plan that a slightly longer trip may use.
+        function saferAlt(x, s, spare) {
+          const cur = x.now, r = cur && cur.risk;
+          if (!r || r.p >= 0.45) return null;
+          const leaveIn = Math.max(0, (x.leave - Date.now() / 1000) / 60), budget = cur.mins + Math.max(0, spare || 0);
+          let best = null;
+          enabledCountries().filter(c => c !== x.code).forEach(c => {
+            const first = withRisk(loadout(c, s), s, leaveIn);
+            if (!first.risk || first.risk.p < 0.75 || first.mins > budget) return;
+            const n = Math.floor(budget / first.mins);
+            let total = first.exp;
+            for (let i = 1; i < n; i++) total += withRisk(loadout(c, s), s, leaveIn + i * first.mins).exp;
+            if (!best || total > best.total) best = { l: first, n, total, mins: n * first.mins };
+          });
+          return { best: best && best.total > r.backup.exp ? best : null, floor: r.backup.exp };
+        }
+        function saferHTML(x, s, spare) {
+          const a = saferAlt(x, s, spare); if (!a) return "";
+          if (!a.best) return `<div class="bk" data-stop="1" style="margin-top:6px"><b>Safer option:</b> none. No other picked destination with its main item likely in stock beats this trip's backup (${short(a.floor)}) in the same time.</div>`;
+          const b = a.best, r = b.l.risk;
+          return `<div class="bk good" data-stop="1" style="margin-top:6px"><button type="button" class="pri" style="float:right;margin:0 0 4px 8px" data-a="takesafer" data-code="${b.l.code}" data-n="${b.n}" data-mins="${b.mins}">Switch</button><b>Safer option:</b> ${flagName(b.l.code)}${b.n > 1 ? ` × ${b.n}` : ""}: ${loadText(b.l)}${b.n > 1 ? " each trip" : ""}. About <b>${short(b.total)}</b> expected, home ${clock(x.leave + b.mins * 60)}, against ${short(a.floor)} from the backup here. ${r.why === "prior" ? `${esc(r.top.it.name)}'s stock is still being learned, so its ${Math.round(r.p * 100)}% chance is a guess for a ${dur(oneWay(b.l.code, s))} flight.` : `${esc(r.top.it.name)} has a ${Math.round(r.p * 100)}% chance of being there.`}</div>`;
+        }
+
+        function planHTML(s) {
+          const p = plan(s);
+          const hrs = (p.end - p.shownStart) / 3600;
+          // Per hour counts flight time only (round trip incl. buying/selling), not waiting between trips.
+          const flyMin = p.steps.reduce((n, x) => n + x.l.mins, 0);
+          const airMin = p.steps.reduce((n, x) => n + (x.first ? Math.max(0, (x.back - p.shownStart) / 60) : x.l.mins), 0);
+          const rate = (net, mins) => mins > 0 ? short(net / (mins / 60)) + "/hr" : "";
+          // Merge back-to-back repeats of the same trip into one entry.
+          const groups = [];
+          p.steps.forEach(x => {
+            const g = groups[groups.length - 1];
+            const warned = y => y.now && y.now.risk && y.now.risk.p < 0.45; // keep a flagged next trip on its own line
+            if (g && !x.first && !g.first && !x.fixed && !g.fixed && !x.timed && !g.timed && !(x.wait >= 1) && !warned(g) && g.code === x.code) { g.n++; g.back = x.back; g.total += val(x.l); }
+            else groups.push(Object.assign({}, x, { n: 1, total: val(x.l) }));
+          });
+          const maxCost = Math.max(0, ...p.steps.map(x => Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket));
+          const steps = groups.map((x, i) => {
+            const key = "p:" + i + ":" + x.code, isOpen = open.has(key), cost = Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket;
+            return `<li data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
+              <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
+              <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}
+              <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), x.l.mins)}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
+              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}${b.exp < b.net - 1 ? " (allowing for its own stock)" : ""}.` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
+              ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
+              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}</div>` : ""}
+              ${x.fixed ? `<div class="bk" data-stop="1">Timed to land ${gapWord((x.abroad - x.fixed.restock) / 60)} the ${esc(x.fixed.it.name)} restock expected about <b>${clock(x.fixed.restock)}</b>. The other trips are planned around it; the time moves if the prediction does. <button type="button" data-a="depart" data-code="${x.code}" data-id="${x.fixed.it.id}" style="margin-left:6px">Remove</button></div>` : ""}
+              <div class="r2">${x.n > 1 ? `${short(x.l.net + outProfit(x.l))} profit a trip, ${dur(x.l.mins)} each` : x.first ? `Home ${clock(x.back)}` : `Land ${clock(x.abroad)}, home ${clock(x.back)}`}</div>
+              <div class="hint">${isOpen ? "Hide items ▾" : "All items here ▸"}</div>
+              ${isOpen ? backupHTML(x.code, s, x.l) : ""}
+            </li>`;
+          }).join("");
+          return `${modeHTML()}${destHTML(s)}<div class="card"><div class="fg">
+              <label for="ttp-from">From<span class="h">${cfg.from ? "Tap Now to start from now again" : "Starting now. Pick a time to start later"}</span></label><span class="fx">${cfg.from ? '<button type="button" data-a="fromnow">Now</button>' : ""}<input id="ttp-from" type="time" value="${esc(cfg.from)}" data-f="from" aria-label="Start time"></span>
+              <label for="ttp-until">Fly until<span class="h">${cfg.tct ? "Torn time (TCT)" : "Your local time"}; last trip lands by then</span></label><input id="ttp-until" type="time" value="${esc(cfg.until)}" data-f="until">
+            </div></div>
+            <div class="hero"><div><div class="big">${short(p.total)}</div><div class="sub">${safe() ? "expected, " : ""}${p.steps.length} trip${p.steps.length === 1 ? "" : "s"}</div></div>
+              <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
+            ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
+            ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No profitable round trip fits before ${clock(p.end)}. Try a later end time.</p>`}
+            <p class="msg">${safe() ? "Trips are valued at expected profit, timed to restocks where an item has a pattern" : "Assumes items are in stock when you land"}. Only the next trip uses live stock.</p>`;
+        }
+
+        // Which outside downloads worked last time (also the quickest way to check them on a new device).
+        function srcInfo() {
+          const ok = (yata && yata.ok) || { yata: !!yata }, nowS = Date.now() / 1000;
+          const nx = yata && yata.next ? Object.values(yata.next).filter(t => t > nowS).length : 0;
+          const mk = v => v ? "✓" : "✕ not reached";
+          let t = `Stock feeds: YATA ${mk(ok.yata)}`;
+          if (cfg.outside) {
+            t += ` · Prombot ${mk(ok.prom)}${ok.prom ? ` (${nx} restock time${nx === 1 ? "" : "s"})` : ""}`;
+            t += ` · Restock model: ${model ? `${Object.keys(model.items).length} items, loaded ${ago((Date.now() - model.ts) / 60000)}` : "not loaded yet"}`;
+          }
+          if (logRepo()) {
+            const r = rlog && rlog.repo === logRepo() ? rlog : null, age = r && r.ts ? (Date.now() / 1000 - r.ts) / 60 : null;
+            t += ` · Stock log: ${!r ? "not loaded yet" : r.err && !r.ts ? "✕ " + r.err : age > 120 ? `⚠ last run ${ago(age)}. Open the repository's Actions tab and re-enable the job` : `✓ last run ${ago(age)}`}`;
+          }
+          return t + ".";
+        }
+        function settingsHTML(s) {
+          const p = me && me.perks;
+          const sel = (f, opts) => `<select data-f="${f}" id="ttp-${f}">${opts.map(([v, l]) => `<option value="${v}"${String(cfg[f]) === v ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+          const tog = (obj, list) => `<div class="tog">${list.map(([k, l]) => `<button type="button" data-a="tog" data-o="${obj}" data-k="${k}" class="${cfg[obj][k] ? "on" : ""}" aria-pressed="${!!cfg[obj][k]}">${l}</button>`).join("")}</div>`;
+          const detected = p ? `${METHODS[p.method].label}${p.book ? " + book" : ""}` : "unknown";
+          return `<div class="card"><b>Travel</b><div class="fg">
+              <label for="ttp-method">Travel method<span class="h">Detected: ${esc(detected)}</span></label>${sel("method", [["auto", "Auto"], ["standard", "Standard"], ["airstrip", "Airstrip"], ["private", "Private (WLT)"], ["business", "Business Class"]])}
+              <label for="ttp-book">Mailing Yourself Abroad<span class="h">25% shorter flights</span></label>${sel("book", [["auto", "Auto"], ["on", "On"], ["off", "Off"]])}
+              <label for="ttp-capOverride">Carry capacity<span class="h">Auto: ${METHODS[s.method].base} base + ${p ? p.bonus : 0} from perks</span></label><input class="n" id="ttp-capOverride" type="number" min="1" placeholder="auto" data-f="capOverride" value="${esc(cfg.capOverride)}">
+              <label for="ttp-special">Flower / Toy Shop special<span class="h">+5 flowers or plushies</span></label>${sel("special", [["auto", "Auto"], ["none", "None"], ["flower", "+5 flowers"], ["plushie", "+5 plushies"]])}
+              <label for="ttp-tourism">Tourism Day<span class="h">Doubles capacity</span></label><input id="ttp-tourism" type="checkbox" data-f="tourism"${cfg.tourism ? " checked" : ""}>
+            </div>${p && p.lines.length ? `<details><summary>Capacity perks found</summary><p class="msg" style="margin-top:6px">${p.lines.map(esc).join("<br>")}</p></details>` : ""}</div>
+
+            <div class="card"><b>Money</b><div class="fg">
+              <label for="ttp-maxCash">Max cash per trip<span class="h">Blank = your cash on hand${me && me.cash != null ? " (" + short(me.cash) + ")" : ""}</span></label><input class="n" id="ttp-maxCash" type="number" min="0" placeholder="cash" data-f="maxCash" value="${esc(cfg.maxCash)}">
+              <label for="ttp-tax">Market tax %<span class="h">Taken off sell prices</span></label><input class="n" id="ttp-tax" type="number" min="0" max="50" step="0.5" data-f="tax" value="${esc(cfg.tax)}">
+              <label for="ttp-transfer">Minutes per trip to buy and sell</label><input class="n" id="ttp-transfer" type="number" min="0" max="60" data-f="transfer" value="${esc(cfg.transfer)}">
+              <label for="ttp-safeRank">Safe ranking<span class="h">Rank trips by expected profit, counting the chance the main item is sold out when you land. Off = assume everything is in stock</span></label><input id="ttp-safeRank" type="checkbox" data-f="safeRank"${safe() ? " checked" : ""}>
+              <label for="ttp-exports">Count exports<span class="h">Show what to sell on the flight out, and add the best one to each trip</span></label><input id="ttp-exports" type="checkbox" data-f="exports"${cfg.exports !== false ? " checked" : ""}>
+              <label for="ttp-shopSale">Count shop sales<span class="h">Value an item at a Torn shop's price when that beats the market after your fee</span></label><input id="ttp-shopSale" type="checkbox" data-f="shopSale"${cfg.shopSale !== false ? " checked" : ""}>
+              <label for="ttp-nikeh">Nikeh shop unlocked<span class="h">Off = hide Nikeh Performance prices and value those items at market. Set from your education until you change it</span></label><input id="ttp-nikeh" type="checkbox" data-f="nikeh"${nikehOn() ? " checked" : ""}>
+              <label for="ttp-hideLoss">Hide imports that lose money<span class="h">Leaves them out of each country's item list</span></label><input id="ttp-hideLoss" type="checkbox" data-f="hideLoss"${cfg.hideLoss ? " checked" : ""}>
+              <label for="ttp-respectStock">Only buy what's in stock<span class="h">Off = assume a full load is always there</span></label><input id="ttp-respectStock" type="checkbox" data-f="respectStock"${cfg.respectStock ? " checked" : ""}>
+              <label for="ttp-tct">Show Torn time (TCT)</label><input id="ttp-tct" type="checkbox" data-f="tct"${cfg.tct ? " checked" : ""}>
+              <label for="ttp-shopHelper">Abroad shop helper<span class="h">Outlines the planned item in the foreign shop</span></label><input id="ttp-shopHelper" type="checkbox" data-f="shopHelper"${cfg.shopHelper ? " checked" : ""}>
+              <label for="ttp-autoFill">Fill in the quantity<span class="h">You still tap Torn's Buy yourself</span></label><input id="ttp-autoFill" type="checkbox" data-f="autoFill"${cfg.autoFill ? " checked" : ""}>
+            </div></div>
+
+            <div class="card"><b>Stock trends</b><div class="fg">
+              <label for="ttp-learn">Learn stock trends<span class="h">Checks YATA every 10 min while a Torn page is open</span></label><input id="ttp-learn" type="checkbox" data-f="learn"${cfg.learn ? " checked" : ""}>
+              <label for="ttp-logRepo">Stock log (GitHub)<span class="h">Your logger's repository, e.g. alan/torn-stock-log. Blank = off</span></label><input id="ttp-logRepo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="user/torn-stock-log" data-f="logRepo" value="${esc(cfg.logRepo)}">
+              <label for="ttp-outside">Outside restock estimates<span class="h">Prombot and the community model, until your own log has learned an item</span></label><input id="ttp-outside" type="checkbox" data-f="outside"${cfg.outside ? " checked" : ""}>
+              <label for="ttp-timingHours">Timing follows plan hours<span class="h">Off = Timing also suggests take-offs outside your From and Fly until times</span></label><input id="ttp-timingHours" type="checkbox" data-f="timingHours"${timingHours() ? " checked" : ""}>
+              <label for="ttp-lead">Departure alert lead (minutes)<span class="h">How early the "time to leave" banner appears</span></label><input id="ttp-lead" type="number" min="0" max="30" inputmode="numeric" data-f="departLead" value="${esc(cfg.departLead)}">
+            </div>${(() => { const h = histInfo(); return `<p class="msg">${h.items ? `Logged ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : Math.round(h.hours * 10) / 10 + " h"} of stock for ${h.items} items (10 days kept).` : "No stock history yet. It builds up as you browse Torn."}</p><p class="msg">${srcInfo()}</p>${h.items ? `<div class="acts"><button type="button" data-a="clearhist">Clear stock history</button></div>` : ""}`; })()}</div>
+
+            <div class="card"><b>Item types</b>${tog("types", TYPE_GROUPS.map(([k, l]) => [k, l]))}</div>
+            <div class="card"><b>Destinations</b>${tog("countries", Object.entries(COUNTRIES).map(([k, c]) => [k, c.flag + " " + c.name]))}</div>
+            <div class="card"><b>Hidden items</b>${cfg.blacklist.length ? `<div class="tog">${cfg.blacklist.map(id => `<button type="button" data-a="unhide" data-id="${id}">${esc(items && items.map[id] ? items.map[id][0] : "Item " + id)} ✕</button>`).join("")}</div>` : `<p class="msg">None. Tap "hide" on an item in a country's shop to leave it out.</p>`}</div>
+            <p class="msg">Abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), shared by players' scripts. Restock model by RussianRob (github.com/russianrob/torn-foreign-restock). Flight times from torntravel.com. Torn Travel Planner ${VERSION}.</p>`;
+        }
+
+        function onClick(e) {
+          const a = e.target.closest("[data-a]");
+          if (!a) return;
+          if (a.tagName === "A") return;
+          const act = a.dataset.a;
+          if (act === "toggle") { if (e.target.closest("[data-stop]")) return; const k = a.dataset.k; open.has(k) ? open.delete(k) : open.add(k); render(); return; }
+          if (act === "none") return;
+          e.stopPropagation();
+          if (act === "close") close();
+          else if (act === "refresh") refresh(true);
+          else if (act === "dest") {
+            const codes = Object.keys(COUNTRIES), k = a.dataset.k;
+            if (codes.every(c => cfg.countries[c])) codes.forEach(c => { cfg.countries[c] = c === k; });
+            else { cfg.countries[k] = !cfg.countries[k]; if (!codes.some(c => cfg.countries[c])) codes.forEach(c => { cfg.countries[c] = true; }); }
+            save(); render();
+          }
+          else if (act === "landstep") { try { document.activeElement && document.activeElement.blur(); } catch (e2) {} cfg.landAfter = Math.max(-30, Math.min(60, landAfter() + Number(a.dataset.d))); save(); render(); }
+          else if (act === "takesafer") { cfg.firstPick = { code: a.dataset.code, n: Number(a.dataset.n) || 1, until: Date.now() / 1000 + ((Number(a.dataset.mins) || 60) + 45) * 60 }; save(); render(); }
+          else if (act === "undosafer") { cfg.firstPick = null; save(); render(); }
+          else if (act === "fromnow") { try { document.activeElement && document.activeElement.blur(); } catch (e2) {} cfg.from = ""; save(); render(); }
+          else if (act === "destall") { Object.keys(COUNTRIES).forEach(c => { cfg.countries[c] = true; }); save(); render(); }
+          else if (act === "clearhist") { hist = newHist(); trendCache.clear(); saveHist(); render(); }
+          else if (act === "tab") {
+            // The cog opens Settings; tapping it again goes back to the tab you were on.
+            const v = a.dataset.v;
+            if (v === "settings" && cfg.tab === "settings") cfg.tab = cfg.prevTab || "trips";
+            else { if (cfg.tab !== "settings") cfg.prevTab = cfg.tab; cfg.tab = v; }
+            save(); root.querySelector(".body").scrollTop = 0; render(); }
+          else if (act === "depart") {
+            const code = a.dataset.code, id = +a.dataset.id;
+            cfg.departs = isDepart(code, id) ? cfg.departs.filter(d => !(d.code === code && d.id === id)) : [...(cfg.departs || []), { code, id }];
+            save(); render(); departTick();
+          }
+          else if (act === "tog") { cfg[a.dataset.o][a.dataset.k] = !cfg[a.dataset.o][a.dataset.k]; save(); render(); }
+          else if (act === "hide") { const id = +a.dataset.id; if (!cfg.blacklist.includes(id)) cfg.blacklist.push(id); save(); render(); }
+          else if (act === "unhide") { cfg.blacklist = cfg.blacklist.filter(x => x !== +a.dataset.id); save(); render(); }
+          else if (act === "live") checkLive(a.dataset.ids.split(",").filter(Boolean).map(Number), a.dataset.code);
+          else if (act === "savekey") {
+            const v = root.querySelector("#ttp-key").value.trim();
+            if (v.length !== 16) return;
+            HUB.setKey(v); refresh(true);
+          }
+        }
+        function onChange(e) {
+          const f = e.target.dataset.f; if (!f) return;
+          cfg[f] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+          save(); render();
+          if (f === "outside") refresh(true);
+          if (f === "logRepo") { rlog = null; loadRemoteLog(true).then(render, render); }
+        }
+
+        setTimeout(shopHelper, 1200);
+        setTimeout(departTick, 2500);
+        setInterval(departTick, 30e3);
+        setTimeout(learnTick, 4000);
+        setInterval(learnTick, 60e3);
+        // For the daily plan.
+        HUB.share.travel = {
+          summary() { try { if (!yata || !items) return null; const s = setup(), p = plan(s); return { total: p.total, trips: p.steps.length, end: p.end, first: p.steps[0] ? COUNTRIES[p.steps[0].code].name : null, mode: cfg.mode }; } catch (e) { return null; } },
+          refresh: () => refresh(false),
+        };
+      })();
+    },
+    sel: ".ttp",
+    open() { const b = document.getElementById("ttp-btn"); if (b) b.click(); },
+    status() { const w = HUB.LS.get("ttp_where", null); const c = HUB.LS.get("ttp_cfg", {}); const s = HUB.share.travel && HUB.share.travel.summary(); if (s && s.trips) return `${s.trips} trip${s.trips === 1 ? "" : "s"} planned · ${HUB.money(s.total)}${s.mode === "safe" ? " expected" : ""} by ${HUB.clock(s.end)}`; return (w ? (w.state === "abroad" ? "Abroad" : w.state === "outbound" ? "Flying out" : w.state === "returning" ? "Flying home" : "In Torn") : "Trips by profit per hour") + (c.mode === "safe" ? " · Safe" : ""); },
+  });
+
+  // =====================================================================
+  // War radar: enemy hospital timers with an alert just before each target comes out.
+  // Reads your faction's current war (or any faction ID you enter) and polls that faction's members.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB, K = "tah_war";
+    const st = Object.assign({ on: false, fid: "", maxLvl: "", alertSec: 20, who: "stars", stars: [], every: 30, offAt: 0 }, H.LS.get(K, {}));
+    const save = () => H.LS.set(K, st);
+    let mine = H.LS.get("tah_war_mine", null);
+    let war = H.LS.get("tah_war_war", null);
+    const cache = H.LS.get("tah_war_cache", null);
+    let members = cache ? cache.members : [], fetchedAt = cache ? cache.at : 0, err = "", loopT = null, tickT = null;
+    const alerted = {};
+    const now = () => Date.now() / 1000;
+
+    async function myFaction() {
+      if (mine && Date.now() - mine.ts < 6 * 36e5) return mine.fid;
+      const d = await H.api("user/?selections=profile", "normal", "WarRadar");
+      mine = { fid: (d.faction && d.faction.faction_id) || 0, name: d.faction && d.faction.faction_name, ts: Date.now() };
+      H.LS.set("tah_war_mine", mine);
+      return mine.fid;
+    }
+    // Your faction's active war: ranked first, then raids and territory wars.
+    async function loadWar(force) {
+      if (!force && war && Date.now() - war.ts < 5 * 60e3) return war;
+      const fid = await myFaction();
+      if (!fid) { war = { ts: Date.now(), none: "You're not in a faction. Enter an enemy faction ID below." }; H.LS.set("tah_war_war", war); return war; }
+      const d = await H.api("v2/faction/wars", "normal", "WarRadar");
+      const w = d.wars || {}, t = now();
+      const live = x => x && Array.isArray(x.factions) && (!x.end || x.end > t);
+      const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
+      if (pick) {
+        const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
+        war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, start: x.start, end: x.end, target: x.target, score: { me: me.score, them: them.score } };
+      } else war = { ts: Date.now(), none: "Your faction has no war right now. Enter any faction ID below to watch it." };
+      H.LS.set("tah_war_war", war);
+      return war;
+    }
+    const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
+    const enemyName = () => st.fid ? "Faction " + st.fid : war && war.enemy ? war.enemy.name : "";
+
+    async function poll() {
+      try {
+        if (!st.fid) await loadWar(false);
+        const id = enemyId();
+        if (!id) { err = (war && war.none) || "No enemy faction yet."; H.rerender("war"); return; }
+        const d = await H.api(`v2/faction/${id}/members`, "high", "WarRadar");
+        const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
+        members = arr.map(m => ({ id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
+          until: (m.status && Number(m.status.until)) || 0, last: m.last_action ? (m.last_action.relative || "") : "", online: m.last_action ? m.last_action.status : "",
+          rev: !!m.is_revivable, early: !!m.has_early_discharge }));
+        fetchedAt = now(); err = "";
+        H.LS.set("tah_war_cache", { id, at: fetchedAt, members });
+        H.LS.set("tah_war_last", Date.now());
+      } catch (e) { err = e.message; }
+      H.rerender("war");
+    }
+    function schedule() {
+      clearTimeout(loopT);
+      if (!st.on) return;
+      if (st.offAt && Date.now() > st.offAt) { st.on = false; save(); H.rerender("war"); return; }
+      const every = Math.max(15, Number(st.every) || 30) * 1000;
+      const wait = Math.max(0, H.LS.get("tah_war_last", 0) + every - Date.now()); // shared across page loads and tabs
+      loopT = setTimeout(async () => { if (document.visibilityState !== "hidden") await poll(); schedule(); }, wait);
+    }
+    const lvlOk = m => !st.maxLvl || m.level <= Number(st.maxLvl);
+    const watched = m => st.who === "all" ? lvlOk(m) : st.stars.includes(m.id);
+    function tick() {
+      const t = now();
+      document.querySelectorAll(".tah .wtick, .tah-bn .wtick").forEach(el => { const u = Number(el.dataset.until); el.textContent = u - t > 0 ? H.dur(u - t) : "now"; });
+      if (!st.on) return;
+      members.forEach(m => {
+        if (m.state !== "Hospital" || !m.until || !watched(m)) return;
+        const left = m.until - t, key = m.id + ":" + m.until;
+        if (left <= Number(st.alertSec || 20) && left > -20 && !alerted[key]) {
+          alerted[key] = 1;
+          H.banner("war-" + m.id, `<span class="t">🏥 ${H.esc(m.name)} [${m.level}] out in <span class="wtick" data-until="${m.until}">${H.dur(left)}</span><small>${H.esc(enemyName())}${m.early ? " · can leave early" : ""}</small></span><a href="${H.attackUrl(m.id)}">Attack</a>`, { kind: "war", sound: true });
+          setTimeout(() => H.banner("war-" + m.id, null), Math.max(10, left + 40) * 1000);
+        }
+      });
+    }
+
+    function render() {
+      const t = now();
+      const list = members.filter(lvlOk);
+      const hosp = list.filter(m => m.state === "Hospital" && m.until > t).sort((a, b) => a.until - b.until);
+      const ready = list.filter(m => m.state === "Okay").sort((a, b) => a.level - b.level);
+      const away = list.filter(m => !hosp.includes(m) && !ready.includes(m));
+      const star = m => `<button type="button" data-a="star" data-id="${m.id}" aria-label="Watch ${H.esc(m.name)}" aria-pressed="${st.stars.includes(m.id)}" style="border:0;padding:0 6px 0 0;font-size:17px;color:${st.stars.includes(m.id) ? "var(--ac)" : "var(--mu)"}">${st.stars.includes(m.id) ? "★" : "☆"}</button>`;
+      const row = (m, extra) => `<div class="row ${m.state === "Hospital" && m.until - t < 60 ? "hot" : ""}"><div class="r1"><span class="nm">${star(m)}${H.esc(m.name)} <span class="msg">[${m.level}]</span></span><a class="go red" href="${H.attackUrl(m.id)}">Attack</a></div>
+        <div class="r2">${extra}${m.rev ? '<span class="tag">revivable</span>' : ""}${m.early ? '<span class="tag warn">early discharge</span>' : ""}</div></div>`;
+      const ws = war && war.enemy && !st.fid ? `<div class="r2">${H.esc(war.kind)} war · ${H.esc(mine && mine.name || "You")} <b>${H.fmt(war.score.me)}</b> vs <b>${H.fmt(war.score.them)}</b> ${H.esc(war.enemy.name)}${war.target ? ` · target ${H.fmt(war.target)}` : ""}</div>` : "";
+      return `<div class="hero"><div><div class="big">${hosp.length}</div><div class="sub">in hospital</div></div><div class="sub">${st.on ? `<b>Radar on</b>, checking every ${Math.max(15, Number(st.every) || 30)}s${st.offAt ? `, turns off at ${H.clock(st.offAt / 1000)}` : ""}` : "<b>Radar off</b>"}<br>${H.esc(enemyName() || "No enemy yet")}${fetchedAt ? ` · updated ${H.dur(t - fetchedAt)} ago` : ""}<br>${ready.length} ready to hit · ${away.length} away</div></div>
+        ${H.seg("on", st.on ? 1 : 0, [[1, "Radar on"], [0, "Off"]])}
+        ${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
+        <div class="card"><b>Enemy</b>${ws}${war && war.none && !st.fid ? `<p class="msg">${H.esc(war.none)}</p>` : ""}
+          <div class="fg"><label for="tah-wfid">Faction ID<span class="h">Blank = your faction's current war</span></label><input id="tah-wfid" class="n" type="number" inputmode="numeric" data-f="fid" value="${H.esc(st.fid)}" placeholder="auto"></div></div>
+        <div class="card"><b>Alerts</b><div class="fg">
+          <label for="tah-wlv">Max level<span class="h">Hide targets above this level</span></label><input id="tah-wlv" class="n" type="number" inputmode="numeric" data-f="maxLvl" value="${H.esc(st.maxLvl)}" placeholder="any">
+          <label for="tah-was">Seconds before release</label><input id="tah-was" class="n" type="number" inputmode="numeric" data-f="alertSec" value="${H.esc(st.alertSec)}">
+          <label for="tah-wev">Check every (seconds)<span class="h">15 minimum; each check is 1 API call</span></label><input id="tah-wev" class="n" type="number" inputmode="numeric" data-f="every" value="${H.esc(st.every)}">
+        </div>${H.seg("who", st.who, [["stars", "Alert for ★ targets"], ["all", "All within level"]])}
+          <p class="msg">Alerts show at the top of any Torn page while the radar is on, with sound and vibration. The radar turns itself off after 3 hours.</p></div>
+        <h3 class="sec">Leaving hospital (${hosp.length})</h3>
+        <div class="list">${hosp.length ? hosp.map(m => row(m, `Out in <b class="wtick" data-until="${m.until}">${H.dur(m.until - t)}</b> (${H.clock(m.until)}) · `)).join("") : `<p class="msg">Nobody in hospital${members.length ? "" : " yet. Turn the radar on to load the list"}.</p>`}</div>
+        <h3 class="sec">Ready to hit (${ready.length})</h3>
+        <div class="list">${ready.slice(0, 60).map(m => row(m, `${H.esc(m.online || "")}${m.last ? " · " + H.esc(m.last) : ""} `)).join("") || '<p class="msg">None right now.</p>'}</div>
+        ${away.length ? `<details><summary>Away: traveling, abroad or in jail (${away.length})</summary><div class="list" style="margin-top:8px">${away.map(m => row(m, H.esc(m.desc) + " ")).join("")}</div></details>` : ""}
+        <p class="msg">Tap ☆ to watch a target. "Can leave early" means they may come out before the timer. Level is the only strength hint the API gives for other players, so check before you attack.</p>`;
+    }
+    function open() {
+      H.panel({ id: "war", title: "War <b>Radar</b>", render, refresh: () => { loadWar(true).then(poll); },
+        onAction(act, el) {
+          if (act === "seg") {
+            const f = el.dataset.f, v = el.dataset.v;
+            if (f === "on") { st.on = v === "1"; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) { H.LS.set("tah_war_last", 0); schedule(); } else clearTimeout(loopT); }
+            else { st[f] = v; save(); }
+            H.rerender("war");
+          } else if (act === "star") {
+            const id = Number(el.dataset.id);
+            st.stars = st.stars.includes(id) ? st.stars.filter(x => x !== id) : [...st.stars, id]; save(); H.rerender("war");
+          }
+        },
+        onChange(f, el) {
+          if (f === "fid") { st.fid = el.value.trim(); members = []; fetchedAt = 0; save(); H.LS.set("tah_war_last", 0); if (st.on) schedule(); else poll(); }
+          else if (f === "maxLvl") { st.maxLvl = el.value.trim(); save(); }
+          else if (f === "alertSec") { st.alertSec = Math.max(5, Math.min(300, Number(el.value) || 20)); save(); }
+          else if (f === "every") { st.every = Math.max(15, Math.min(300, Number(el.value) || 30)); save(); schedule(); }
+          H.rerender("war");
+        },
+      });
+      if (!members.length || now() - fetchedAt > 60) poll();
+    }
+    return {
+      id: "war", name: "War radar", icon: "🎯", desc: "Enemy hospital timers with an alert just before targets come out",
+      init() { schedule(); tickT = setInterval(tick, 1000); },
+      open,
+      status() { const t = now(), n = members.filter(m => m.state === "Hospital" && m.until > t && m.until - t < 300 && lvlOk(m)).length; return st.on ? `On · ${n} out within 5 min` : "Off"; },
+      badge() { const t = now(); return st.on ? members.filter(m => m.state === "Hospital" && watched(m) && m.until - t > 0 && m.until - t <= 60).length : 0; },
+    };
+  })());
+
+  // =====================================================================
+  // Happy jump coach: build up energy, raise happy (property base + candy, eDVDs, Ecstasy), then train
+  // it all at once. Every part is optional and adjustable. Gains use Vladar's gym formula (Torn
+  // community), so they're estimates.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB;
+    const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
+    const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
+      insFee: 1, insX: 4750000, insEper: 23825000, odX: 2.5, odE: 5, odFac: 0, odClub: false };
+    let saved = H.LS.get("tah_jump", {});
+    if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
+    const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
+    const save = () => H.LS.set("tah_jump", st);
+    let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
+
+    // Candy and energy drinks from Torn's item list, with the happy/energy and booster cooldown read from each item's effect text.
+    const num = s => Number(String(s).replace(/,/g, ""));
+    function parseItem(i, kind) {
+      const fx = `${i.effect || ""} ${i.description || ""}`;
+      const amt = kind === "candy" ? fx.match(/happ\w*\s+(?:by\s+)?\+?([\d,]+)|\+\s*([\d,]+)\s+happ/i) : fx.match(/energy\s+(?:by\s+)?\+?([\d,]+)|\+\s*([\d,]+)\s+energy/i);
+      const cd = fx.match(/booster cooldown\s+(?:by\s+)?([\d.]+)\s*(minute|hour)/i);
+      return { id: i.id, name: i.name, amt: amt ? num(amt[1] || amt[2]) : 0, boost: cd ? Number(cd[1]) * (/hour/i.test(cd[2]) ? 60 : 1) : null, mv: (i.value && i.value.market_price) || 0 };
+    }
+    async function load() {
+      busy = true; err = ""; H.rerender("jump");
+      try {
+        const d = await H.api("user/?selections=bars,cooldowns,battlestats,gym,perks", "normal", "JumpCoach");
+        me = d; me.ts = Date.now();
+        if (!gyms || Date.now() - gyms.ts > 7 * 864e5) { const g = await H.api("torn/?selections=gyms", "low", "JumpCoach"); gyms = { ts: Date.now(), gyms: g.gyms || {} }; H.LS.set("tah_gyms", gyms); }
+        if (!cat || Date.now() - cat.ts > 864e5) {
+          const list = async c => { const r = await H.api("v2/torn/items?cat=" + encodeURIComponent(c), "low", "JumpCoach"); return Array.isArray(r.items) ? r.items : Object.values(r.items || {}); };
+          cat = { ts: Date.now(), candy: (await list("Candy")).map(i => parseItem(i, "candy")).filter(x => x.amt > 0), drinks: (await list("Energy Drink")).map(i => parseItem(i, "drink")).filter(x => x.amt > 0) };
+          H.LS.set("tah_jump_items", cat);
+        }
+        map = await H.itemList(false);
+      } catch (e) { err = e.message; }
+      busy = false; H.rerender("jump");
+    }
+    // Gym gain perks (e.g. "+ 2% gym gains", "+ 3% strength gym gains"), applied one after another.
+    function perkMult(stat) {
+      if (!me) return 1;
+      let m = 1;
+      Object.keys(me).filter(k => /_perks$/.test(k) && Array.isArray(me[k])).forEach(k => me[k].forEach(p => {
+        const x = String(p).match(/\+\s*(\d+(?:\.\d+)?)%\s*(?:(strength|speed|defense|dexterity)\s+)?gym gains?/i);
+        if (x && (!x[2] || x[2].toLowerCase() === stat)) m *= 1 + Number(x[1]) / 100;
+      }));
+      return m;
+    }
+    const r4 = x => Math.round(x * 1e4) / 1e4;
+    // One train: dS = (S·r(1+0.07·r(ln(1+H/250))) + 8·H^1.05 + (1−(H/99999)²)·A + B) × G × E × perks / 200000
+    function train(stat, S, Hp, G, E, perks, energy) {
+      const [A, B] = STATS[stat];
+      let gain = 0, h = Hp;
+      for (let e = energy; e >= E; e -= E) {
+        const s = Math.min(S + gain, 5e7);
+        const d = (s * r4(1 + 0.07 * r4(Math.log(1 + h / 250))) + 8 * Math.pow(h, 1.05) + (1 - Math.pow(h / 99999, 2)) * A + B) * G * E * perks / 200000;
+        gain += Math.max(0, d);
+        h = Math.max(0, h - Math.round(0.5 * E)); // each train costs about half its energy in happy (0.4–0.6 × energy)
+      }
+      return gain;
+    }
+    const price = n => { const it = map && H.byName(map, n); return it ? it.mv : 0; };
+    const sumOf = (list, counts, f) => (list || []).reduce((t, x) => t + (Number(counts[x.id]) || 0) * f(x), 0);
+    function plan() {
+      if (!me || !me.energy) return null;
+      const energy = me.energy || {}, happy = me.happy || {};
+      const myGym = me.active_gym || (me.gym && me.gym.active_gym), gid = st.gym || myGym, g = gyms && gyms.gyms && gyms.gyms[gid];
+      const stat = st.stat, S = Number((me.battlestats && me.battlestats[stat]) || me[stat]) || 0;
+      const G = g ? (Number(g[stat]) || 0) / 10 : 0, E = g ? Number(g.energy) || 10 : 10;
+      const eNow = Number(energy.current) || 0, eMax = Number(energy.maximum) || 100;
+      const start = st.eStart === "current" ? eNow : Math.max(eNow, eMax);
+      const xan = Math.max(0, Number(st.xanax) || 0);
+      const drinkE = sumOf(cat && cat.drinks, st.drinks, x => x.amt);
+      const total = Math.min(1000, start + 250 * xan + drinkE + (Number(st.eOther) || 0));
+      const base = st.baseHappy === "" ? (Number(happy.maximum) || Number(happy.current) || 0) : Number(st.baseHappy) || 0;
+      const candyH = sumOf(cat && cat.candy, st.candy, x => x.amt), edvdH = 2500 * (Number(st.edvd) || 0), otherH = Number(st.hOther) || 0;
+      const before = base + candyH + edvdH + otherH;
+      const hJump = Math.min(99999, before * (st.ecstasy ? 2 : 1));
+      const perks = perkMult(stat);
+      const jump = G ? train(stat, S, hJump, G, E, perks, total) : 0, plain = G ? train(stat, S, base, G, E, perks, total) : 0;
+      const costs = [["Xanax", xan * price("Xanax")], ["Energy drinks", sumOf(cat && cat.drinks, st.drinks, x => x.mv)], ["Candy", sumOf(cat && cat.candy, st.candy, x => x.mv)],
+        ["Erotic DVDs", (Number(st.edvd) || 0) * price("Erotic DVD")], ["Ecstasy", st.ecstasy ? price("Ecstasy") : 0]].filter(c => c[1] > 0);
+      const cost = costs.reduce((t, c) => t + c[1], 0);
+      const boost = sumOf(cat && cat.candy, st.candy, x => x.boost || 0) + sumOf(cat && cat.drinks, st.drinks, x => x.boost || 0);
+      const cds = me.cooldowns || {};
+      return { stat, S, G, E, gym: g, mine: String(gid) === String(myGym), eNow, eMax, start, xan, drinkE, total, capped: start + 250 * xan + drinkE + (Number(st.eOther) || 0) > 1000,
+        base, candyH, edvdH, otherH, hJump, perks, jump, plain, cost, costs, boost, drugCd: Number(cds.drug) || 0, boosterCd: Number(cds.booster) || 0, extra: jump - plain };
+    }
+    // OD insurance (weav3r's "OD FULL": covers the Xanax stack and the Ecstasy for one jump, 3-day window).
+    // Overdose odds per dose are community estimates (about 2–3% Xanax, 4–6% Ecstasy), cut by the faction
+    // 'Overdosing' upgrade (up to 30%) and halved in a 7* Nightclub. You only take the Ecstasy if no Xanax ODs.
+    function cover(p) {
+      const cut = (1 - Math.min(30, Number(st.odFac) || 0) / 100) * (st.odClub ? 0.5 : 1);
+      const px = Math.min(1, (Number(st.odX) || 0) / 100 * cut), pe = Math.min(1, (Number(st.odE) || 0) / 100 * cut);
+      const pX = 1 - Math.pow(1 - px, p.xan), pE = st.ecstasy ? (1 - pX) * pe : 0;
+      // weav3r's Xanax-OD payout stays the same whatever the fee; the Ecstasy-OD payout grows with it
+      // (about $23.8m per Xanax of fee: $24m at 1×, $238.25m at 10×).
+      const xp = price("Xanax"), at = n => { const fee = n * xp, back = pX * (Number(st.insX) || 0) + pE * n * (Number(st.insEper) || 0); return { n, fee, back, ev: back - fee }; };
+      const now = at(Math.max(1, Number(st.insFee) || 1)), best = [1, 2, 3, 5, 10].map(at).sort((a, b) => b.ev - a.ev)[0];
+      const hours = p.xan * (Number(st.cd) || 0);
+      return Object.assign(now, { px, pe, pX, pE, best, hours, odds: pX + pE });
+    }
+    function coverCard(p) {
+      const c = cover(p), pct = x => (Math.round(x * 1000) / 10) + "%";
+      const verdict = !p.xan && !st.ecstasy ? "Nothing to cover: no Xanax or Ecstasy in this jump." : !c.fee ? "Xanax price not loaded yet." :
+        c.ev >= 0 ? `<b style="color:var(--ok)">Worth it</b>: you'd get back ${H.money(c.back)} on average for a ${H.money(c.fee)} fee (+${H.money(c.ev)}).`
+        : `<b style="color:var(--bad)">Not worth it on average</b>: ${H.money(c.back)} back for a ${H.money(c.fee)} fee (${H.money(c.ev)}). Still worth it if losing ${H.money(p.cost)} would set you back badly.`;
+      return `<div class="card"><div class="r1"><b>OD insurance</b><span class="v">${pct(c.odds)} OD chance</span></div>
+        <p class="msg" style="color:var(--ink)">${verdict}</p>
+        ${c.fee && (p.xan || st.ecstasy) ? `<p class="msg">${c.best.ev < 0 ? "No fee size pays off on average at these odds." : c.best.n === c.n ? `Best fee: ${c.n} Xanax.` : `Best fee: <b>${c.best.n} Xanax</b> (${c.best.ev >= 0 ? "+" : ""}${H.money(c.best.ev)} on average).`}</p>` : ""}
+        <div class="chips">${p.xan ? `<span class="chip">Xanax OD <b>${pct(c.pX)}</b></span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy OD <b>${pct(c.pE)}</b></span>` : ""}<span class="chip">Fee <b>${H.money(c.fee)}</b></span></div>
+        ${c.hours > 72 ? `<p class="msg err">Your Xanax stack takes about ${Math.round(c.hours)} h, longer than the 3-day cover.</p>` : ""}
+        <details><summary>Cover terms and odds</summary><div class="fg">
+          <label for="tah-if">Fee (Xanax)</label><input id="tah-if" class="n" type="number" min="0" inputmode="numeric" data-f="insFee" value="${H.esc(st.insFee)}">
+          <label for="tah-ix">Pays if Xanax ODs<span class="h">Same for any fee</span></label><input id="tah-ix" class="n" style="width:110px" type="number" min="0" inputmode="numeric" data-f="insX" value="${H.esc(st.insX)}">
+          <label for="tah-ie">Pays if Ecstasy ODs<span class="h">Per Xanax of fee</span></label><input id="tah-ie" class="n" style="width:110px" type="number" min="0" inputmode="numeric" data-f="insEper" value="${H.esc(st.insEper)}">
+          <label for="tah-ox">Xanax OD % per dose<span class="h">Community estimate 2–3%</span></label><input id="tah-ox" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odX" value="${H.esc(st.odX)}">
+          <label for="tah-oe">Ecstasy OD %<span class="h">Community estimate 4–6%</span></label><input id="tah-oe" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odE" value="${H.esc(st.odE)}">
+          <label for="tah-of">Faction OD cut %<span class="h">'Overdosing' upgrade, 0–30</span></label><input id="tah-of" class="n" type="number" min="0" max="30" inputmode="numeric" data-f="odFac" value="${H.esc(st.odFac)}">
+          <label for="tah-oc">7* Nightclub<span class="h">Halves the odds</span></label><input id="tah-oc" type="checkbox" data-f="odClub"${st.odClub ? " checked" : ""}>
+        </div></details></div>`;
+    }
+    const countInput = (f, x) => `<input class="n" style="width:64px" type="number" min="0" inputmode="numeric" data-f="${f}" data-id="${x.id}" value="${Number(st[f === "candyN" ? "candy" : "drinks"][x.id]) || ""}" placeholder="0" aria-label="${H.esc(x.name)} count">`;
+    function render() {
+      if (!me) return `<p class="msg">${busy ? "Loading your bars, cooldowns and stats…" : err ? H.esc(err) : "Tap Refresh."}</p>`;
+      const p = plan(); if (!p) return `<p class="msg">Couldn't read your bars.</p>`;
+      const t0 = Date.now() / 1000; let t = t0 + p.drugCd;
+      const steps = [];
+      if (p.xan) {
+        for (let i = 1; i <= p.xan; i++) { steps.push(`Take Xanax ${i} of ${p.xan}${i === 1 ? (p.drugCd ? ` when your drug cooldown ends (${H.clock(t)})` : " now") : ` around ${H.clock(t)}`}. Don't train; let energy stack.`); t += st.cd * 3600; }
+      } else steps.push(st.eStart === "current" ? `Start from your current ${H.fmt(p.eNow)} energy.` : `Let your energy fill to ${H.fmt(p.eMax)} without training.`);
+      const cnt = (list, counts) => (list || []).filter(x => Number(counts[x.id]) > 0).map(x => `${counts[x.id]}× ${H.esc(x.name)}`).join(", ");
+      if (p.drinkE) steps.push(`Drink ${cnt(cat.drinks, st.drinks)} (+${H.fmt(p.drinkE)} energy).`);
+      if (p.candyH) steps.push(`Eat ${cnt(cat.candy, st.candy)} (+${H.fmt(p.candyH)} happy).`);
+      if (p.edvdH) steps.push(`Use ${st.edvd} Erotic DVD${st.edvd > 1 ? "s" : ""} (+${H.fmt(p.edvdH)} happy).`);
+      if (st.ecstasy) steps.push(`Take Ecstasy last, so it doubles everything above${p.xan ? `, once the drug cooldown from your last Xanax ends (around ${H.clock(t)})` : p.drugCd ? `, once your drug cooldown ends (${H.clock(t0 + p.drugCd)})` : ""}.`);
+      steps.push(`Train all ${H.fmt(p.total)} energy in ${H.esc(p.gym ? p.gym.name : "your gym")} on ${p.stat} straight away.`);
+      const gymOpts = gyms && gyms.gyms ? Object.entries(gyms.gyms).filter(([, g]) => Number(g[p.stat]) > 0).sort((a, b) => (a[1].stage || 0) - (b[1].stage || 0) || (Number(a[1][p.stat]) - Number(b[1][p.stat]))) : [];
+      const tbl = (list, f, unit, none) => list && list.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>${unit}</th><th>Price</th><th>Use</th></tr></thead><tbody>
+        ${[...list].sort((a, b) => (a.mv / a.amt || 1e12) - (b.mv / b.amt || 1e12)).map(x => `<tr><td>${H.esc(x.name)}${x.boost ? `<br><span class="msg">+${x.boost >= 60 ? x.boost / 60 + " h" : x.boost + " min"} booster cd</span>` : ""}</td><td>+${H.fmt(x.amt)}</td><td>${x.mv ? H.money(x.mv) : "—"}${x.mv ? `<br><span class="msg">${H.money(x.mv / x.amt)}/${unit === "Happy" ? "happy" : "energy"}</span>` : ""}</td><td>${countInput(f, x)}</td></tr>`).join("")}
+        </tbody></table></div>` : `<p class="msg">${cat ? none : "Loading the list…"}</p>`;
+      return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
+        <div class="hero"><div><div class="big">+${H.fmt(p.jump)}</div><div class="sub">${p.stat}</div></div><div class="sub">vs <b>+${H.fmt(p.plain)}</b> training the same energy at your base happy<br><b>${p.plain ? (p.jump / p.plain).toFixed(2) : "—"}×</b> · ${p.extra > 0 ? `extra ${H.fmt(p.extra)}` : "no extra"} for <b>${H.money(p.cost)}</b>${p.extra > 0 && p.cost ? `<br>${H.money(p.cost / p.extra)} per extra stat point` : ""}</div></div>
+        ${H.seg("stat", st.stat, Object.keys(STATS).map(k => [k, k.slice(0, 3).toUpperCase()]))}
+        <div class="card"><b>Now</b><div class="chips"><span class="chip">Energy <b>${H.fmt(p.eNow)}</b>/${H.fmt(p.eMax)}</span><span class="chip">${p.stat} <b>${H.fmt(p.S)}</b></span><span class="chip">Drug cd <b>${p.drugCd ? H.dur(p.drugCd) : "none"}</b></span><span class="chip">Booster cd <b>${p.boosterCd ? H.dur(p.boosterCd) : "none"}</b></span>${p.perks > 1 ? `<span class="chip">Gym perks <b>+${Math.round((p.perks - 1) * 1000) / 10}%</b></span>` : ""}</div>
+          <div class="fg"><label for="tah-jg">Gym<span class="h">${p.G ? `${p.G.toFixed(1)} ${p.stat} · ${p.E} energy a train` : "Gym gains unknown"}</span></label><select id="tah-jg" data-f="gym" style="max-width:170px"><option value="">Your gym${p.mine && p.gym ? ` (${H.esc(p.gym.name)})` : ""}</option>${gymOpts.map(([id, g]) => `<option value="${id}"${String(st.gym) === id ? " selected" : ""}>${H.esc(g.name)} (${(Number(g[p.stat]) / 10).toFixed(1)})</option>`).join("")}</select></div></div>
+
+        <div class="card"><div class="r1"><b>Energy</b><span class="v">${H.fmt(p.total)}</span></div>
+          ${H.seg("eStart", st.eStart, [["max", `Full bar (${H.fmt(p.eMax)})`], ["current", `Current (${H.fmt(p.eNow)})`]])}
+          <div class="fg"><label for="tah-jx">Xanax<span class="h">+250 energy each, can stack past your max</span></label><input id="tah-jx" class="n" type="number" min="0" inputmode="numeric" data-f="xanax" value="${st.xanax || ""}" placeholder="0">
+          ${p.xan ? `<label for="tah-jc">Xanax cooldown (hours)<span class="h">For the timeline; it varies</span></label><input id="tah-jc" class="n" type="number" inputmode="decimal" data-f="cd" value="${H.esc(st.cd)}">` : ""}
+          <label for="tah-jeo">Other energy<span class="h">Refill, or anything else you'll add</span></label><input id="tah-jeo" class="n" type="number" min="0" inputmode="numeric" data-f="eOther" value="${st.eOther || ""}" placeholder="0"></div>
+          <details${p.drinkE ? " open" : ""}><summary>Energy drinks${p.drinkE ? ` (+${H.fmt(p.drinkE)})` : ""}</summary>${tbl(cat && cat.drinks, "drinkN", "Energy", "Couldn't read energy drinks from Torn's item list. Add their energy under Other energy.")}</details>
+          ${p.capped ? `<p class="msg">Capped at 1,000 energy.</p>` : ""}</div>
+
+        <div class="card"><div class="r1"><b>Happy</b><span class="v">${H.fmt(p.hJump)}</span></div>
+          <div class="fg"><label for="tah-jb">Base happy<span class="h">Your property's max happy${st.baseHappy === "" ? "" : `; yours is ${H.fmt(Number(me.happy && me.happy.maximum) || 0)}`}</span></label><input id="tah-jb" class="n" type="number" min="0" inputmode="numeric" data-f="baseHappy" value="${H.esc(st.baseHappy)}" placeholder="${H.fmt(Number(me.happy && me.happy.maximum) || 0)}">
+          <label for="tah-je">Erotic DVDs<span class="h">+2,500 happy each</span></label><input id="tah-je" class="n" type="number" min="0" inputmode="numeric" data-f="edvd" value="${st.edvd || ""}" placeholder="0">
+          <label for="tah-jh">Other happy<span class="h">Anything else, e.g. Private Island</span></label><input id="tah-jh" class="n" type="number" min="0" inputmode="numeric" data-f="hOther" value="${st.hOther || ""}" placeholder="0">
+          <label for="tah-jy">Ecstasy<span class="h">Doubles all of it, taken last</span></label><input id="tah-jy" type="checkbox" data-f="ecstasy"${st.ecstasy ? " checked" : ""}></div>
+          <details open><summary>Candy${p.candyH ? ` (+${H.fmt(p.candyH)})` : ""}</summary>${tbl(cat && cat.candy, "candyN", "Happy", "Couldn't read candy from Torn's item list. Add your candy's total happy under Other happy.")}</details>
+          <div class="chips"><span class="chip">Base <b>${H.fmt(p.base)}</b></span>${p.candyH ? `<span class="chip">Candy <b>+${H.fmt(p.candyH)}</b></span>` : ""}${p.edvdH ? `<span class="chip">eDVDs <b>+${H.fmt(p.edvdH)}</b></span>` : ""}${p.otherH ? `<span class="chip">Other <b>+${H.fmt(p.otherH)}</b></span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy <b>×2</b></span>` : ""}</div>
+          ${p.boost ? `<p class="msg">Candy and drinks add about ${H.dur(p.boost * 60)} of booster cooldown${p.boosterCd ? ` on top of your current ${H.dur(p.boosterCd)}` : ""}. Torn limits how much booster cooldown you can build up.</p>` : ""}</div>
+
+        ${p.costs.length ? `<div class="card"><b>Cost</b><div class="chips">${p.costs.map(([n, c]) => `<span class="chip">${n} <b>${H.money(c)}</b></span>`).join("")}</div></div>` : ""}
+        ${coverCard(p)}
+        <h3 class="sec">Steps</h3><ol class="msg" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;color:var(--ink)">${steps.map(s => `<li>${s}</li>`).join("")}</ol>
+        <p class="msg">Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy, so treat them as estimates. Candy and drink amounts come from each item's description in Torn; prices are Torn's market value. Taking Xanax or Ecstasy rules out the Sports Science Lab gym.</p>`;
+    }
+    return {
+      id: "jump", name: "Happy jump", icon: "📈", desc: "Plan a happy jump: energy, candy and other happy, and the stat gain it buys",
+      open() {
+        H.panel({ id: "jump", title: "Happy <b>Jump</b>", render, refresh: load,
+          onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); } },
+          onChange(f, el) {
+            if (f === "candyN" || f === "drinkN") { const o = st[f === "candyN" ? "candy" : "drinks"], n = Math.max(0, Math.floor(Number(el.value) || 0)); if (n) o[el.dataset.id] = n; else delete o[el.dataset.id]; }
+            else if (f === "ecstasy" || f === "odClub") st[f] = el.checked;
+            else if (f === "gym" || f === "baseHappy") st[f] = el.value.trim();
+            else st[f] = Math.max(0, Number(el.value) || 0);
+            save(); H.rerender("jump");
+          } });
+        if (!me || Date.now() - me.ts > 60e3) load();
+      },
+      status() { return me && me.energy ? `Energy ${H.fmt(me.energy.current)}/${H.fmt(me.energy.maximum)}` : "Plan your next jump"; },
+    };
+  })());
+
+  // ---------- Menu ----------
+  const css = `
+  #tah-btn{position:fixed;right:calc(12px + env(safe-area-inset-right,0px));bottom:calc(112px + env(safe-area-inset-bottom,0px));z-index:999990;
+    width:48px;height:48px;padding:0;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;
+    background:radial-gradient(circle at 35% 30%,#2c2f33,#17191b 70%)!important;border:1.5px solid #e2b04a;box-shadow:0 3px 12px rgba(0,0,0,.55),inset 0 0 0 3px rgba(226,176,74,.12)}
+  #tah-btn svg{width:22px;height:22px;display:block}
+  #tah-btn:active{transform:scale(.94)}
+  #tah-btn.dock{right:0;bottom:auto;width:44px;height:40px;border-radius:10px 0 0 10px;border-right:0;box-shadow:0 2px 8px rgba(0,0,0,.5)}
+  #tah-btn.dock svg{width:62%;height:62%} #tah-btn.dock i{top:-6px;right:auto;left:-6px;min-width:16px;height:16px;font-size:10px;line-height:16px;padding:0 4px}
+  #tah-btn i{position:absolute;top:-4px;right:-4px;min-width:19px;height:19px;padding:0 5px;border-radius:10px;background:#e5534b;color:#fff;
+    font:700 11px/19px ${FONT};font-style:normal;text-align:center;box-shadow:0 0 0 2px #17191b}
+  #tmt-btn,#ttp-btn,#tmda-btn{display:none!important}
+  #tah-stack{position:fixed;left:calc(8px + env(safe-area-inset-left,0px));right:calc(8px + env(safe-area-inset-right,0px));top:calc(8px + env(safe-area-inset-top,0px));
+    z-index:999989;display:flex;flex-direction:column;gap:6px;pointer-events:none}
+  #tah-stack>*{pointer-events:auto}
+  #tah-stack #tmt-nb,#tah-stack #ttp-shopbar,#tah-stack #ttp-depbar,#tah-stack #tmda-toasts{position:static!important;left:auto!important;right:auto!important;top:auto!important;bottom:auto!important;transform:none!important;width:auto!important}
+  #tah-stack #tmda-toasts:empty{display:none}
+  .tah-bn{display:flex;align-items:center;gap:10px;padding:9px 8px 9px 12px;border-radius:12px;background:#1d2023!important;border:1px solid #32373c;color:#eceae6!important;
+    font:600 13px/1.35 ${FONT};box-shadow:0 4px 16px rgba(0,0,0,.5);text-align:left}
+  .tah-bn.war{background:#2e1c1c!important;border-color:#6b2a2a} .tah-bn.loot{background:#1d2a1f!important;border-color:#2f5a3a}
+  .tah-bn .t{flex:1;min-width:0;color:#eceae6!important} .tah-bn .t small{display:block;color:#a7adb4!important;font-weight:500}
+  .tah-bn a{white-space:nowrap;background:#e2b04a!important;color:#141516!important;border-radius:999px;padding:5px 11px;text-decoration:none!important;font-weight:700;font-size:12px}
+  .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
+  .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
+
+  .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
+    position:fixed;inset:0;z-index:999995;background:var(--bg);color:var(--ink);font:14px/1.45 ${FONT};display:flex;flex-direction:column;text-align:left;-webkit-text-size-adjust:100%;
+    padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+  .tah *{box-sizing:border-box}
+  .tah .tah-hd{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--ln);background:var(--sf)}
+  .tah .tah-hd h2{margin:0;flex:1;font:800 17px/1.1 ${FONT};text-transform:uppercase;letter-spacing:.04em;color:var(--ink)} .tah .tah-hd h2 b{color:var(--ac)}
+  .tah button{font:600 13px ${FONT};border-radius:6px;padding:7px 11px;border:1px solid var(--ln);background:transparent;color:var(--ink);cursor:pointer}
+  .tah button.pri{background:var(--ac);border-color:var(--ac);color:#141516}
+  .tah button:focus-visible,.tah a:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+  .tah .tah-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 40px;display:flex;flex-direction:column;gap:12px}
+  .tah .msg{margin:0;font-size:13px;color:var(--mu)} .tah .err{color:var(--bad)} .tah b{color:var(--ink)}
+  .tah input,.tah select{font:14px ${FONT};color:var(--ink);background:var(--sf);border:1px solid var(--ln);border-radius:6px;padding:7px 9px;min-width:0}
+  .tah .card{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:8px}
+  .tah .card h3{margin:0;font-size:15px}
+  .tah h3.sec{margin:4px 0 -4px;font-size:11px;font-weight:700;color:var(--mu);text-transform:uppercase;letter-spacing:.09em}
+  .tah .list{display:flex;flex-direction:column;gap:8px}
+  .tah .row{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px}
+  .tah .row.hot{border-color:#6b2a2a;background:#241a1a} .tah .row.dim{opacity:.6}
+  .tah .r1{display:flex;justify-content:space-between;gap:10px;align-items:center}
+  .tah .r1 .nm{font-weight:700;min-width:0;overflow-wrap:anywhere} .tah .r1 .v{font-weight:800;color:var(--ac);white-space:nowrap;font-variant-numeric:tabular-nums}
+  .tah .r2{font-size:12.5px;color:var(--mu);margin-top:3px;font-variant-numeric:tabular-nums} .tah .r2 b{font-weight:600}
+  .tah .chips{display:flex;flex-wrap:wrap;gap:6px}
+  .tah .chip{font-size:12px;color:var(--mu);background:var(--sf2);border-radius:999px;padding:3px 9px;font-variant-numeric:tabular-nums} .tah .chip b{font-weight:600}
+  .tah .tag{display:inline-block;font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px;background:var(--sf2);color:var(--mu)}
+  .tah .tag.ok{background:#1f3328;color:var(--ok)} .tah .tag.warn{background:#3a3120;color:var(--warn)} .tah .tag.bad{background:#3a2222;color:var(--bad)}
+  .tah .seg{display:flex;background:var(--sf);border:1px solid var(--ln);border-radius:9px;padding:3px;gap:3px}
+  .tah .seg button{flex:1 1 auto;border:0;border-radius:7px;padding:7px 6px;font-size:13px;color:var(--mu);min-width:0;white-space:nowrap}
+  .tah .seg button.on{background:var(--sf2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--ln)}
+  .tah .hero{display:flex;gap:14px;align-items:center;padding:14px;border-radius:12px;background:linear-gradient(135deg,#2a2416,#1d2023 70%);border:1px solid #4a3c1c}
+  .tah .hero .big{font-size:28px;font-weight:800;color:var(--ac);font-variant-numeric:tabular-nums;line-height:1;letter-spacing:-.02em}
+  .tah .hero .sub{font-size:13px;color:var(--mu);line-height:1.45}
+  .tah .fg{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;align-items:center}
+  .tah .fg label{font-size:13px} .tah .fg .h{font-size:11.5px;color:var(--mu);display:block}
+  .tah .fg input.n{width:96px;text-align:right;font-variant-numeric:tabular-nums}
+  .tah .acts{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .tah a.go{display:inline-block;font-size:12px;font-weight:700;color:#141516!important;background:var(--ac);border-radius:999px;padding:4px 12px;text-decoration:none!important;white-space:nowrap}
+  .tah a.go.red{background:var(--bad)} .tah a.go.grn{background:var(--ok)}
+  .tah a.lnk{color:var(--bl)!important;font-size:12.5px}
+  .tah table{width:100%;border-collapse:collapse}
+  .tah table td,.tah table th{padding:6px 4px!important;border:0!important;border-bottom:1px solid var(--ln)!important;background:transparent!important;color:var(--ink)!important;
+    font:12.5px/1.35 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:right;vertical-align:top!important;height:auto!important}
+  .tah table th{font-size:10.5px!important;font-weight:700!important;color:var(--mu)!important;text-transform:uppercase;letter-spacing:.05em}
+  .tah table td:first-child,.tah table th:first-child{text-align:left}
+  .tah table td.pos{color:var(--ok)!important} .tah table td.neg{color:var(--bad)!important} .tah table td .msg{font-size:11.5px;color:var(--mu)!important}
+  .tah details summary{cursor:pointer;color:var(--mu);font-size:13px}
+  .tah .pips{display:flex;gap:4px} .tah .pips i{flex:1;height:6px;border-radius:3px;background:var(--sf2)} .tah .pips i.on{background:var(--ok)} .tah .pips i.goal{box-shadow:inset 0 0 0 1px var(--ac)}
+  .tah button.tool{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:12px 14px;border-radius:12px;background:var(--sf);border:1px solid var(--ln);min-width:0}
+  .tah .tool .ic{font-size:24px;line-height:1;flex:none;width:30px;text-align:center}
+  .tah .tool .tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px} .tah .tool b{font-size:15px}
+  .tah .tool small{font-size:12.5px;color:var(--mu);font-weight:500;line-height:1.3;overflow-wrap:anywhere}
+  .tah .tool .ch{color:var(--mu);font-size:20px;flex:none} .tah .tool.off{opacity:.5}
+  .tah .tool .bd{font-style:normal;background:#e5534b;color:#fff;border-radius:10px;padding:2px 8px;font-size:12px;font-weight:700;flex:none}
+  .tah button.setbtn{align-self:flex-start;color:var(--mu);font-size:13px}
+  .tah .tos table td:first-child{color:var(--mu)!important;white-space:nowrap;font-weight:600!important}
+  .tah .tos table td{text-align:left!important}
+  .tah .keybox{display:flex;flex-wrap:wrap;gap:8px} .tah .keybox input{flex:1 1 180px;font-family:ui-monospace,Menlo,monospace;letter-spacing:.1em}
+  .tah .tick{font-variant-numeric:tabular-nums}
+  `;
+  const st = document.createElement("style"); st.textContent = css; document.head.appendChild(st);
+
+  const hubBtn = document.createElement("button");
+  hubBtn.id = "tah-btn"; hubBtn.type = "button"; hubBtn.setAttribute("aria-label", "Torn Addons menu");
+  const ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><g fill="#e2b04a"><rect x="3" y="3" width="8" height="8" rx="2.2"/><rect x="13" y="3" width="8" height="8" rx="2.2" opacity=".75"/><rect x="3" y="13" width="8" height="8" rx="2.2" opacity=".75"/><rect x="13" y="13" width="8" height="8" rx="2.2"/></g></svg>`;
+  document.body.appendChild(hubBtn);
+  // Sit just under the green "FF" tab (FF Scouter) on the right edge, at the same size. Without it,
+  // stay where it was last seen (or about a third of the way down).
+  let ffEl = null, lastDock = HUB.LS.get("tah_dock2", null);
+  function findFF() {
+    if (ffEl && ffEl.isConnected) return ffEl;
+    const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, { acceptNode: n => n.nodeValue.trim() === "FF" ? 1 : 3 });
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      for (let el = n.parentElement, k = 0; el && el !== document.body && k < 4; el = el.parentElement, k++) {
+        if (getComputedStyle(el).position === "fixed") { const r = el.getBoundingClientRect(); if (r.width && r.width < 120 && r.right > innerWidth - 4) return (ffEl = el); }
+      }
+    }
+    return null;
+  }
+  function dock() {
+    const ff = lastDock ? null : findFF(), r = ff && ff.getBoundingClientRect();
+    let d = lastDock;
+    if (!lastDock && r && r.height) {
+      d = { top: Math.round(r.bottom + 6), w: Math.round(r.width), h: Math.round(r.height), rad: getComputedStyle(ff).borderRadius || "" };
+      if (!lastDock || JSON.stringify(d) !== JSON.stringify(lastDock)) { lastDock = d; HUB.LS.set("tah_dock2", d); }
+    }
+    hubBtn.classList.add("dock");
+    // Fixed spot in the lower half of the screen, clear of the FF tab (only its size is copied).
+    hubBtn.style.top = Math.round(innerHeight * 0.62) + "px";
+    hubBtn.style.width = d ? d.w + "px" : ""; hubBtn.style.height = d ? d.h + "px" : "";
+    hubBtn.style.borderRadius = d && d.rad && d.rad !== "0px" ? d.rad : "";
+  }
+  // Static: place it once. Look for the FF tab only until it has been found one time (up to 30 s), then
+  // keep that spot for good, so the button never moves around under your thumb.
+  dock();
+  if (!lastDock) { let tries = 0; const t = setInterval(() => { dock(); if (lastDock || ++tries > 15) clearInterval(t); }, 2000); }
+  function badgeTotal() { return mods.filter(enabled).reduce((n, m) => { try { return n + (Number(m.badge && m.badge()) || 0); } catch (e) { return n; } }, 0); }
+  function updateHubBtn() { const n = badgeTotal(); hubBtn.innerHTML = ICON + (n ? `<i>${n > 99 ? "99+" : n}</i>` : ""); }
+  HUB.updateBadge = updateHubBtn;
+  setInterval(updateHubBtn, 3000);
+
+  const TOS = [["Data Storage", "No / Only locally (this browser)"], ["Data Sharing", "Nobody"],
+    ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, war target timers, gym planning)"],
+    ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (some tools work with Public)"]];
+  const tosHTML = () => `<details class="tos"><summary>API key terms (ToS)</summary><table><tbody>${TOS.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>
+    <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
+
+  let showSettings = false;
+  function menuHTML() {
+    const key = getKey();
+    const row = m => {
+      const on = enabled(m); let st = "";
+      try { st = on ? (m.status ? m.status() : m.desc) : "Off"; } catch (e) { st = m.desc; }
+      const b = on && m.badge ? Number(m.badge()) || 0 : 0;
+      return `<button type="button" class="tool ${on ? "" : "off"}" data-a="open" data-id="${m.id}"><span class="ic">${m.icon}</span><span class="tx"><b>${esc(m.name)}</b><small>${m.error ? "Error: " + esc(m.error) : esc(st || m.desc)}</small></span>${b ? `<i class="bd">${b}</i>` : `<span class="ch">›</span>`}</button>`;
+    };
+    return `${key ? "" : `<div class="card"><b>Add your API key</b><div class="keybox"><input id="tah-key" type="password" maxlength="16" placeholder="16-character API key" autocomplete="off"><button type="button" class="pri" data-a="savekey">Save</button></div>
+        <p class="msg">Create one under Settings → API Keys in Torn. A Limited key unlocks every tool. Stored in this browser only, sent only to api.torn.com.</p>${tosHTML()}</div>`}
+      <div class="list">${mods.map(row).join("")}</div>
+      <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
+      ${showSettings ? `<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div>
+        <p class="msg">A tool you switch off stops completely after the page reloads.</p></div>
+      ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">Banner at the top when your nerve bar is full. Never shown in hospital, jail, flying or abroad</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
+      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute from these tools. Torn allows 100 a minute per player, shared with Torn PDA; these tools stay under 75.</p>
+        ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
+      <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
+  }
+  const GM_VERSION = "1.30.0";
+  function openMenu() {
+    panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
+      onAction(act, el) {
+        if (act === "open") openTool(mods.find(x => x.id === el.dataset.id));
+        else if (act === "settings") { showSettings = !showSettings; rerender("menu"); }
+        else if (act === "savekey") { const v = document.getElementById("tah-key").value.trim(); if (v.length === 16) { setKey(v); location.reload(); } }
+        else if (act === "forgetkey") { dropKey(); rerender("menu"); }
+      },
+      onChange(f, el) { if (f === "nervebanner") { const fl = LS.get("tmt_filters", {}) || {}; fl.nerveBanner = el.checked; LS.set("tmt_filters", fl); window.dispatchEvent(new CustomEvent("tah-nerve-banner", { detail: el.checked })); }
+        else if (f === "mod") { modOn[el.dataset.id] = el.checked; LS.set("tah_mods", modOn); rerender("menu"); } },
+    });
+  }
+  // Open a tool from the menu (or the daily plan); its Back button returns to the menu.
+  function openTool(m) {
+    if (!m) return;
+    if (!enabled(m)) { modOn[m.id] = true; LS.set("tah_mods", modOn); try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; } }
+    closePanel();
+    HUB._fromMenu = true;
+    try { m.open(); } catch (e) { m.error = e.message; HUB._fromMenu = false; openMenu(); return; }
+    HUB._fromMenu = false;
+    if (m.sel) watchLegacy(m.sel);
+  }
+  // The three original tools draw their own screens: relabel their Close as Back, and reopen the menu when they close.
+  function watchLegacy(sel) {
+    const el = document.querySelector(sel); if (!el) return;
+    const b = el.querySelector('[data-a="close"]'); if (b) b.textContent = "‹ Back";
+    const obs = new MutationObserver(() => { if (!document.body.contains(el)) { obs.disconnect(); openMenu(); } });
+    obs.observe(document.body, { childList: true });
+  }
+  hubBtn.addEventListener("click", openMenu);
+  HUB.openMenu = openMenu;
+  HUB.openTool = openTool;
+
+  // ---------- Start every switched-on tool (each one fails on its own) ----------
+  mods.forEach(m => {
+    if (!enabled(m)) return;
+    try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; console.error("[Torn Addons] " + m.name, e); }
+  });
+  updateHubBtn();
+})();
