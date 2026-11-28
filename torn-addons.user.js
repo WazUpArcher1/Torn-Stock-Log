@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.30.0
+// @version      1.30.1
 // @description  Torn tools in one: merit tracker, travel planner, war radar and happy jump coach. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -1953,7 +1953,7 @@
         if (window.__ttpLoaded) return;
         window.__ttpLoaded = true;
 
-        const VERSION = "1.30.0";
+        const VERSION = "1.30.1";
         const PDA_KEY = HUB.PDA_KEY;
         const LS = {
           get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -2391,7 +2391,7 @@
             if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && P[i][0] - P[i - 1][0] <= 90) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
             const histRate = median(rates);
             r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
-              peak: median(peaks), sellMin: median(lasts), restocks: waits.length, waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
+              peak: median(peaks), sellMin: median(lasts), restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
           }
           trendCache.set(k, r);
           return r;
@@ -3115,6 +3115,8 @@
         .ttp table.it tr.v.na td{border-bottom:0!important;padding-bottom:2px!important}
         .ttp table.it tr.a td{text-align:left!important;white-space:normal!important;color:var(--mu)!important;font-size:12px;padding:0 3px 8px!important}
         .ttp .det .sec{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--mu);margin:14px 2px 0}
+        .ttp table.it .rsb{background:none!important;border:0;padding:0;margin:0;font:inherit;color:inherit;text-decoration:underline dotted;text-underline-offset:3px;cursor:pointer}
+        .ttp table.it tr.c td{padding:2px 0 10px!important} .ttp .chart svg{display:block;max-width:100%} .ttp .chart .msg{margin:4px 0 0;font-size:12px}
         .ttp table.it tr.v td.pos{color:var(--ok)!important} .ttp table.it tr.v td.neg{color:var(--bad)!important}
         .ttp table td.pos{color:var(--ok)!important} .ttp table td.neg{color:var(--bad)!important}
         .ttp table td .msg{font-size:12px;color:var(--mu)!important}
@@ -3534,6 +3536,44 @@
 
         // Every item a country sells: stock, price there, what the Item Market and a Torn shop pay, profit each,
         // and what a full load of just that item makes. Buyable first, then sold out, too dear, not worth it.
+        // #95 A small chart of one item's logged stock (last 36 h), opened by tapping its Restock time.
+        function stockChart(code, it) {
+          const k = code + ":" + it.id, a = hist.s[k] || [], nowM = minNow(), from = nowM - 36 * 60;
+          const pts = []; for (let i = 0; i + 1 < a.length; i += 2) if (a[i] >= from - 90) pts.push([Math.max(from, a[i]), a[i + 1]]);
+          const tr = trend(code, it.id), x = outside(code, it.id);
+          // One plain line about the pattern.
+          let cyc = null, src = "";
+          if (tr && tr.wait != null) { cyc = tr.wait + (tr.sellMin || 0); src = "your log"; } else if (x && x.interval) { cyc = x.interval; src = "community model"; }
+          const L = lasts(code, it, cyc);
+          let reg = "";
+          if (tr && tr.waits && tr.waits.length >= 3) {
+            const w = tr.waits.slice().sort((p, q) => p - q), n = w.length, mid = w[n >> 1] || 1;
+            const spread = (w[Math.floor(n * 0.75)] - w[Math.floor(n * 0.25)]) / mid;
+            reg = spread <= 0.3 ? "steady" : spread <= 0.6 ? "fairly steady" : "irregular";
+          } else reg = tr && tr.restocks ? "too few restocks to tell how steady" : "";
+          const line = [cyc ? `Restocks about every ${dur(cyc)}${src === "community model" ? " (community model)" : ""}` : "No restock pattern yet",
+            L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ");
+          if (pts.length < 2) return `<div class="chart"><p class="msg">No logged stock for ${esc(it.name)} in the last 36 hours yet.</p><p class="msg">${line}.</p></div>`;
+          const W = 340, H = 70, top = 8, X = t => ((t - from) / (nowM - from)) * W, max = Math.max(1, ...pts.map(p => p[1]));
+          const Y = q => top + (H - top) * (1 - q / max);
+          let path = "", gaps = "", marks = "";
+          pts.forEach((p, i) => {
+            const prev = pts[i - 1];
+            if (prev && p[0] - prev[0] > 90) { gaps += `<line x1="${X(prev[0]).toFixed(1)}" y1="${H}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--mu)" stroke-dasharray="2 3"/>`; path += ` M${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`; }
+            else path += `${i ? " L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`;
+            if (prev && p[0] - prev[0] <= 90 && rise(prev[1], p[1])) marks += `<line x1="${X(p[0]).toFixed(1)}" y1="${top}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--ok)" stroke-dasharray="3 3" opacity=".7"/>`;
+          });
+          const last = pts[pts.length - 1];
+          if (nowM - last[0] <= 90) path += ` L${W},${Y(last[1]).toFixed(1)}`;
+          const lab = (t, anchor, txt) => `<text x="${X(t).toFixed(1)}" y="${H + 13}" text-anchor="${anchor}" font-size="10" fill="var(--mu)">${txt}</text>`;
+          const abs = m => (hist.base + m) * 60;
+          return `<div class="chart"><svg viewBox="0 0 ${W} ${H + 16}" width="100%" role="img" aria-label="${esc(it.name)} stock over the last 36 hours">
+              <line x1="0" y1="${H}" x2="${W}" y2="${H}" stroke="var(--ln)"/>${marks}${gaps}
+              <path d="${path}" fill="none" stroke="var(--ac)" stroke-width="1.6" stroke-linejoin="round"/>
+              <text x="2" y="${top + 2}" font-size="10" fill="var(--mu)">${short(max).replace("$", "")}</text>
+              ${lab(from, "start", clockS(abs(from)))}${lab(from + 18 * 60, "middle", clockS(abs(from + 18 * 60)))}${lab(nowM, "end", "now")}
+            </svg><p class="msg">${line}.</p></div>`;
+        }
         function itemTable(code, s, l, extra) {
           const rows = itemRows(s, [code]), planned = new Set(((l && l.picks) || []).map(p => p.it.id));
           const WHY = { loss: "loses money", type: "type off", hidden: "hidden", noprice: "no price" };
@@ -3544,11 +3584,12 @@
               const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
               return `<tr class="h${dim}"><td colspan="6"><span class="hl"><span class="n"><a href="${marketLink(it.id)}"${planned.has(it.id) ? ' class="pl"' : ""}>${esc(it.name)}</a></span><span class="ld">${load}${ea}<button type="button" class="x" data-a="${hid ? "unhide" : "hide"}" data-id="${it.id}">${hid ? "unhide" : "hide"}</button></span></span></td></tr>
-                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src) : ""}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</td><td>${short(it.cost)}</td>
+                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
                 <td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td><td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
-                <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>`; }).join("")}
+                <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
+                ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
             </tbody></table></div>
-            <p class="msg">Blue = in your plan. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings.</p>
+            <p class="msg">Blue = in your plan. Tap a Restock time for its stock chart. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings.</p>
             ${extra || ""}
             <div class="acts"><button type="button" data-a="live" data-code="${code}" data-ids="${rows.map(r => r.it.id).join(",")}"${liveRun ? " disabled" : ""}>${run ? `Checking ${liveRun.done}/${liveRun.total}…` : "Refresh market prices"}</button><a href="${TRAVEL_URL}" class="btn pri">Fly to ${esc(COUNTRIES[code].name)}</a></div>`;
         }
@@ -3738,6 +3779,7 @@
             save(); render();
           }
           else if (act === "landstep") { try { document.activeElement && document.activeElement.blur(); } catch (e2) {} cfg.landAfter = Math.max(-30, Math.min(60, landAfter() + Number(a.dataset.d))); save(); render(); }
+          else if (act === "chart") { const k = a.dataset.k; open.has(k) ? open.delete(k) : open.add(k); render(); }
           else if (act === "takesafer") { cfg.firstPick = { code: a.dataset.code, n: Number(a.dataset.n) || 1, until: Date.now() / 1000 + ((Number(a.dataset.mins) || 60) + 45) * 60 }; save(); render(); }
           else if (act === "undosafer") { cfg.firstPick = null; save(); render(); }
           else if (act === "fromnow") { try { document.activeElement && document.activeElement.blur(); } catch (e2) {} cfg.from = ""; save(); render(); }
@@ -4269,7 +4311,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.30.0";
+  const GM_VERSION = "1.30.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
