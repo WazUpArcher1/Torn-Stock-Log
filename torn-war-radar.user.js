@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.5.0
+// @version      1.6.1
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -16,7 +16,8 @@
     4:32        in hospital, live countdown (red in the last minute)
     🇲🇽 18:02    flying to Mexico, lands in 18:02 · ↩ 1h12 flying home, lands in 1h12 · 🇯🇵 in Japan · J 3:10 in jail
                 Landing times are estimates: the radar has to see them take off, then adds the flight time
-                (airstrip time if they live on a Private Island, otherwise a standard ticket).
+                (airstrip time if they live on a Private Island, otherwise a standard ticket). If they took off while
+                Torn was closed, their last action (usually the take-off) is used instead, shown with a ~.
     ready      out and attackable
   Player profiles get a line with the same, plus "may leave early" and "revivable".
     ☆ / ★      at the left edge of each row: tap to watch that enemy.
@@ -27,6 +28,9 @@
   Off, ★ watched only, or Everyone.
   Your own faction gets the same Status column (no ☆, no alerts) on the war page and your faction page,
   and the top bar counts both sides: ready, in hospital, away and online.
+  Enemy online hours: as soon as your faction has a war (or one is coming up), the radar checks the enemy every
+  10 minutes on any Torn page and logs when each member is active, from their "last action" time. The Hours
+  button shows when they're usually online and offline, for the whole faction and each member.
   Where: your faction's war page, your faction page, any faction's profile page (its member list), and player profiles.
 
   API use (Torn API terms): your key is only sent to api.torn.com, and nothing is stored anywhere else.
@@ -88,7 +92,7 @@
   // ---------- Helpers ----------
   const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const now = () => Date.now() / 1000;
-  const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
+  const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h >= 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
   // Cell-sized countdown: "14:02" under an hour, "2h41" over.
   const short = s => { s = Math.max(0, Math.round(s)); return s >= 3600 ? Math.floor(s / 3600) + "h" + String(Math.floor(s % 3600 / 60)).padStart(2, "0") : mmss(s); };
   const mmss = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(x).padStart(2, "0"); };
@@ -148,8 +152,8 @@
     return mine.fid;
   }
   // Your faction's active war: ranked first, then raids and territory wars.
-  async function loadWar(force) {
-    if (!force && war && Date.now() - war.ts < 5 * 60e3) return war;
+  async function loadWar(force, maxAge = 5 * 60e3) {
+    if (!force && war && Date.now() - war.ts < maxAge) return war;
     const fid = await myFaction();
     if (!fid) { war = { ts: Date.now(), none: "You're not in a faction. Enter an enemy faction ID in ⚙." }; LS.set("twr_war", war); return war; }
     const d = await api("v2/faction/wars");
@@ -158,7 +162,7 @@
     const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
     if (pick) {
       const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
-      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target };
+      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target, start: Number(x.start) || 0 };
     } else war = { ts: Date.now(), none: "Your faction has no war right now." };
     LS.set("twr_war", war);
     return war;
@@ -173,7 +177,7 @@
     const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
     const members = {}, prev = facs[fid], t = now();
     arr.forEach(m => { members[m.id] = { id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
-      until: (m.status && Number(m.status.until)) || 0, rev: !!m.is_revivable, early: !!m.has_early_discharge, on: (m.last_action && m.last_action.status) || "" }; });
+      until: (m.status && Number(m.status.until)) || 0, rev: !!m.is_revivable, early: !!m.has_early_discharge, on: (m.last_action && m.last_action.status) || "", la: Number(m.last_action && m.last_action.timestamp) || 0 }; });
     // Catch take-offs: someone who wasn't on this flight at the last check (30 s ago) took off in between.
     Object.values(members).forEach(m => {
       const pm = prev && prev.members[m.id], gap = prev ? t - prev.at : Infinity;
@@ -185,14 +189,22 @@
       }
       if (m.state !== "Traveling") { delete trips[m.id]; return; }
       const key = tripKey(m.desc), old = trips[m.id];
-      if (old && old.key === key) return;
-      const seen = pm && gap <= 150 && !(pm.state === "Traveling" && tripKey(pm.desc) === key);
-      trips[m.id] = { key, dep: seen ? (prev.at + t) / 2 : 0 };
+      if (old && old.key === key && (old.dep || old.tried)) return;
+      const same = pm && pm.state === "Traveling" && tripKey(pm.desc) === key;
+      let dep = 0, est = false;
+      if ((!old || old.key !== key) && pm && gap <= 150 && !same) dep = (prev.at + t) / 2;
+      // Took off while the radar wasn't watching (Torn closed): the take-off is an action, so if they haven't
+      // been online since, their last action is about when they left. Marked ~ as an estimate.
+      if (!dep && m.la && m.la <= t && m.on !== "Online") {
+        const min = FLY[String(trip(m.desc).at).toLowerCase()];
+        if (min && t - m.la < min * 60 && (!pm || same || m.la >= prev.at - 60)) { dep = m.la; est = true; }
+      }
+      trips[m.id] = { key, dep, est, tried: true };
     });
     Object.keys(trips).forEach(id => { if (!Object.values(facs).some(f => f.members[id]) && !members[id]) delete trips[id]; });
     LS.set("twr_trips", trips);
     facs[fid] = { at: t, members };
-    if (fid === enemyId()) autoStar(members);
+    if (fid === enemyId() && fid !== myFid()) { autoStar(members); logActivity(fid, arr, t); }
     // Keep the 6 most recently checked factions.
     Object.keys(facs).sort((a, b) => facs[b].at - facs[a].at).slice(6).forEach(k => delete facs[k]);
     LS.set("twr_facs", facs);
@@ -214,6 +226,99 @@
     // No longer in the enemy faction (or a new war): drop their auto stars too.
     st.auto.filter(id => !members[id]).forEach(id => { st.auto = drop(st.auto, id); st.stars = drop(st.stars, id); });
     save();
+  }
+  // ---------- Enemy online hours ----------
+  // For each enemy member and day: two 24-bit masks of UTC hours, [active, seen]. "Active" = their last action
+  // (or being online) fell in that hour. "Seen" also covers every whole hour between their last action and the
+  // check, when they can't have been active. Hours nobody could see stay unknown, never "offline".
+  const ACT_DAYS = 14;
+  let act = null;
+  function actFor(fid) {
+    if (!act || act.fid !== fid) act = LS.get("twr_act_" + fid, null) || { fid, polls: 0, first: 0, last: 0, n: {}, m: {} };
+    return act;
+  }
+  function logActivity(fid, arr, t) {
+    const A = actFor(fid);
+    const mark = (id, ts, on) => {
+      const day = Math.floor(ts / 86400), h = Math.floor(ts % 86400 / 3600);
+      const r = A.m[id] || (A.m[id] = {}), d = r[day] || (r[day] = [0, 0]);
+      if (on) d[0] |= 1 << h;
+      d[1] |= 1 << h;
+    };
+    const ids = new Set();
+    arr.forEach(m => {
+      const id = String(m.id), la = Number(m.last_action && m.last_action.timestamp) || 0;
+      ids.add(id); A.n[id] = m.name;
+      if (!la || la > t + 120) return;
+      mark(id, la, true);
+      if (m.last_action.status === "Online") mark(id, t, true);
+      for (let h = Math.max(Math.ceil(la / 3600), Math.ceil((t - 86400) / 3600)) * 3600; h + 3600 <= t; h += 3600) mark(id, h, false);
+    });
+    const oldest = Math.floor(t / 86400) - ACT_DAYS;
+    Object.keys(A.m).forEach(id => {
+      if (!ids.has(id)) { delete A.m[id]; delete A.n[id]; return; } // left the faction
+      Object.keys(A.m[id]).forEach(day => { if (Number(day) < oldest) delete A.m[id][day]; });
+    });
+    A.polls++; A.first = A.first || t; A.last = t;
+    LS.set("twr_act_" + fid, A);
+  }
+  // Local hour (your phone's time zone) for a UTC hour.
+  const tzShift = () => Math.round(-new Date().getTimezoneOffset() / 60);
+  const hr12 = h => (h % 12 || 12) + (h < 12 ? "a" : "p");
+  // One member's [active days, seen days] for each local hour 0–23.
+  function hoursOf(A, id) {
+    const out = Array.from({ length: 24 }, () => [0, 0]), sh = tzShift();
+    Object.values(A.m[id] || {}).forEach(([a, o]) => { for (let h = 0; h < 24; h++) if (o >> h & 1) { const L = ((h + sh) % 24 + 24) % 24; out[L][1]++; if (a >> h & 1) out[L][0]++; } });
+    return out;
+  }
+  // Longest run of hours (wrapping past midnight) when they were seen but almost never active: { start, len } or null.
+  function quietRun(loc) {
+    const q = loc.map(([a, o]) => o >= 1 && a / o <= 0.2);
+    if (q.every(Boolean)) return null;
+    let best = null;
+    for (let s0 = 0; s0 < 24; s0++) {
+      if (!q[s0] || q[(s0 + 23) % 24]) continue;
+      let len = 0; while (len < 24 && q[(s0 + len) % 24]) len++;
+      if (!best || len > best.len) best = { start: s0, len };
+    }
+    return best && best.len >= 3 ? best : null;
+  }
+  const runText = r => r ? `${hr12(r.start)}–${hr12((r.start + r.len) % 24)}` : "";
+  function quietFor(id) { const e = enemyId(); if (!e) return null; const A = actFor(e); return A.m[id] ? quietRun(hoursOf(A, id)) : null; }
+  let hrsList = false;
+  function hoursHTML() {
+    const e = enemyId(); if (!e) return `<div class="m">No war enemy yet. Logging starts when your faction gets a war.</div>`;
+    const A = actFor(e);
+    if (!A.polls) return `<div class="m">Logging starts with the next check of the enemy.</div>`;
+    const per = Object.keys(A.m).map(id => ({ id, name: A.n[id] || id, loc: hoursOf(A, id) }));
+    const tot = Array.from({ length: 24 }, (_, h) => per.reduce((s, p) => [s[0] + p.loc[h][0], s[1] + p.loc[h][1]], [0, 0]));
+    const rate = ([a, o]) => o ? a / o : null, nowH = new Date().getHours();
+    // Whole faction: share of members seen active in each hour.
+    const W = 336, bw = 14, H = 56;
+    const bars = tot.map((x, h) => { const r = rate(x), y = r == null ? 0 : Math.max(2, Math.round(r * H));
+      return `<rect x="${h * bw}" y="${H - y}" width="${bw - 2}" height="${y}" rx="2" fill="${x[1] < 3 ? "#4a525e" : "#ff8a65"}"${h === nowH ? ' stroke="#fff" stroke-width="1.5"' : ""}><title>${hr12(h)}: ${r == null ? "no data" : Math.round(r * 100) + "% active"}</title></rect>`; }).join("");
+    const labels = [0, 3, 6, 9, 12, 15, 18, 21].map(h => `<text x="${h * bw + 6}" y="${H + 12}" fill="#9aa4b2" font-size="9" text-anchor="middle">${hr12(h)}</text>`).join("");
+    const win = (best) => { let pick = null;
+      for (let h = 0; h < 24; h++) { const xs = [0, 1, 2].map(k => tot[(h + k) % 24]); if (xs.some(x => x[1] < 3)) continue;
+        const r = xs.reduce((s, x) => s + x[0], 0) / xs.reduce((s, x) => s + x[1], 0);
+        if (!pick || (best ? r < pick.r : r > pick.r)) pick = { h, r }; }
+      return pick ? `${hr12(pick.h)}–${hr12((pick.h + 3) % 24)} (${Math.round(pick.r * 100)}% active)` : null; };
+    const quiet = win(true), busy = win(false), days = Math.max(1, Math.round((A.last - A.first) / 86400 * 10) / 10);
+    let out = `<div class="m">Enemy activity by hour, your time · ${days} day${days === 1 ? "" : "s"} logged · ${A.polls} checks</div>
+      <svg viewBox="0 0 ${W} ${H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${bars}${labels}</svg>
+      <div>${quiet ? `Quietest 3 hours: <b>${quiet}</b>` : `<span class="m">Not enough data yet for quiet hours. It fills in as the radar checks them over a few days.</span>`}${busy ? `<br>Busiest: ${busy}` : ""}</div>
+      <div class="m">Grey = little data yet. It logs while Torn is open on your phone, but each check also shows when every enemy last did anything, so hours you're away fill in too.</div>
+      <button type="button" data-twr="hrsList" style="margin-top:6px">${hrsList ? "Hide members" : `Each member (${per.length})`}</button>`;
+    if (hrsList) {
+      // Members most likely offline right now first.
+      const cur = p => { const r = rate(p.loc[nowH]); return r == null ? 2 : r; };
+      out += `<div class="mem">` + per.sort((a, b) => cur(a) - cur(b)).map(p => {
+        const cells = p.loc.map(([a, o], h) => `<i style="background:${o ? `rgba(255,138,101,${(0.12 + 0.88 * a / o).toFixed(2)})` : "#2a2f37"}${h === nowH ? ";outline:1px solid #fff" : ""}"></i>`).join("");
+        const q = quietRun(p.loc);
+        return `<div class="mr"><span class="nm">${esc(p.name)}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
+      }).join("") + `</div><div class="m">Brighter = more often active in that hour. "off" = their usual offline hours.</div>`;
+    }
+    return out;
   }
   async function pollPerson(id) {
     const d = await api(`user/${id}?selections=profile`);
@@ -258,15 +363,30 @@
   // Polls whatever the page needs, plus the war enemy while the radar is on. One shared timestamp per
   // faction means several open tabs don't each make the same call.
   let busy = false;
+  // Every Torn tab (and every reopen of the app) runs its own copy of the radar, all sharing localStorage.
+  // Re-read it before each check, so a tab that's been open for a while never overwrites newer data
+  // (flight timers, stars) with its own old copy.
+  function syncLS() {
+    const re = (obj, key) => { const v = LS.get(key, {}); Object.keys(obj).forEach(k => delete obj[k]); Object.assign(obj, v); };
+    re(facs, "twr_facs"); re(trips, "twr_trips"); re(props, "twr_props"); re(people, "twr_people");
+    Object.assign(st, LS.get("twr_cfg", {}));
+    war = LS.get("twr_war", war); mine = LS.get("twr_mine", mine); act = null;
+  }
   async function cycle() {
     if (busy || document.visibilityState === "hidden") return;
     busy = true; err = "";
+    syncLS();
     try {
       if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
       const pg = page(), every = Math.max(15, Number(st.every) || 30) * 1000, want = new Set();
       if (st.on || pg.kind === "war") { if (!st.fid) await loadWar(false); const e = enemyId(); if (e) want.add(e); }
       if (pg.kind === "faction" && pg.fid) want.add(pg.fid);
       if (pg.kind === "war" || pg.kind === "mine") { const me = await myFaction(); if (me) want.add(me); }
+      // Enemy online hours: on any other Torn page, check the war enemy every 10 minutes (the war itself every 30).
+      if (!st.on && pg.kind !== "war") {
+        if (!st.fid) await loadWar(false, 30 * 60e3);
+        const e = enemyId(); if (e && e !== myFid() && Date.now() - LS.get("twr_last_" + e, 0) >= 10 * 60e3) want.add(e);
+      }
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
       await checkHomes();
       if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
@@ -302,6 +422,11 @@
     .twr-bar.open .set{display:grid}
     .twr-bar input,.twr-bar select{width:110px;padding:4px 6px;border:1px solid #3b434e;border-radius:6px;background:#121519;color:#e8edf3;font:inherit}
     .twr-bar .err{color:#ff8a80}
+    .twr-bar .hrs{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #333a44} .twr-bar.hopen .hrs{display:block}
+    .twr-bar button.on2{background:#2f4a6b;border-color:#2f4a6b}
+    .twr-bar .mem{margin-top:6px} .twr-bar .mr{display:flex;align-items:center;gap:4px;height:15px;font-size:11px}
+    .twr-bar .mr .nm{width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none} .twr-bar .mr .cells{display:flex;gap:1px;flex:none}
+    .twr-bar .mr i{display:block;width:7px;height:11px;border-radius:1px} .twr-bar .mr .q{color:#7ddc8f;font-size:10px;white-space:nowrap}
     .twr-bar .sums{font-size:12px;color:#c9d1db;line-height:1.5} .twr-bar .sum b{color:#e8edf3;display:inline-block;min-width:38px}
     .twr-bar .sum .ok{color:#7ddc8f} .twr-bar .sum .h{color:#ff9a9a} .twr-bar .sum .aw{color:#9cc4ff}
     .twr-bans{position:fixed;left:8px;right:8px;top:8px;z-index:2147483646;display:flex;flex-direction:column;gap:6px;pointer-events:none}
@@ -322,9 +447,9 @@
     else if (m.state === "Traveling" || m.state === "Abroad") {
       const tp = trip(m.desc), dir = tp.dir || (m.state === "Abroad" ? "in" : "to");
       const land = landAt(id, m), left = land == null ? null : land - t, flag = flagOf(tp.at);
-      const pi = props[id] && props[id].pi, eta = left == null ? "" : left > 0 ? short(left) : "now";
+      const pi = props[id] && props[id].pi, est = trips[id] && trips[id].est, eta = left == null ? "" : left > 0 ? (est ? "~" : "") + short(left) : "now";
       const why = land == null ? (m.state === "Traveling" ? " · took off before the radar was watching, so no landing time" : "")
-        : ` · lands about ${clock(land)} (${pi ? "airstrip time: lives on a Private Island" : "standard flight time"})`;
+        : ` · lands about ${clock(land)} (${pi ? "airstrip time: lives on a Private Island" : "standard flight time"}${est ? "; took off while Torn was closed, so the take-off time is their last action" : ""})`;
       if (long) tag = `<span class="t away" title="${esc(m.desc)}">${dir === "home" ? "↩ flying home from" : dir === "in" ? "📍 in" : "✈ flying to"} ${esc(place(m.desc) || m.state)}${eta ? ` · lands in ${eta}` : ""}</span>`;
       else if (dir === "in") tag = `<span class="t away" title="${esc(m.desc)}">${flag || esc(code3(tp.at))}</span>`;
       else if (dir === "home") tag = `<span class="t away${left != null && left > 0 && left < 60 ? " hot" : ""}" title="${esc(m.desc + why)}">↩\uFE0E${eta ? "\u2009" + eta : (flag || esc(code3(tp.at)))}</span>`;
@@ -370,8 +495,8 @@
     if (!el) {
       el = document.createElement("div"); el.className = "twr-bar";
       el.innerHTML = `<div class="r"><b class="ttl">🎯 War radar</b><button type="button" data-twr="on"></button>
-        <button type="button" data-twr="gear" aria-label="War radar settings">⚙</button></div>
-        <div class="r ln" style="margin-top:4px"></div><div class="err"></div><div class="set"></div>`;
+        <button type="button" data-twr="hrs">Hours</button><button type="button" data-twr="gear" aria-label="War radar settings">⚙</button></div>
+        <div class="r ln" style="margin-top:4px"></div><div class="err"></div><div class="hrs"></div><div class="set"></div>`;
       const root = document.querySelector(".content-wrapper") || document.body;
       const title = root.querySelector(".content-title, h4");
       title && title.parentElement === root ? title.insertAdjacentElement("afterend", el) : root.prepend(el);
@@ -380,7 +505,8 @@
     let line = "";
     if (pg.kind === "profile") {
       const m = who(pg.id);
-      line = m ? `${statusHTML(m, pg.id, true)} <span class="m">${esc(m.desc || m.state)}${m.state === "Hospital" && m.until > t ? ` · out at ${clock(m.until)}` : ""}</span>
+      const qh = !isMine(pg.id) && quietFor(String(pg.id));
+      line = m ? `${statusHTML(m, pg.id, true)}${qh ? ` <span class="t x">usually off ${runText(qh)}</span>` : ""} <span class="m">${esc(m.desc || m.state)}${m.state === "Hospital" && m.until > t ? ` · out at ${clock(m.until)}` : ""}</span>
         ${m.state === "Hospital" && m.until > t ? "" : `<a href="${attackUrl(pg.id)}" style="color:#ff8a65">Attack</a>`}` : `<span class="m">Checking status…</span> ${statusHTML(null, pg.id, true)}`;
     } else {
       // One line per side: how many are ready, in hospital, away (flying or abroad) and online.
@@ -396,7 +522,9 @@
       if (them && them !== mineF) parts.push(sum(pg.kind === "war" ? "Them" : "", them));
       if (pg.kind === "war" || pg.kind === "mine" || (pg.kind === "faction" && pg.fid === mineF)) parts.push(sum(pg.kind === "war" ? "Us" : "", mineF));
       const shown = parts.filter(Boolean), fs = [them, mineF].map(id => facs[id]).filter(Boolean), at = fs.length ? Math.min(...fs.map(f => f.at)) : 0;
-      const score = pg.kind === "war" && war && war.enemy && !st.fid ? `${esc(war.kind)} war vs ${esc(war.enemy.name)}: <b>${(war.score.me || 0).toLocaleString()}</b> – <b>${(war.score.them || 0).toLocaleString()}</b> · ` : "";
+      const soon = war && war.start > t;
+      const score = (pg.kind === "war" || soon) && war && war.enemy && !st.fid ? (soon ? `${esc(war.kind)} war vs ${esc(war.enemy.name)} starts in ${dur(war.start - t)} · `
+        : `${esc(war.kind)} war vs ${esc(war.enemy.name)}: <b>${(war.score.me || 0).toLocaleString()}</b> – <b>${(war.score.them || 0).toLocaleString()}</b> · `) : "";
       line = shown.length ? `<div class="sums">${shown.join("")}<div class="m">${score}checked ${dur(t - at)} ago</div></div>`
         : `<span class="m">${pg.kind === "war" && war && war.none && !st.fid ? esc(war.none) : "Loading members…"}</span>`;
     }
@@ -405,6 +533,10 @@
     on.className = st.on ? "on" : ""; on.textContent = st.on ? "Alerts on" : "Alerts off";
     const ln = el.querySelector(".ln"); if (ln._h !== line) { ln._h = line; ln.innerHTML = line; }
     const er = el.querySelector(".err"); er.textContent = err; er.style.display = err ? "" : "none";
+    const hb = el.querySelector('[data-twr="hrs"]'), hp = el.querySelector(".hrs");
+    hb.style.display = pg.kind === "profile" || !enemyId() ? "none" : "";
+    hb.className = el.classList.contains("hopen") ? "on2" : "";
+    if (el.classList.contains("hopen")) { const A = enemyId() && actFor(enemyId()), k = [A && A.last, new Date().getHours(), hrsList].join(":"); if (hp._k !== k) { hp._k = k; hp.innerHTML = hoursHTML(); } }
     // Settings only change when you change them, and never while you're typing in one.
     const set = el.querySelector(".set");
     const opt = k => [["off", "Off"], ["star", "★ watched"], ["all", "Every enemy"]].map(([v, x]) => `<option value="${v}"${st[k] === v ? " selected" : ""}>${x}</option>`).join("");
@@ -534,6 +666,7 @@
     if (s) {
       e.preventDefault(); e.stopPropagation();
       const id = Number(s.dataset.twrStar);
+      Object.assign(st, LS.get("twr_cfg", {}));
       if (st.auto.includes(id)) st.auto = st.auto.filter(x => x !== id);           // green → gold: keep it
       else if (st.stars.includes(id)) { st.stars = st.stars.filter(x => x !== id); if (!st.noauto.includes(id)) st.noauto.push(id); } // gold → off, no auto re-star while they're on
       else st.stars = [...st.stars, id];
@@ -543,6 +676,8 @@
     e.preventDefault();
     if (b.dataset.twr === "on") { st.on = !st.on; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) cycle(); paint(); }
     if (b.dataset.twr === "gear") document.querySelector(".twr-bar").classList.toggle("open");
+    if (b.dataset.twr === "hrs") { document.querySelector(".twr-bar").classList.toggle("hopen"); bar(); }
+    if (b.dataset.twr === "hrsList") { hrsList = !hrsList; bar(); }
   }, true);
   document.addEventListener("change", e => {
     const f = e.target.dataset && e.target.dataset.twrF; if (!f) return;
