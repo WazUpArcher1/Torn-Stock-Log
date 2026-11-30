@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.33.0
+// @version      1.35.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3946,7 +3946,7 @@
     const H = HUB;
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
-      insFee: 1, insX: 4750000, insEper: 23825000, odX: 2.5, odE: 5, odFac: 0, odClub: false };
+      insFee: 1, insX: 4750000, insEper: 23825000, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
@@ -3967,9 +3967,10 @@
         const d = await H.api("user/?selections=bars,cooldowns,battlestats,gym,perks", "normal", "JumpCoach");
         me = d; me.ts = Date.now();
         if (!gyms || Date.now() - gyms.ts > 7 * 864e5) { const g = await H.api("torn/?selections=gyms", "low", "JumpCoach"); gyms = { ts: Date.now(), gyms: g.gyms || {} }; H.LS.set("tah_gyms", gyms); }
-        if (!cat || Date.now() - cat.ts > 864e5) {
+        if (!cat || Date.now() - cat.ts > 864e5 || cat.edvd === undefined) {
           const list = async c => { const r = await H.api("v2/torn/items?cat=" + encodeURIComponent(c), "low", "JumpCoach"); return Array.isArray(r.items) ? r.items : Object.values(r.items || {}); };
           cat = { ts: Date.now(), candy: (await list("Candy")).map(i => parseItem(i, "candy")).filter(x => x.amt > 0), drinks: (await list("Energy Drink")).map(i => parseItem(i, "drink")).filter(x => x.amt > 0) };
+          try { const e = (await list("Booster")).find(i => /erotic dvd/i.test(i.name)); cat.edvd = e ? parseItem(e, "candy") : null; } catch (x) { cat.edvd = null; }
           H.LS.set("tah_jump_items", cat);
         }
         map = await H.itemList(false);
@@ -4061,6 +4062,62 @@
         </div></details></div>`;
     }
     const countInput = (f, x) => `<input class="n" style="width:64px" type="number" min="0" inputmode="numeric" data-f="${f}" data-id="${x.id}" value="${Number(st[f === "candyN" ? "candy" : "drinks"][x.id]) || ""}" placeholder="0" aria-label="${H.esc(x.name)} count">`;
+    // Best jump: for the Xanax and Ecstasy you choose, try every mix of Erotic DVDs, the cheapest candy (per happy) and the
+    // cheapest energy drink (per energy) that fits your booster cooldown, and rank them by stat gain per $.
+    // Booster items can be used while your booster cooldown is under its maximum, so the last one may go over it.
+    let lastBest = null;
+    function bestJump(p) {
+      if (!p || !p.G || !cat) return null;
+      const X = Math.max(0, Math.floor(Number(st.bX) || 0)), ecs = !!st.bE, maxMin = Math.max(1, Number(st.bCd) || 24) * 60;
+      const ed = cat.edvd || {}, eH = ed.amt || 2500, eCd = ed.boost || 360, eP = price("Erotic DVD");
+      const cheap = (list, k) => [...(list || [])].filter(x => x.mv > 0 && x.amt > 0).sort((a, b) => a.mv / a.amt - b.mv / b.amt)[0] || null;
+      const candy = cheap(cat.candy), drink = cheap(cat.drinks);
+      const cCd = candy ? candy.boost || 30 : 0, dCd = drink ? drink.boost || 120 : 0;
+      const xP = price("Xanax"), ecP = ecs ? price("Ecstasy") : 0;
+      const base = p.base + p.otherH, start = st.eStart === "current" ? p.eNow : Math.max(p.eNow, p.eMax);
+      const fixed = X * xP + ecP;
+      const fits = (nE, nC, nD) => { const t = nE * eCd + nC * cCd + nD * dCd, big = Math.max(nE ? eCd : 0, nC ? cCd : 0, nD ? dCd : 0); return t === 0 || t - big < maxMin; };
+      const maxE = Math.max(0, Math.floor(Number(st.bMaxE) || 0));
+      const out = [];
+      for (let nE = 0; nE <= maxE; nE++) for (let nD = 0; nD <= (drink ? 12 : 0); nD++) {
+        if (!fits(nE, 0, nD)) continue;
+        let bestC = null;
+        for (let nC = 0; nC <= (candy ? 96 : 0); nC++) {
+          if (!fits(nE, nC, nD)) break;
+          const energy = Math.min(1000, start + 250 * X + nD * (drink ? drink.amt : 0));
+          const hap = Math.min(99999, (base + nE * eH + nC * (candy ? candy.amt : 0)) * (ecs ? 2 : 1));
+          const gain = train(p.stat, p.S, hap, p.G, p.E, p.perks, energy);
+          const cost = fixed + nE * eP + nC * (candy ? candy.mv : 0) + nD * (drink ? drink.mv : 0);
+          const r = { nE, nC, nD, energy, hap, gain, cost, per: cost ? gain / cost : 0 };
+          if (!bestC || r.per > bestC.per) bestC = r;
+          if (!out.most || gain > out.most.gain) out.most = r;
+        }
+        if (bestC) out.push(bestC);
+      }
+      out.sort((a, b) => b.per - a.per);
+      // The best mix for each number of Erotic DVDs, to see what each one adds.
+      const byE = []; out.forEach(r => { if (!byE[r.nE] || r.per > byE[r.nE].per) byE[r.nE] = r; });
+      return { rows: out, byE: byE.filter(Boolean), most: out.most, X, ecs, candy, drink, eH, eCd, eKnown: !!cat.edvd, prices: { xP, eP } };
+    }
+    function bestCard(p) {
+      const b = bestJump(p);
+      const mix = r => [r.nE ? `${r.nE} eDVD${r.nE > 1 ? "s" : ""}` : "", r.nC ? `${r.nC}× ${H.esc(b.candy.name)}` : "", r.nD ? `${r.nD}× ${H.esc(b.drink.name)}` : ""].filter(Boolean).join(", ") || "No boosters";
+      const top = b ? b.rows[0] : null;
+      lastBest = b && top ? { r: top, b } : null;
+      const row = (r, tag) => `<tr><td>${mix(r)}${tag ? `<br><span class="msg">${tag}</span>` : ""}</td><td>+${H.fmt(r.gain)}</td><td>${H.money(r.cost)}</td><td><b>${H.fmt(r.per * 1e6)}</b></td></tr>`;
+      return `<div class="card"><div class="r1"><b>Best jump</b>${top ? `<span class="v">${H.fmt(top.per * 1e6)} per $1m</span>` : ""}</div>
+        <div class="fg"><label for="tah-bx">Xanax</label><input id="tah-bx" class="n" type="number" min="0" max="4" inputmode="numeric" data-f="bX" value="${H.esc(st.bX)}">
+          <label for="tah-be">Ecstasy</label><input id="tah-be" type="checkbox" data-f="bE"${st.bE ? " checked" : ""}>
+          <label for="tah-bm">Most Erotic DVDs</label><input id="tah-bm" class="n" type="number" min="0" inputmode="numeric" data-f="bMaxE" value="${H.esc(st.bMaxE)}">
+          <label for="tah-bc">Booster cooldown max (hours)<span class="h">24, up to 48 with your faction's Voracity upgrades</span></label><input id="tah-bc" class="n" type="number" min="1" max="48" inputmode="numeric" data-f="bCd" value="${H.esc(st.bCd)}"></div>
+        ${!b ? `<p class="msg">${!p.G ? "Pick a gym above first." : "Loading items…"}</p>` : !top ? `<p class="msg">Nothing fits.</p>` : `
+        <p class="msg" style="color:var(--ink)">Best gains per $: <b>${mix(top)}</b> with ${b.X} Xanax${b.ecs ? " and Ecstasy" : ""}. <b>+${H.fmt(top.gain)}</b> ${p.stat} for <b>${H.money(top.cost)}</b> (${H.fmt(top.energy)} energy at ${H.fmt(top.hap)} happy).</p>
+        ${b.most && b.most !== top ? `<p class="msg">Most gain: ${mix(b.most)}, +${H.fmt(b.most.gain)} for ${H.money(b.most.cost)} (${H.fmt(b.most.per * 1e6)} per $1m). Each extra stat point over the best mix costs ${b.most.gain > top.gain ? H.money((b.most.cost - top.cost) / (b.most.gain - top.gain)) : "—"}.</p>` : ""}
+        <button type="button" class="pri" data-a="useBest">Use this mix above</button>
+        <details><summary class="msg">Best mix for each number of eDVDs</summary><div style="overflow-x:auto"><table><thead><tr><th>Boosters</th><th>Gain</th><th>Cost</th><th>Per $1m</th></tr></thead><tbody>
+          ${b.byE.map(r => row(r, r === top ? "best per $" : r === b.most ? "most gain" : "")).join("")}${b.byE.includes(b.most) ? "" : row(b.most, "most gain")}</tbody></table></div></details>
+        <p class="msg">Uses the cheapest candy per happy${b.candy ? ` (${H.esc(b.candy.name)})` : ""} and energy drink per energy${b.drink ? ` (${H.esc(b.drink.name)})` : ""}, your gym and base happy above, and assumes your booster cooldown is empty when you start the boosters. Erotic DVD: +${H.fmt(b.eH)} happy, ${H.dur(b.eCd * 60)} booster cooldown${b.eKnown ? "" : " (assumed; not read from Torn)"}.</p>`}</div>`;
+    }
     function render() {
       if (!me) return `<p class="msg">${busy ? "Loading your bars, cooldowns and stats…" : err ? H.esc(err) : "Tap Refresh."}</p>`;
       const p = plan(); if (!p) return `<p class="msg">Couldn't read your bars.</p>`;
@@ -4105,16 +4162,26 @@
         ${p.costs.length ? `<div class="card"><b>Cost</b><div class="chips">${p.costs.map(([n, c]) => `<span class="chip">${n} <b>${H.money(c)}</b></span>`).join("")}</div></div>` : ""}
         ${coverCard(p)}
         <h3 class="sec">Steps</h3><ol class="msg" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;color:var(--ink)">${steps.map(s => `<li>${s}</li>`).join("")}</ol>
-        <p class="msg">Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy, so treat them as estimates. Candy and drink amounts come from each item's description in Torn; prices are Torn's market value. Taking Xanax or Ecstasy rules out the Sports Science Lab gym.</p>`;
+        <p class="msg">Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy, so treat them as estimates. Candy and drink amounts come from each item's description in Torn; prices are Torn's market value. Taking Xanax or Ecstasy rules out the Sports Science Lab gym.</p>
+        ${bestCard(p)}`;
     }
     return {
       id: "jump", name: "Happy jump", icon: "📈", desc: "Plan a happy jump: energy, candy and other happy, and the stat gain it buys",
       open() {
         H.panel({ id: "jump", title: "Happy <b>Jump</b>", render, refresh: load,
-          onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); } },
+          onAction(act, el) {
+            if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); }
+            if (act === "useBest" && lastBest) {
+              const { r, b } = lastBest;
+              st.xanax = b.X; st.ecstasy = b.ecs; st.edvd = r.nE;
+              st.candy = r.nC && b.candy ? { [b.candy.id]: r.nC } : {}; st.drinks = r.nD && b.drink ? { [b.drink.id]: r.nD } : {};
+              save(); H.rerender("jump");
+              const body = document.querySelector(".tah .tah-body"); if (body) body.scrollTop = 0;
+            }
+          },
           onChange(f, el) {
             if (f === "candyN" || f === "drinkN") { const o = st[f === "candyN" ? "candy" : "drinks"], n = Math.max(0, Math.floor(Number(el.value) || 0)); if (n) o[el.dataset.id] = n; else delete o[el.dataset.id]; }
-            else if (f === "ecstasy" || f === "odClub") st[f] = el.checked;
+            else if (f === "ecstasy" || f === "odClub" || f === "bE") st[f] = el.checked;
             else if (f === "gym" || f === "baseHappy") st[f] = el.value.trim();
             else st[f] = Math.max(0, Number(el.value) || 0);
             save(); H.rerender("jump");
@@ -4131,8 +4198,40 @@
   // =====================================================================
   HUB.add((function () {
     const H = HUB;
-    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true };
+    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true, cur: { happy: "", rent: "", upkeep: "", days: "", air: "" }, staff: {} };
+    // Staff a tenant can hire (paid daily by whoever lives there), from the Torn wiki: [level, happy, $ per day].
+    // Maid and Pilot prices checked in game Nov 29. The wiki's Doctor and Pilot happy values are less certain.
+    const STAFF = [
+      { k: "maid", name: "Maid service", lv: [["1x", 50, 5000], ["2x", 75, 10000], ["3x", 85, 15000], ["5x", 100, 25000]] },
+      { k: "butler", name: "Butler service", lv: [["1x", 75, 7000], ["2x", 100, 15000], ["3x", 125, 22500]] },
+      { k: "guard", name: "Guard service", lv: [["1x", 100, 15000], ["2x", 150, 30000], ["3x", 200, 45000], ["5x", 300, 75000], ["10x", 500, 150000]] },
+      { k: "doctor", name: "Doctor", lv: [["", 25, 25000]], note: "needed for the Medical Facility's extra health regen" },
+      { k: "pilot", name: "Pilot", lv: [["", 50, 30000]], note: "needed to fly from an airstrip" },
+    ];
+    const PILOT = 30000;
     const st = Object.assign({}, DEF, H.LS.get("tah_isle", {}));
+    st.cur = Object.assign({}, DEF.cur, st.cur);
+    st.staff = Object.assign({}, st.staff);
+    const staffSum = () => STAFF.reduce((t, x) => { const l = x.lv[Number(st.staff[x.k])]; return st.staff[x.k] !== "" && st.staff[x.k] != null && l ? [t[0] + l[1], t[1] + l[2]] : t; }, [0, 0]);
+    // Cheapest happy first: keep taking the step (any staff, up to any higher level) with the lowest $ per extra happy.
+    function ladder() {
+      const at = Object.fromEntries(STAFF.map(x => [x.k, -1])), out = [];
+      let hap = 0, cost = 0;
+      for (let g = 0; g < 30; g++) {
+        let best = null;
+        STAFF.forEach(x => {
+          const cur = at[x.k] < 0 ? [0, 0] : x.lv[at[x.k]].slice(1);
+          for (let j = at[x.k] + 1; j < x.lv.length; j++) {
+            const dh = x.lv[j][1] - cur[0], dc = x.lv[j][2] - cur[1], r = dc / dh;
+            if (!best || r < best.r) best = { x, j, dh, dc, r };
+          }
+        });
+        if (!best) break;
+        at[best.x.k] = best.j; hap += best.dh; cost += best.dc;
+        out.push(Object.assign(best, { hap, cost }));
+      }
+      return out;
+    }
     const save = () => H.LS.set("tah_isle", st);
     let data = H.LS.get("tah_isle_data", null), err = "", busy = false;
     const num = (...vs) => { for (const v of vs) { if (v == null || v === "") continue; const n = Number(String(v).replace(/[$,]/g, "")); if (isFinite(n)) return n; } return null; };
@@ -4157,8 +4256,24 @@
       return { days, cost, perDay, happy: num(x.happy, x.happiness, p.happy), upkeep: num(x.upkeep, p.upkeep), mods, staff,
         air: all.some(m => /airstrip/i.test(m)) ? true : all.length ? false : null, market: num(x.market_price, p.market_price) };
     }
+    // Your current home, from your profile and property list. Torn's field names here are a best guess,
+    // so anything it can't read you type in yourself.
+    function readMine(u) {
+      const list = Array.isArray(u.properties) ? u.properties : Object.entries(u.properties || {}).map(([id, v]) => Object.assign({ id: +id }, v));
+      const pid = Number(u.property_id) || 0;
+      const p = list.find(x => Number(x.id || x.property_id) === pid) || (list.length === 1 ? list[0] : null) || {};
+      const rent = p.rented || p.rental || p.lease || {};
+      const up = p.upkeep && typeof p.upkeep === "object" ? num(p.upkeep.property, p.upkeep.base, Object.values(p.upkeep)[0]) : num(p.upkeep);
+      const mods = names(p.upgrades || p.modifications), staff = names(p.staff), all = mods.concat(staff);
+      return { name: u.property || p.property || p.name || "", happy: num(p.happy, p.happiness) || num(u.happy && u.happy.maximum),
+        happyFrom: num(p.happy, p.happiness) ? "property" : "bar", rent: num(rent.cost_per_day, rent.costPerDay),
+        days: num(rent.days_left, rent.daysLeft, rent.days), upkeep: up, air: all.some(m => /airstrip/i.test(m)) ? true : all.length ? false : null,
+        staff, keys: Object.keys(p) };
+    }
     async function load() {
       busy = true; err = ""; H.rerender("isle");
+      let mine = null;
+      try { mine = readMine(await H.api("user/?selections=profile,properties,bars", "low", "IslandLease")); } catch (e) { mine = { err: e.message }; }
       try {
         // Which property type is the Private Island, and its base upkeep (weekly).
         let pt = H.LS.get("tah_ptypes", null);
@@ -4177,7 +4292,7 @@
           const L = listOf(d); raw.push(...L);
           if (L.length < 100) break;
         }
-        data = { ts: Date.now(), pid: pi.id, baseUpkeep: pi.upkeep, list: raw.map(norm), sample: raw[0] || null, keys: first ? Object.keys(first) : [] };
+        data = { ts: Date.now(), pid: pi.id, baseUpkeep: pi.upkeep, list: raw.map(norm), sample: raw[0] || null, keys: first ? Object.keys(first) : [], mine };
         H.LS.set("tah_isle_data", data);
       } catch (e) { err = e.message; }
       busy = false; H.rerender("isle");
@@ -4189,11 +4304,52 @@
       const a = t.rateFor("standard"), b = t.rateFor("airstrip");
       if (!a || !b) return null;
       const perHour = b.perHour - a.perHour;
-      return { a, b, perHour, perDay: perHour * (Number(st.hours) || 0) };
+      const gross = perHour * (Number(st.hours) || 0);
+      return { a, b, perHour, gross, perDay: gross - PILOT };
+    }
+    // Your lease for comparing: what you typed wins, otherwise what Torn reported.
+    function current() {
+      const m = (data && data.mine) || {}, c = st.cur, pick = (k, v) => c[k] !== "" && c[k] != null ? Number(c[k]) : v;
+      const r = { happy: pick("happy", m.happy), rent: pick("rent", m.rent), upkeep: pick("upkeep", m.upkeep), days: pick("days", m.days),
+        air: c.air === "yes" ? true : c.air === "no" ? false : m.air, name: m.name };
+      r.daily = r.rent != null ? r.rent + (r.upkeep || 0) : null;
+      r.ok = !!(r.happy && r.daily != null);
+      return r;
+    }
+    let staffOpen = null;
+    function staffCard() {
+      const [sh, sc] = staffSum(), L = ladder();
+      const sel = x => `<select id="tah-s-${x.k}" data-f="staff.${x.k}"><option value=""${st.staff[x.k] === "" || st.staff[x.k] == null ? " selected" : ""}>None</option>${x.lv.map((l, i) =>
+        `<option value="${i}"${String(st.staff[x.k]) === String(i) ? " selected" : ""}>${l[0] ? l[0] + " · " : ""}+${l[1]} · ${H.money(l[2])}</option>`).join("")}</select>`;
+      return `<div class="card"><div class="r1"><b>Staff you can hire</b>${sh ? `<span class="v">+${H.fmt(sh)} happy</span>` : ""}</div>
+        <p class="msg">Tenants can hire staff on a leased island and pay for it daily.${sh || sc ? ` Your picks: <b>+${H.fmt(sh)}</b> happy for <b>${H.money(sc)}</b>/day, shown on each island below.` : " Pick some to see each island with them."}</p>
+        <details${(staffOpen == null ? true : staffOpen) ? " open" : ""}><summary class="msg" data-a="staffEdit">Choose staff</summary>
+        <div class="fg">${STAFF.map(x => `<label for="tah-s-${x.k}">${x.name}${x.note ? `<span class="h">${x.note}</span>` : ""}</label>${sel(x)}`).join("")}</div></details>
+        <details><summary class="msg">Cheapest happy first</summary><table><tr><th>Add</th><th>Happy</th><th>$/day</th><th>Per happy</th></tr>
+          ${L.map(z => `<tr><td>${z.x.name}${z.x.lv[z.j][0] ? " " + z.x.lv[z.j][0] : ""}</td><td>+${z.dh}<div class="msg">${H.fmt(z.hap)} total</div></td><td>+${H.money(z.dc)}<div class="msg">${H.money(z.cost)} total</div></td><td>${H.money(z.r)}</td></tr>`).join("")}</table>
+          <p class="msg">Each row is the cheapest next step per extra happy. Everything: +${H.fmt(L.length ? L[L.length - 1].hap : 0)} happy for ${H.money(L.length ? L[L.length - 1].cost : 0)}/day. From the Torn wiki; the Doctor and Pilot happy values are less certain.</p></details></div>`;
+    }
+    let curOpen = null; // Edit box open/closed, kept across redraws
+    function curCard(cur) {
+      const m = (data && data.mine) || {}, c = st.cur;
+      const ph = (k, v, f) => v != null ? `placeholder="${H.esc(f ? f(v) : v)}"` : `placeholder="?"`;
+      const head = cur.ok ? `<div class="chips"><span class="chip"><b>${H.fmt(cur.happy)}</b> happy</span><span class="chip"><b>${H.money(cur.daily)}</b>/day</span>
+          <span class="chip"><b>${H.money(cur.daily / cur.happy)}</b> per happy/day</span>${cur.days ? `<span class="chip"><b>${H.fmt(cur.days)}</b> days left</span>` : ""}
+          <span class="chip" style="color:${cur.air ? "var(--ok)" : cur.air === false ? "var(--warn)" : "var(--mu)"}">${cur.air ? "✈ Airstrip" : cur.air === false ? "No airstrip" : "Airstrip ?"}</span></div>
+          ${cur.days ? `<p class="msg">You've already paid for ${H.fmt(cur.days)} more days; a new lease doesn't refund those.</p>` : ""}`
+        : `<p class="msg">${m.err ? `Couldn't read your lease from Torn (${H.esc(m.err)}). ` : `Torn didn't give all of it. `}Type its happy and rent below to compare.</p>`;
+      return `<div class="card" style="border-color:var(--ac)"><div class="r1"><b>Your lease${cur.name ? ` · ${H.esc(cur.name)}` : ""}</b>${cur.ok ? `<span class="v">${H.money(cur.daily)}/day</span>` : ""}</div>${head}
+        <details${(curOpen == null ? !cur.ok : curOpen) ? " open" : ""}><summary class="msg" data-a="curEdit">Edit${cur.ok ? " (grey = read from Torn; type to change)" : ""}</summary>
+        <div class="fg"><label for="tah-ch">Happy${m.happyFrom === "bar" ? `<span class="h">From your happy bar's max</span>` : ""}</label><input id="tah-ch" class="n" type="number" min="0" inputmode="numeric" data-f="cur.happy" value="${H.esc(c.happy)}" ${ph("h", m.happy)}>
+          <label for="tah-cr">Rent per day</label><input id="tah-cr" class="n" type="number" min="0" inputmode="numeric" data-f="cur.rent" value="${H.esc(c.rent)}" ${ph("r", m.rent)}>
+          <label for="tah-cu">Upkeep per day</label><input id="tah-cu" class="n" type="number" min="0" inputmode="numeric" data-f="cur.upkeep" value="${H.esc(c.upkeep)}" ${ph("u", m.upkeep)}>
+          <label for="tah-cd">Days left</label><input id="tah-cd" class="n" type="number" min="0" inputmode="numeric" data-f="cur.days" value="${H.esc(c.days)}" ${ph("d", m.days)}>
+          <label for="tah-ca">Has an airstrip</label><select id="tah-ca" data-f="cur.air"><option value=""${c.air === "" ? " selected" : ""}>${m.air ? "Yes (Torn)" : m.air === false ? "No (Torn)" : "?"}</option><option value="yes"${c.air === "yes" ? " selected" : ""}>Yes</option><option value="no"${c.air === "no" ? " selected" : ""}>No</option></select></div>
+        ${m.keys ? `<p class="msg">Data check: your property's fields from Torn: ${H.esc(m.keys.join(", ") || "none")}</p>` : ""}</details></div>`;
     }
     function render() {
       if (!data) return busy ? `<p class="msg">Loading the rental market…</p>` : `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}<p class="msg">Tap Refresh to load Private Islands for rent.</p>`;
-      const av = airValue();
+      const av = airValue(), cur = current();
       const daily = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : (data.baseUpkeep || 0));
       let rows = data.list.filter(r => r.perDay != null && r.happy);
       const total = rows.length;
@@ -4210,35 +4366,57 @@
       const card = r => {
         const d = daily(r), net = av ? av.perDay - d : null;
         const other = r.mods.filter(m => !/airstrip/i.test(m));
+        const [sh, sc] = staffSum();
+        const withStaff = sh || sc ? `<span class="chip">With your staff <b>${H.fmt(r.happy + sh)}</b> happy · <b>${H.money(d + sc)}</b>/day</span>` : "";
+        let vs = "";
+        if (cur.ok) {
+          const dh = r.happy - cur.happy, dc = d - cur.daily;
+          const sg = (n, f) => (n > 0 ? "+" : n < 0 ? "−" : "±") + f(Math.abs(n));
+          const both = dh >= 0 && dc <= 0 && (dh > 0 || dc < 0);
+          vs = `<p class="msg">vs yours: <b>${sg(dh, H.fmt)}</b> happy, <b>${sg(dc, H.money)}</b>/day${both ? ` <span class="chip" style="color:var(--ok)">better on both</span>`
+            : dh > 0 && dc > 0 ? ` · <b>${H.money(dc / dh)}</b> a day per extra happy` : dh <= 0 && dc >= 0 ? ` <span class="chip" style="color:var(--bad)">worse on both</span>` : ""}</p>`;
+        }
         return `<div class="card"><div class="r1"><span class="nm">${H.fmt(r.happy)} happy${r.happy >= top * 0.99 ? ` <span class="chip" style="color:var(--ok)">top happy</span>` : ""}</span><span class="v">${H.money(d)}/day</span></div>
           <div class="chips"><span class="chip">Rent <b>${H.money(r.perDay)}</b>/day</span><span class="chip">Upkeep <b>${r.upkeep != null ? H.money(r.upkeep) : "~" + H.money(data.baseUpkeep || 0)}</b>/day</span>
             <span class="chip"><b>${H.money(d / r.happy)}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
-            <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span></div>
-          ${av ? `<p class="msg">${net >= 0 ? `Airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, so it pays for itself with <b style="color:var(--ok)">${H.money(net)}</b>/day to spare.` : `Airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, <b style="color:var(--bad)">${H.money(-net)}</b>/day short of the cost; the rest is for the happy.`}</p>` : ""}
+            <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span>${withStaff}</div>
+          ${vs}
+          ${av && !(cur.ok && cur.air) ? `<p class="msg">${net >= 0 ? `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, so it pays for itself with <b style="color:var(--ok)">${H.money(net)}</b>/day to spare.` : `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, <b style="color:var(--bad)">${H.money(-net)}</b>/day short of the cost; the rest is for the happy.`}</p>` : ""}
           ${other.length ? `<details><summary class="msg">${other.length} other upgrade${other.length === 1 ? "" : "s"}${r.staff.length ? ` · ${r.staff.length} staff` : ""}</summary><p class="msg">${H.esc(other.concat(r.staff).join(", "))}</p></details>` : ""}</div>`;
       };
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
         <div class="card"><div class="r1"><b>Airstrip value</b>${av ? `<span class="v">+${H.money(av.perHour)}/hr</span>` : ""}</div>
           ${av ? `<p class="msg">Your best trip now: ${av.a.flag} ${H.esc(av.a.name)} at <b>${H.money(av.a.perHour)}</b>/hr on a standard ticket; with an airstrip, ${av.b.flag} ${H.esc(av.b.name)} at <b>${H.money(av.b.perHour)}</b>/hr (30% shorter flights, 15 items instead of 10 before your other perks).</p>`
             : `<p class="msg">Open the Travel planner once so this can compare your trips with and without an airstrip.</p>`}
-          <div class="fg"><label for="tah-ih">Hours a day you fly<span class="h">${av ? `+${H.money(av.perDay)} a day at this many hours` : "Used to turn $/hr into $/day"}</span></label><input id="tah-ih" class="n" type="number" min="0" max="24" inputmode="decimal" data-f="hours" value="${H.esc(st.hours)}"></div></div>
+          <div class="fg"><label for="tah-ih">Hours a day you fly<span class="h">${av ? `+${H.money(av.gross)} a day at this many hours, ${H.money(av.perDay)} after the $30k/day Pilot an airstrip needs` : "Used to turn $/hr into $/day"}</span></label><input id="tah-ih" class="n" type="number" min="0" max="24" inputmode="decimal" data-f="hours" value="${H.esc(st.hours)}"></div></div>
         <div class="card"><div class="r1"><b>Private Islands for rent</b><a href="${market}" style="color:var(--ac)">Rental market ›</a></div>
           <p class="msg">${withAir} of ${total} listed ${st.air ? "have an airstrip" : "shown"}${rows.length !== withAir ? `, ${rows.length} after your filters` : ""} · checked ${H.dur((Date.now() - data.ts) / 1000)} ago</p>
           ${H.seg("sort", st.sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]])}
           <div class="fg"><label for="tah-ia">Airstrip only</label><input id="tah-ia" type="checkbox" data-f="air"${st.air ? " checked" : ""}>
             <label for="tah-id">Lease at least<span class="h">Days</span></label><input id="tah-id" class="n" type="number" min="0" inputmode="numeric" data-f="minDays" value="${H.esc(st.minDays)}" placeholder="any">
             <label for="tah-im">Most per day<span class="h">Rent + upkeep</span></label><input id="tah-im" class="n" type="number" min="0" inputmode="numeric" data-f="maxDay" value="${H.esc(st.maxDay)}" placeholder="any"></div></div>
+        ${staffCard()}
+        ${curCard(cur)}
         ${rows.length ? rows.slice(0, 40).map(card).join("") : `<p class="msg">No islands match. Try fewer filters.</p>`}
         ${unknownAir ? `<p class="msg">"Airstrip ?" = Torn's data didn't list this island's upgrades; check it on the rental market.</p>` : ""}
-        <p class="msg">Cost per day is rent plus upkeep, which the tenant pays${upNote ? ` (~ = the island's base upkeep; staff can add more)` : ""}. Find a lease on the rental market by its happy and price; nothing here leases for you.</p>
+        <p class="msg">Cost per day is rent plus the island's upkeep, which the tenant pays, before staff${upNote ? ` (~ = the island's base upkeep; staff can add more)` : ""}. Find a lease on the rental market by its happy and price; nothing here leases for you.</p>
         <details><summary class="msg">Data check</summary><p class="msg">Response keys: ${H.esc(data.keys.join(", "))}</p><pre style="white-space:pre-wrap;font-size:11px;color:var(--mu)">${H.esc(JSON.stringify(data.sample, null, 1) || "no listings")}</pre></details>`;
     }
     return {
       id: "isle", name: "Island lease", icon: "🏝️", desc: "Private Islands for rent with an airstrip: cost per day and per happy",
       open() {
         H.panel({ id: "isle", title: "Island <b>Lease</b>", render, refresh: load,
-          onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); } },
-          onChange(f, el) { st[f] = el.type === "checkbox" ? el.checked : el.value.trim(); save(); H.rerender("isle"); } });
+          onAction(act, el) {
+            if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); }
+            if (act === "curEdit") curOpen = !el.closest("details").open;
+            if (act === "staffEdit") staffOpen = !el.closest("details").open;
+          },
+          onChange(f, el) {
+            if (f.startsWith("cur.")) st.cur[f.slice(4)] = el.value.trim();
+            else if (f.startsWith("staff.")) st.staff[f.slice(6)] = el.value;
+            else st[f] = el.type === "checkbox" ? el.checked : el.value.trim();
+            save(); H.rerender("isle");
+          } });
         if (!data || Date.now() - data.ts > 15 * 60e3) load();
       },
       status() { return data ? `${data.list.filter(r => r.air).length} with an airstrip listed · checked ${H.dur((Date.now() - data.ts) / 1000)} ago` : "Private Islands for rent with an airstrip"; },
@@ -4395,7 +4573,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.33.0";
+  const GM_VERSION = "1.35.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
