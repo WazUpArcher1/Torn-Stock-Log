@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.37.0
+// @version      1.39.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2417,6 +2417,17 @@
           const eta = leaveIn <= 0.5 ? etaMin(code) : null;
           return Object.assign(chanceAt(code, it, need, s, leaveIn, eta), { eta });
         }
+        // #119 Chance a restock still has stock `gap` minutes after it lands in the shop, when a restock usually
+        // sells out within L minutes: about 80-85% right after it, about half at L, about 10% by 1.5 × L.
+        // A guessed L (no log of this item yet) gives a softer curve.
+        const restockOdds = (gap, L, guess) => 0.05 + 0.8 / (1 + Math.exp((Math.max(0, gap) - L) / ((guess ? 0.35 : 0.15) * L + 3)));
+        // Landing `gap` minutes after a restock: the odds above, if how long a restock lasts is known or can be guessed.
+        function fresh(code, it, gap) {
+          const tr = trend(code, it.id), x = outside(code, it.id);
+          const cyc = x && x.interval ? x.interval : tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null;
+          const L = lasts(code, it, cyc);
+          return L && L.min > 0 ? { p: restockOdds(gap, L.min, L.src === "guess"), lasts: L.min, lsrc: L.src, gap: Math.max(0, gap) } : {};
+        }
         function chanceAt(code, it, need, s, leaveIn, eta) {
           const ow = eta != null ? eta : oneWay(code, s), arrive = leaveIn + ow;
           const tr = trend(code, it.id), x = outside(code, it.id);
@@ -2433,8 +2444,8 @@
               if (left >= need) return { p: soft(0.9), why: "left", left, tr, rate, ext };
               if (left > 0) return { p: 0.55, why: "left", left, tr, rate, ext };
               const out = it.qty / rate - age; // minutes from now until it's empty
-              if (own && tr.wait != null) { if (out + tr.wait < arrive - 5) return { p: 0.45, why: "refill", out, tr, rate, ext }; }
-              else if (x && x.next != null && x.next < arrive - 5) return { p: 0.45, why: "refillx", out, back: x.next, src: x.src, tr, rate, ext };
+              if (own && tr.wait != null) { if (out + tr.wait < arrive - 5) return Object.assign({ p: 0.45, why: "refill", out, back: out + tr.wait, tr, rate, ext }, fresh(code, it, arrive - out - tr.wait)); }
+              else if (x && x.next != null && x.next < arrive - 5) return Object.assign({ p: 0.45, why: "refillx", out, back: x.next, src: x.src, tr, rate, ext }, fresh(code, it, arrive - x.next));
               return { p: soft(0.1), why: "gone", out, tr, rate, ext };
             }
             if (!own) return { p: prior(ow), why: "prior", tr };
@@ -2442,9 +2453,9 @@
           }
           if (own && tr.wait != null && tr.emptySince != null) {
             const back = nextTick(tr.emptySince + tr.wait) - minNow();
-            return back <= arrive - 5 ? { p: 0.5, why: "restock", back, tr } : { p: 0.05, why: "empty", back, tr };
+            return back <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back, tr }, fresh(code, it, arrive - back)) : { p: 0.05, why: "empty", back, tr };
           }
-          if (x && x.next != null) return x.next <= arrive - 5 ? { p: 0.5, why: "restock", back: x.next, src: x.src, tr } : { p: 0.05, why: "empty", back: x.next, src: x.src, tr };
+          if (x && x.next != null) return x.next <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back: x.next, src: x.src, tr }, fresh(code, it, arrive - x.next)) : { p: 0.05, why: "empty", back: x.next, src: x.src, tr };
           return own ? { p: 0.1, why: "empty", tr } : { p: prior(ow), why: "prior", tr };
         }
         // Expected profit: chance the main item is there × the plan, plus the rest × the best backup without it.
@@ -2480,10 +2491,12 @@
         const val = l => (safe() ? l.exp : l.net) + outProfit(l);
         const valHour = l => (safe() ? l.expHour : l.perHour) + (l.mins ? outProfit(l) / (l.mins / 60) : 0);
 
-        function riskTag(r) {
+        // `land` (Plan only): when you'd land, so a later trip's badge isn't read as "right now".
+        function riskTag(r, land) {
           if (!r) return "";
-          if (r.why === "prior") return `<span class="tag mu" title="Not enough stock history yet">Learning</span>`;
-          return r.p >= 0.75 ? `<span class="tag live">Likely there</span>` : r.p >= 0.45 ? `<span class="tag warn">May sell out</span>` : `<span class="tag bad">Likely gone</span>`;
+          if (r.why === "prior" && !r.cy) return `<span class="tag mu" title="Not enough stock history yet">Learning</span>`;
+          const w = land ? ` at ${clock(land)}` : "";
+          return r.p >= 0.75 ? `<span class="tag live">Likely there${w}</span>` : r.p >= 0.45 ? `<span class="tag warn">May sell out${w}</span>` : `<span class="tag bad">Likely gone${w}</span>`;
         }
         // One or two sentences on the main item's stock outlook.
         function outlook(l, s) {
@@ -2493,17 +2506,18 @@
           const there = r.eta != null && r.eta < 1;
           const ow = r.eta == null ? `${dur(oneWay(l.code, s))} flight` : there ? "you're there now" : `you land in ${dur(r.eta)}`;
           const land = there ? "now" : "when you land", pre = there ? "before you can buy" : "before you land";
+          const after = r.lasts ? ` You'd land about ${dur(r.gap)} after it, and a restock usually sells out within ${dur(r.lasts)}${r.lsrc === "guess" ? " (a guess until your log sees it)" : ""}, so it ${r.p >= 0.75 ? "is likely still there" : r.p >= 0.45 ? "may be gone" : "is likely gone again"} by then.` : "";
           let t;
           if (r.why === "prior") t = `Still learning ${nm}'s stock (needs about an hour of readings for a projection, 6 h for patterns). Until then it assumes a ${Math.round(r.p * 100)}% chance it's there ${r.eta == null ? `after a ${ow}` : land}.`;
           else if (r.why === "share") t = `${nm} was in stock ${Math.round(r.p * 100)}% of the time over the last ${Math.round(tr.span / 60)} h.`;
           else if (r.why === "left") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. About ${Math.max(0, Math.round(r.left)).toLocaleString()} left ${land} (${ow})${r.left < r.top.n ? `, less than your ${r.top.n}` : ""}.`;
           else if (r.why === "gone") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}, so it likely sells out around ${at(r.out)}, ${pre} (${ow}).`;
-          else if (r.why === "refillx") t = r.back > r.out ? `${nm} likely sells out around ${at(r.out)}, but a restock is expected around ${at(r.back)} (${r.src}), before you land.`
-            : `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. A restock is expected around ${at(r.back)} (${r.src}), before you land, but it may sell out again by then.`;
-          else if (r.why === "refill") t = `${nm} likely sells out around ${at(r.out)}, but it usually restocks about ${Math.round(tr.wait)} min after selling out, so it may be back when you land.`;
+          else if (r.why === "refillx") t = (r.back > r.out ? `${nm} likely sells out around ${at(r.out)}, but a restock is expected around ${at(r.back)} (${r.src}), before you land.`
+            : `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. A restock is expected around ${at(r.back)} (${r.src}), before you land${r.lasts ? "." : ", but it may sell out again by then."}`) + after;
+          else if (r.why === "refill") t = `${nm} likely sells out around ${at(r.out)}, but it usually restocks about ${Math.round(tr.wait)} min after selling out${r.lasts ? ` (about ${at(r.back)}).` : ", so it may be back when you land."}` + after;
           else if (r.why === "steady") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock and not dropping noticeably lately.`;
-          else if (r.why === "restock" && r.src) t = `${nm} is sold out, but a restock is expected around ${at(r.back)} (${r.src}), before you land.`;
-          else if (r.why === "restock") t = `${nm} is sold out, but usually restocks after about ${Math.round(tr.wait)} min: around ${at(r.back)}, before you land.`;
+          else if (r.why === "restock" && r.src) t = `${nm} is sold out, but a restock is expected around ${at(r.back)} (${r.src}), before you land.` + after;
+          else if (r.why === "restock") t = `${nm} is sold out, but usually restocks after about ${Math.round(tr.wait)} min: around ${at(r.back)}, before you land.` + after;
           else t = `${nm} is sold out${r.back != null ? ` and isn't expected back until around ${at(r.back)}${r.src ? ` (${r.src})` : ""}` : ""}.`;
           if (tr && tr.span >= 6 * 60 && r.why !== "share" && tr.inStock != null) t += ` In stock ${Math.round(tr.inStock * 100)}% of the last ${Math.round(tr.span / 60)} h.`;
           return t;
@@ -2974,7 +2988,7 @@
           };
           const pAt = (cy, T, base) => {
             const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
-            const w = Math.exp(-Math.max(0, j) / 3), aim = since < cy.D ? 0.85 : 0.05;
+            const w = Math.exp(-Math.max(0, j) / 3), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
             return Math.max(0, Math.min(1, base + (aim - base) * w));
           };
           const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
@@ -2987,8 +3001,9 @@
               const l = liveCache.get(k); return { v: val(l), l, live: true };
             }
             const cy = cyc(o.code, o.risk.top.it); if (!cy) return { v: val(o), l: o };
-            const p = pAt(cy, dep + oneWay(o.code, s) * 60, o.risk.p), exp = p * o.net + (1 - p) * o.risk.backup.exp;
-            const l = Object.assign({}, o, { exp, expHour: exp / (o.mins / 60), risk: Object.assign({}, o.risk, { p }) });
+            const T = dep + oneWay(o.code, s) * 60, p = pAt(cy, T, o.risk.p), exp = p * o.net + (1 - p) * o.risk.backup.exp;
+            const j = Math.floor((T - cy.R1) / cy.C), prev = cy.R1 + j * cy.C; // #119 the restock before you land, and the one after
+            const l = Object.assign({}, o, { exp, expHour: exp / (o.mins / 60), risk: Object.assign({}, o.risk, { p, cy: { j, prev, next: prev + cy.C, lasts: cy.D / 60, src: cy.Dsrc } }) });
             return { v: val(l), l };
           };
           // #96 You switched the next trip to the safer option: fly that first (as many times as it said), then
@@ -3756,6 +3771,22 @@
             return `${esc(it.name)}: ${why}${pct < 95 ? ` (${pct}% likely)` : ""}.`;
           }).join(" ");
         }
+        // #119 Why a later trip's main item is or isn't likely there when you land, and what the expected value
+        // already counts if it's gone. The next trip has its own lines (Heads up / Stock outlook).
+        function laterWhy(x, s) {
+          const r = x.l.risk;
+          if (!r || x.now || x.first || x.fixed || x.picked || x.timed || r.p >= 0.75) return "";
+          const nm = esc(r.top.it.name), pct = Math.round(r.p * 100), c = r.cy;
+          let t = `Lands ${clock(x.abroad)}${x.n > 1 ? " on the first trip" : ""}. `;
+          if (c && (c.j >= 0 || x.abroad - c.prev < c.lasts * 60)) t += `${nm} restocks about ${clock(c.prev)}, ${dur((x.abroad - c.prev) / 60)} before you land, and a restock usually sells out within ${dur(c.lasts)}${c.src === "guess" ? " (a guess until your log sees it)" : ""}, so it ${r.p < 0.45 ? "is likely gone again" : "may be gone"} by then (${pct}%). Next restock about ${clock(c.next)}${c.j >= 1 ? "; restocks this far ahead are less certain" : ""}.`;
+          else if (c) t += `You land before ${nm}'s next restock, expected about ${clock(c.next)} (${pct}%).`;
+          else if (r.why === "share") t += `${nm} was in stock ${pct}% of the time over the last ${Math.round(r.tr.span / 60)} h, and its restocks can't be timed yet, so that's the chance used.`;
+          else if (r.why === "prior") t += `${nm}'s stock is still being learned, so ${pct}% is a guess for a ${dur(oneWay(x.code, s))} flight.`;
+          else t += `${nm}: ${pct}% chance it's there.`;
+          const b = r.backup;
+          t += b && b.picks.length ? ` If it's gone you'd buy ${loadText(b)} instead (about ${short(b.exp)}); the expected value already counts that.` : " Nothing else there is worth buying if it's gone.";
+          return `<div class="bk${r.p < 0.45 ? " warn" : ""}" data-stop="1">${t}</div>`;
+        }
         function planHTML(s) {
           const p = plan(s);
           const hrs = (p.end - p.shownStart) / 3600;
@@ -3765,22 +3796,25 @@
           const rate = (net, mins) => mins > 0 ? short(net / (mins / 60)) + "/hr" : "";
           // Merge back-to-back repeats of the same trip into one entry.
           const groups = [];
+          const bucket = y => { const r = (y.now || y.l).risk; return !r ? "" : r.why === "prior" && !r.cy ? "l" : r.p >= 0.75 ? "t" : r.p >= 0.45 ? "m" : "g"; };
           p.steps.forEach(x => {
             const g = groups[groups.length - 1];
             const warned = y => y.now && y.now.risk && y.now.risk.p < 0.45; // keep a flagged next trip on its own line
-            if (g && !x.first && !g.first && !x.fixed && !g.fixed && !x.timed && !g.timed && !(x.wait >= 1) && !warned(g) && g.code === x.code) { g.n++; g.back = x.back; g.total += val(x.l); }
+            if (g && !x.first && !g.first && !x.fixed && !g.fixed && !x.timed && !g.timed && !(x.wait >= 1) && !warned(g) && g.code === x.code && bucket(g) === bucket(x)) { g.n++; g.back = x.back; g.total += val(x.l); }
             else groups.push(Object.assign({}, x, { n: 1, total: val(x.l) }));
           });
           const maxCost = Math.max(0, ...p.steps.map(x => Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket));
           const steps = groups.map((x, i) => {
             const key = "p:" + i + ":" + x.code, isOpen = open.has(key), cost = Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket;
             return `<li data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
-              <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
+              <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk, x.first === "abroad" ? null : x.abroad)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
               <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}
               <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), x.l.mins)}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}. ${backupWhy(x.code, b, x.abroad)}` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
+              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p >= 0.45 && (x.now || x.l).risk.p < 0.75 && (x.now || x.l).risk.why !== "prior" ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}</div>` : ""}
+              ${laterWhy(x, s)}
               ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
-              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}</div>` : ""}
+              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
               ${x.fixed ? `<div class="bk" data-stop="1">Timed to land ${gapWord((x.abroad - x.fixed.restock) / 60)} the ${esc(x.fixed.it.name)} restock expected about <b>${clock(x.fixed.restock)}</b>. The other trips are planned around it; the time moves if the prediction does. <button type="button" data-a="depart" data-code="${x.code}" data-id="${x.fixed.it.id}" style="margin-left:6px">Remove</button></div>` : ""}
               <div class="r2">${x.n > 1 ? `${short(x.l.net + outProfit(x.l))} profit a trip, ${dur(x.l.mins)} each` : x.first ? `Home ${clock(x.back)}` : `Land ${clock(x.abroad)}, home ${clock(x.back)}`}</div>
               <div class="hint">${isOpen ? "Hide items ▾" : "All items here ▸"}</div>
@@ -3946,10 +3980,12 @@
     const H = HUB;
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
-      insFee: 1, insX: 4750000, insEper: 23825000, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
+      insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
+    // weav3r's terms changed on Nov 30: the fee is 6, 10 or 12 Xanax and both payouts come in Xanax.
+    if (!saved.insTab) { st.insTab = JSON.parse(JSON.stringify(DEF.insTab)); st.insFee = 6; }
     const save = () => H.LS.set("tah_jump", st);
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
 
@@ -4034,10 +4070,14 @@
       const cut = (1 - Math.min(30, Number(st.odFac) || 0) / 100) * (st.odClub ? 0.5 : 1);
       const px = Math.min(1, (Number(st.odX) || 0) / 100 * cut), pe = Math.min(1, (Number(st.odE) || 0) / 100 * cut);
       const pX = 1 - Math.pow(1 - px, p.xan), pE = st.ecstasy ? (1 - pX) * pe : 0;
-      // weav3r's Xanax-OD payout stays the same whatever the fee; the Ecstasy-OD payout grows with it
-      // (about $23.8m per Xanax of fee: $24m at 1×, $238.25m at 10×).
-      const xp = price("Xanax"), at = n => { const fee = n * xp, back = pX * (Number(st.insX) || 0) + pE * n * (Number(st.insEper) || 0); return { n, fee, back, ev: back - fee }; };
-      const now = at(Math.max(1, Number(st.insFee) || 1)), best = [1, 2, 3, 5, 10].map(at).sort((a, b) => b.ev - a.ev)[0];
+      // weav3r pays in Xanax: for each fee size (in Xanax), how many Xanax you get back if Xanax ODs and if Ecstasy ODs.
+      const xp = price("Xanax"), tab = st.insTab || {};
+      const at = n => { const t = tab[n] || {}, x = Number(t.x) || 0, e = Number(t.e) || 0, fee = n * xp, back = (pX * x + pE * e) * xp;
+        return { n, fee, back, ev: back - fee, x, e, known: x > 0 || e > 0 }; };
+      const fees = Object.keys(tab).map(Number).sort((a, b) => a - b);
+      const now = at(Number(st.insFee) || fees[0] || 6), known = fees.map(at).filter(r => r.known);
+      const best = known.sort((a, b) => b.ev - a.ev)[0] || now;
+      now.fees = fees; now.unknown = fees.filter(n => !at(n).known);
       const hours = p.xan * (Number(st.cd) || 0);
       return Object.assign(now, { px, pe, pX, pE, best, hours, odds: pX + pE });
     }
@@ -4048,13 +4088,14 @@
         : `<b style="color:var(--bad)">Not worth it on average</b>: ${H.money(c.back)} back for a ${H.money(c.fee)} fee (${H.money(c.ev)}). Still worth it if losing ${H.money(p.cost)} would set you back badly.`;
       return `<div class="card"><div class="r1"><b>OD insurance</b><span class="v">${pct(c.odds)} OD chance</span></div>
         <p class="msg" style="color:var(--ink)">${verdict}</p>
-        ${c.fee && (p.xan || st.ecstasy) ? `<p class="msg">${c.best.ev < 0 ? "No fee size pays off on average at these odds." : c.best.n === c.n ? `Best fee: ${c.n} Xanax.` : `Best fee: <b>${c.best.n} Xanax</b> (${c.best.ev >= 0 ? "+" : ""}${H.money(c.best.ev)} on average).`}</p>` : ""}
-        <div class="chips">${p.xan ? `<span class="chip">Xanax OD <b>${pct(c.pX)}</b></span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy OD <b>${pct(c.pE)}</b></span>` : ""}<span class="chip">Fee <b>${H.money(c.fee)}</b></span></div>
+        ${c.fee && (p.xan || st.ecstasy) ? `<p class="msg">${c.best.ev < 0 ? "No fee size pays off on average at these odds." : c.best.n === c.n ? `Best fee: ${c.n} Xanax.` : `Best fee: <b>${c.best.n} Xanax</b> (${c.best.ev >= 0 ? "+" : ""}${H.money(c.best.ev)} on average).`}${c.unknown.length ? ` Type in what ${c.unknown.map(n => n + "×").join(" and ")} pay${c.unknown.length === 1 ? "s" : ""} below to compare.` : ""}</p>` : ""}
+        ${H.seg("insFee", String(c.n), c.fees.map(n => [String(n), n + "× fee"]))}
+        <div class="chips">${p.xan ? `<span class="chip">Xanax OD <b>${pct(c.pX)}</b> · pays <b>${H.fmt(c.x)}</b> Xanax (${H.money(c.x * (c.fee / c.n || 0))})</span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy OD <b>${pct(c.pE)}</b> · pays <b>${H.fmt(c.e)}</b> Xanax (${H.money(c.e * (c.fee / c.n || 0))})</span>` : ""}<span class="chip">Fee <b>${H.fmt(c.n)}</b> Xanax (${H.money(c.fee)})</span></div>
+        <p class="msg">Send the fee with the message <b>OD FULL</b>: weav3r says a blank message means no cover.</p>
         ${c.hours > 72 ? `<p class="msg err">Your Xanax stack takes about ${Math.round(c.hours)} h, longer than the 3-day cover.</p>` : ""}
         <details><summary>Cover terms and odds</summary><div class="fg">
-          <label for="tah-if">Fee (Xanax)</label><input id="tah-if" class="n" type="number" min="0" inputmode="numeric" data-f="insFee" value="${H.esc(st.insFee)}">
-          <label for="tah-ix">Pays if Xanax ODs<span class="h">Same for any fee</span></label><input id="tah-ix" class="n" style="width:110px" type="number" min="0" inputmode="numeric" data-f="insX" value="${H.esc(st.insX)}">
-          <label for="tah-ie">Pays if Ecstasy ODs<span class="h">Per Xanax of fee</span></label><input id="tah-ie" class="n" style="width:110px" type="number" min="0" inputmode="numeric" data-f="insEper" value="${H.esc(st.insEper)}">
+          <label for="tah-ix">Xanax OD pays at ${H.esc(c.n)}× fee<span class="h">Xanax sent (weav3r Nov 30: 33 at 6×)</span></label><input id="tah-ix" class="n" type="number" min="0" inputmode="numeric" data-f="ins.${c.n}.x" value="${H.esc((st.insTab[c.n] || {}).x)}" placeholder="?">
+          <label for="tah-ie">Ecstasy OD pays at ${H.esc(c.n)}× fee<span class="h">Xanax sent (weav3r Nov 30: 24 at 6×)</span></label><input id="tah-ie" class="n" type="number" min="0" inputmode="numeric" data-f="ins.${c.n}.e" value="${H.esc((st.insTab[c.n] || {}).e)}" placeholder="?">
           <label for="tah-ox">Xanax OD % per dose<span class="h">Community estimate 2–3%</span></label><input id="tah-ox" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odX" value="${H.esc(st.odX)}">
           <label for="tah-oe">Ecstasy OD %<span class="h">Community estimate 4–6%</span></label><input id="tah-oe" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odE" value="${H.esc(st.odE)}">
           <label for="tah-of">Faction OD cut %<span class="h">'Overdosing' upgrade, 0–30</span></label><input id="tah-of" class="n" type="number" min="0" max="30" inputmode="numeric" data-f="odFac" value="${H.esc(st.odFac)}">
@@ -4192,6 +4233,7 @@
           onChange(f, el) {
             if (f === "candyN" || f === "drinkN") { const o = st[f === "candyN" ? "candy" : "drinks"], n = Math.max(0, Math.floor(Number(el.value) || 0)); if (n) o[el.dataset.id] = n; else delete o[el.dataset.id]; }
             else if (f === "ecstasy" || f === "odClub" || f === "bE") st[f] = el.checked;
+            else if (f.startsWith("ins.")) { const [, n, k] = f.split("."); (st.insTab[n] = st.insTab[n] || {})[k] = el.value.trim() === "" ? "" : Math.max(0, Number(el.value) || 0); }
             else if (f === "gym" || f === "baseHappy") st[f] = el.value.trim();
             else st[f] = Math.max(0, Number(el.value) || 0);
             save(); H.rerender("jump");
@@ -4608,7 +4650,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.37.0";
+  const GM_VERSION = "1.39.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
