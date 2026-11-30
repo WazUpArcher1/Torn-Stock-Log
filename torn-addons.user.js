@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.35.0
+// @version      1.36.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4002,7 +4002,7 @@
     }
     const price = n => { const it = map && H.byName(map, n); return it ? it.mv : 0; };
     const sumOf = (list, counts, f) => (list || []).reduce((t, x) => t + (Number(counts[x.id]) || 0) * f(x), 0);
-    function plan() {
+    function plan(baseOver) {
       if (!me || !me.energy) return null;
       const energy = me.energy || {}, happy = me.happy || {};
       const myGym = me.active_gym || (me.gym && me.gym.active_gym), gid = st.gym || myGym, g = gyms && gyms.gyms && gyms.gyms[gid];
@@ -4013,7 +4013,7 @@
       const xan = Math.max(0, Number(st.xanax) || 0);
       const drinkE = sumOf(cat && cat.drinks, st.drinks, x => x.amt);
       const total = Math.min(1000, start + 250 * xan + drinkE + (Number(st.eOther) || 0));
-      const base = st.baseHappy === "" ? (Number(happy.maximum) || Number(happy.current) || 0) : Number(st.baseHappy) || 0;
+      const base = baseOver != null ? baseOver : st.baseHappy === "" ? (Number(happy.maximum) || Number(happy.current) || 0) : Number(st.baseHappy) || 0;
       const candyH = sumOf(cat && cat.candy, st.candy, x => x.amt), edvdH = 2500 * (Number(st.edvd) || 0), otherH = Number(st.hOther) || 0;
       const before = base + candyH + edvdH + otherH;
       const hJump = Math.min(99999, before * (st.ecstasy ? 2 : 1));
@@ -4165,6 +4165,16 @@
         <p class="msg">Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy, so treat them as estimates. Candy and drink amounts come from each item's description in Torn; prices are Torn's market value. Taking Xanax or Ecstasy rules out the Sports Science Lab gym.</p>
         ${bestCard(p)}`;
     }
+    // For the Island lease tool: the same jump on another property's base happy.
+    HUB.share.jump = {
+      ready: () => !!(me && me.energy),
+      load: () => busy ? Promise.resolve() : load(),
+      at(base) {
+        const p = plan(base);
+        return p && p.G ? { hap: p.hJump, gain: p.jump, energy: p.total, stat: p.stat, boosts: p.candyH + p.edvdH + p.otherH, ecstasy: !!st.ecstasy,
+          xan: p.xan, cd: Number(st.cd) || 0, gym: p.gym && p.gym.name } : null;
+      },
+    };
     return {
       id: "jump", name: "Happy jump", icon: "📈", desc: "Plan a happy jump: energy, candy and other happy, and the stat gain it buys",
       open() {
@@ -4198,7 +4208,7 @@
   // =====================================================================
   HUB.add((function () {
     const H = HUB;
-    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true, cur: { happy: "", rent: "", upkeep: "", days: "", air: "" }, staff: {} };
+    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true, cur: { happy: "", rent: "", upkeep: "", days: "", air: "" }, staff: {}, jumpOn: false, jumpDays: "" };
     // Staff a tenant can hire (paid daily by whoever lives there), from the Torn wiki: [level, happy, $ per day].
     // Maid and Pilot prices checked in game Nov 29. The wiki's Doctor and Pilot happy values are less certain.
     const STAFF = [
@@ -4316,6 +4326,26 @@
       r.ok = !!(r.happy && r.daily != null);
       return r;
     }
+    let loadingJump = false;
+    function jumpCard(jReady, j0, cj, jDays, rows, jumpAt, daily, cur) {
+      if (!st.jumpOn) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" class="pri" data-a="jumpOn">Use my happy jump</button></div>
+        <p class="msg">See each island under your Happy jump settings: Ecstasy doubles everything, so 500 more base happy is 1,000 more on the jump.</p></div>`;
+      if (!H.share.jump) return `<div class="card"><b>Happy jump</b><p class="msg">Switch the Happy jump tool on in the menu first.</p></div>`;
+      if (!jReady) return `<div class="card"><b>Happy jump</b><p class="msg">Loading your Happy jump settings…</p></div>`;
+      if (!j0) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" data-a="jumpOn">Off</button></div><p class="msg">Open Happy jump and pick a gym first.</p></div>`;
+      const [sh, sc] = staffSum();
+      // Best value: cheapest per extra stat point over your lease if it's known, else cheapest per jump happy.
+      let best = null;
+      rows.forEach(r => { const j = jumpAt(r.happy); if (!j) return;
+        const v = cj ? ((daily(r) - cur.daily) * jDays) / (j.gain - cj.gain) : (daily(r) + sc) / j.hap;
+        if (cj && !(j.gain > cj.gain)) return;
+        if (!best || v < best.v) best = { r, j, v }; });
+      return `<div class="card" style="border-color:var(--ac)"><div class="r1"><b>Happy jump</b><button type="button" data-a="jumpOn">Off</button></div>
+        <p class="msg">Each island's happy${sh ? ` plus your staff's ${H.fmt(sh)}` : ""} becomes the base, then your jump adds <b>${H.fmt(j0.boosts)}</b> happy${j0.ecstasy ? " and Ecstasy <b>doubles</b> it all" : ""}. ${H.fmt(j0.energy)} energy in ${H.esc(j0.gym || "your gym")} on ${H.esc(j0.stat)}.${j0.ecstasy ? " So 500 more base happy is 1,000 more on the jump." : " Ecstasy is off in Happy jump, so base happy isn't doubled."}</p>
+        ${cj ? `<p class="msg">Your lease: <b>${H.fmt(cj.hap)}</b> jump happy → <b>+${H.fmt(cj.gain)}</b> ${H.esc(cj.stat)} a jump.</p>` : `<p class="msg">Fill in Your lease below to see the gain over it.</p>`}
+        <div class="fg"><label for="tah-jd">Jump every (days)<span class="h">Spreads the lease's daily cost over each jump</span></label><input id="tah-jd" class="n" type="number" min="0.5" step="0.5" inputmode="decimal" data-f="jumpDays" value="${H.esc(st.jumpDays)}" placeholder="${jDays}"></div>
+        ${best ? `<p class="msg" style="color:var(--ink)">Best value: the <b>${H.fmt(best.r.happy)}</b> happy island at <b>${H.money(daily(best.r))}</b>/day, ${cj ? `<b>+${H.fmt(best.j.gain - cj.gain)}</b> a jump over yours, ${best.v > 0 ? `<b>${H.money(best.v)}</b> per extra stat point` : "for less than your lease costs"}` : `<b>${H.money(best.v)}</b> per jump happy a day`}.</p>` : cj ? `<p class="msg">No island listed beats your jump gain.</p>` : ""}</div>`;
+    }
     let staffOpen = null;
     function staffCard() {
       const [sh, sc] = staffSum(), L = ladder();
@@ -4350,6 +4380,13 @@
     function render() {
       if (!data) return busy ? `<p class="msg">Loading the rental market…</p>` : `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}<p class="msg">Tap Refresh to load Private Islands for rent.</p>`;
       const av = airValue(), cur = current();
+      // Your happy jump on each island: same energy, candy, eDVDs and Ecstasy, with the island's happy (plus your staff) as the base.
+      const J = st.jumpOn && H.share.jump, jReady = J && J.ready();
+      if (J && !jReady && !loadingJump) { loadingJump = true; J.load().then(() => { loadingJump = false; H.rerender("isle"); }, () => { loadingJump = false; }); }
+      const [jsh] = staffSum(), jc = new Map();
+      const jumpAt = h => { if (!jReady) return null; if (!jc.has(h)) jc.set(h, J.at(h + jsh)); return jc.get(h); };
+      const cj = cur.ok ? jumpAt(cur.happy) : null, j0 = jumpAt(0);
+      const jDays = Number(st.jumpDays) > 0 ? Number(st.jumpDays) : j0 ? Math.max(1, Math.ceil(j0.xan * j0.cd / 24 * 2) / 2) : 1;
       const daily = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : (data.baseUpkeep || 0));
       let rows = data.list.filter(r => r.perDay != null && r.happy);
       const total = rows.length;
@@ -4359,7 +4396,9 @@
       if (Number(st.maxDay) > 0) rows = rows.filter(r => daily(r) <= Number(st.maxDay));
       const top = Math.max(0, ...rows.map(r => r.happy));
       const per = r => daily(r) / r.happy;
-      rows.sort(st.sort === "day" ? (a, b) => daily(a) - daily(b) : st.sort === "per" ? (a, b) => per(a) - per(b) : (a, b) => b.happy - a.happy || daily(a) - daily(b));
+      const jper = r => { const j = jumpAt(r.happy); return j && j.hap ? (daily(r) + staffSum()[1]) / j.hap : Infinity; };
+      const sort = st.sort === "jump" && !jReady ? "per" : st.sort;
+      rows.sort(sort === "day" ? (a, b) => daily(a) - daily(b) : sort === "per" ? (a, b) => per(a) - per(b) : sort === "jump" ? (a, b) => jper(a) - jper(b) : (a, b) => b.happy - a.happy || daily(a) - daily(b));
       const unknownAir = rows.some(r => r.air == null);
       const upNote = rows.some(r => r.upkeep == null);
       const market = `https://www.torn.com/properties.php?step=rentalmarket#/property=${data.pid}`;
@@ -4376,11 +4415,20 @@
           vs = `<p class="msg">vs yours: <b>${sg(dh, H.fmt)}</b> happy, <b>${sg(dc, H.money)}</b>/day${both ? ` <span class="chip" style="color:var(--ok)">better on both</span>`
             : dh > 0 && dc > 0 ? ` · <b>${H.money(dc / dh)}</b> a day per extra happy` : dh <= 0 && dc >= 0 ? ` <span class="chip" style="color:var(--bad)">worse on both</span>` : ""}</p>`;
         }
+        const j = jumpAt(r.happy);
+        let jl = "";
+        if (j) {
+          jl = `<div class="chips"><span class="chip" style="color:var(--ac)">Jump <b>${H.fmt(j.hap)}</b> happy → <b>+${H.fmt(j.gain)}</b> ${H.esc(j.stat)}</span><span class="chip"><b>${H.money((d + sc) / j.hap)}</b> per jump happy/day</span></div>`;
+          if (cj) {
+            const dg = j.gain - cj.gain, dcost = (d - cur.daily) * jDays;
+            jl += `<p class="msg">Jump vs yours: <b>${dg >= 0 ? "+" : "−"}${H.fmt(Math.abs(dg))}</b> ${H.esc(j.stat)} a jump (${j.hap >= cj.hap ? "+" : "−"}${H.fmt(Math.abs(j.hap - cj.hap))} jump happy)${dg > 0 && dcost > 0 ? ` · <b>${H.money(dcost / dg)}</b> per extra stat point, jumping every ${jDays} day${jDays === 1 ? "" : "s"}` : dg >= 0 && dcost <= 0 ? ` <span class="chip" style="color:var(--ok)">more gain for less</span>` : ""}</p>`;
+          }
+        }
         return `<div class="card"><div class="r1"><span class="nm">${H.fmt(r.happy)} happy${r.happy >= top * 0.99 ? ` <span class="chip" style="color:var(--ok)">top happy</span>` : ""}</span><span class="v">${H.money(d)}/day</span></div>
           <div class="chips"><span class="chip">Rent <b>${H.money(r.perDay)}</b>/day</span><span class="chip">Upkeep <b>${r.upkeep != null ? H.money(r.upkeep) : "~" + H.money(data.baseUpkeep || 0)}</b>/day</span>
             <span class="chip"><b>${H.money(d / r.happy)}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
             <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span>${withStaff}</div>
-          ${vs}
+          ${vs}${jl}
           ${av && !(cur.ok && cur.air) ? `<p class="msg">${net >= 0 ? `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, so it pays for itself with <b style="color:var(--ok)">${H.money(net)}</b>/day to spare.` : `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, <b style="color:var(--bad)">${H.money(-net)}</b>/day short of the cost; the rest is for the happy.`}</p>` : ""}
           ${other.length ? `<details><summary class="msg">${other.length} other upgrade${other.length === 1 ? "" : "s"}${r.staff.length ? ` · ${r.staff.length} staff` : ""}</summary><p class="msg">${H.esc(other.concat(r.staff).join(", "))}</p></details>` : ""}</div>`;
       };
@@ -4391,10 +4439,11 @@
           <div class="fg"><label for="tah-ih">Hours a day you fly<span class="h">${av ? `+${H.money(av.gross)} a day at this many hours, ${H.money(av.perDay)} after the $30k/day Pilot an airstrip needs` : "Used to turn $/hr into $/day"}</span></label><input id="tah-ih" class="n" type="number" min="0" max="24" inputmode="decimal" data-f="hours" value="${H.esc(st.hours)}"></div></div>
         <div class="card"><div class="r1"><b>Private Islands for rent</b><a href="${market}" style="color:var(--ac)">Rental market ›</a></div>
           <p class="msg">${withAir} of ${total} listed ${st.air ? "have an airstrip" : "shown"}${rows.length !== withAir ? `, ${rows.length} after your filters` : ""} · checked ${H.dur((Date.now() - data.ts) / 1000)} ago</p>
-          ${H.seg("sort", st.sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]])}
+          ${H.seg("sort", sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]].concat(jReady ? [["jump", "$ per jump happy"]] : []))}
           <div class="fg"><label for="tah-ia">Airstrip only</label><input id="tah-ia" type="checkbox" data-f="air"${st.air ? " checked" : ""}>
             <label for="tah-id">Lease at least<span class="h">Days</span></label><input id="tah-id" class="n" type="number" min="0" inputmode="numeric" data-f="minDays" value="${H.esc(st.minDays)}" placeholder="any">
             <label for="tah-im">Most per day<span class="h">Rent + upkeep</span></label><input id="tah-im" class="n" type="number" min="0" inputmode="numeric" data-f="maxDay" value="${H.esc(st.maxDay)}" placeholder="any"></div></div>
+        ${jumpCard(jReady, j0, cj, jDays, rows, jumpAt, daily, cur)}
         ${staffCard()}
         ${curCard(cur)}
         ${rows.length ? rows.slice(0, 40).map(card).join("") : `<p class="msg">No islands match. Try fewer filters.</p>`}
@@ -4410,6 +4459,7 @@
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); }
             if (act === "curEdit") curOpen = !el.closest("details").open;
             if (act === "staffEdit") staffOpen = !el.closest("details").open;
+            if (act === "jumpOn") { st.jumpOn = !st.jumpOn; if (st.jumpOn && st.sort === "per") st.sort = "jump"; save(); H.rerender("isle"); }
           },
           onChange(f, el) {
             if (f.startsWith("cur.")) st.cur[f.slice(4)] = el.value.trim();
@@ -4573,7 +4623,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.35.0";
+  const GM_VERSION = "1.36.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
