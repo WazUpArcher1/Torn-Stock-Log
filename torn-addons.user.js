@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.32.0
-// @description  Torn tools in one: merit tracker, travel planner and happy jump coach. One button, one shared API budget.
+// @version      1.33.0
+// @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @match        https://www.torn.com/*
@@ -3917,6 +3917,18 @@
         HUB.share.travel = {
           summary() { try { if (!yata || !items) return null; const s = setup(), p = plan(s); return { total: p.total, trips: p.steps.length, end: p.end, first: p.steps[0] ? COUNTRIES[p.steps[0].code].name : null, mode: cfg.mode }; } catch (e) { return null; } },
           refresh: () => refresh(false),
+          // Best trip's profit per hour if you flew with this method (capacity and flight time change, nothing else).
+          rateFor(method) {
+            try {
+              if (!yata || !items || !METHODS[method]) return null;
+              const s0 = setup(), p = (me && me.perks) || (meLast && meLast.perks);
+              const s = Object.assign({}, s0, { method, mult: METHODS[method].mult * (s0.book ? BOOK_MULT : 1) });
+              if (!(cfg.capOverride !== "" && Number(cfg.capOverride) > 0)) { s.general = METHODS[method].base + (p ? p.bonus : 0); if (cfg.tourism) s.general *= 2; }
+              const t = anyStock(() => trips(s)).find(x => valHour(x) > 0);
+              return t ? { perHour: valHour(t), name: COUNTRIES[t.code].name, flag: COUNTRIES[t.code].flag, mins: t.mins } : null;
+            } catch (e) { return null; }
+          },
+          method() { try { return setup().method; } catch (e) { return null; } },
         };
       })();
     },
@@ -4113,6 +4125,126 @@
     };
   })());
 
+  // =====================================================================
+  // Island lease finder: Private Islands for rent that have an airstrip, with cost per day, cost per happy,
+  // and what the airstrip is worth to your travel. Reads the rental market from the Torn API; you lease yourself.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB;
+    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true };
+    const st = Object.assign({}, DEF, H.LS.get("tah_isle", {}));
+    const save = () => H.LS.set("tah_isle", st);
+    let data = H.LS.get("tah_isle_data", null), err = "", busy = false;
+    const num = (...vs) => { for (const v of vs) { if (v == null || v === "") continue; const n = Number(String(v).replace(/[$,]/g, "")); if (isFinite(n)) return n; } return null; };
+    const names = a => (Array.isArray(a) ? a : a && typeof a === "object" ? Object.values(a) : []).map(m => typeof m === "string" ? m : (m && (m.name || m.title || m.type)) || "").filter(Boolean);
+    // The rental listings, wherever they sit in the response.
+    function listOf(d) {
+      const r = d && (d.rentals || d.properties || d.listings);
+      if (r && Array.isArray(r.listings)) return r.listings;
+      if (Array.isArray(r)) return r;
+      if (r && typeof r === "object") { const a = Object.values(r).find(Array.isArray); if (a) return a; }
+      return [];
+    }
+    function norm(x) {
+      const p = x.property || {};
+      const days = num(x.rental_period, x.period, x.days, x.rental_days, x.lease_days);
+      const cost = num(x.cost, x.total_cost, x.price);
+      let perDay = num(x.cost_per_day, x.costPerDay, x.daily_cost);
+      if (perDay == null && cost != null && days) perDay = cost / days;
+      const mods = names(x.modifications || x.upgrades || p.modifications || p.upgrades);
+      const staff = names(x.staff || p.staff);
+      const all = mods.concat(staff);
+      return { days, cost, perDay, happy: num(x.happy, x.happiness, p.happy), upkeep: num(x.upkeep, p.upkeep), mods, staff,
+        air: all.some(m => /airstrip/i.test(m)) ? true : all.length ? false : null, market: num(x.market_price, p.market_price) };
+    }
+    async function load() {
+      busy = true; err = ""; H.rerender("isle");
+      try {
+        // Which property type is the Private Island, and its base upkeep (weekly).
+        let pt = H.LS.get("tah_ptypes", null);
+        if (!pt || Date.now() - pt.ts > 7 * 864e5) {
+          const d = await H.api("torn/?selections=properties", "low", "IslandLease");
+          pt = { ts: Date.now(), list: Object.entries(d.properties || {}).map(([id, v]) => ({ id: Number(v.id || id), name: v.name || v.title, upkeep: num(v.upkeep), happy: num(v.happy) })) };
+          H.LS.set("tah_ptypes", pt);
+        }
+        const pi = pt.list.find(x => /private island/i.test(x.name || ""));
+        if (!pi) throw new Error("Couldn't find the Private Island in Torn's property list.");
+        const raw = [];
+        let first = null;
+        for (let off = 0; off < 500; off += 100) {
+          const d = await H.api(`v2/market/${pi.id}/rentals?limit=100&offset=${off}`, "normal", "IslandLease");
+          if (!first) first = d;
+          const L = listOf(d); raw.push(...L);
+          if (L.length < 100) break;
+        }
+        data = { ts: Date.now(), pid: pi.id, baseUpkeep: pi.upkeep, list: raw.map(norm), sample: raw[0] || null, keys: first ? Object.keys(first) : [] };
+        H.LS.set("tah_isle_data", data);
+      } catch (e) { err = e.message; }
+      busy = false; H.rerender("isle");
+    }
+    const hm = m => m >= 60 ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, "0")}m` : `${Math.round(m)}m`;
+    // What an airstrip adds to your trips: the travel planner's best trip per hour, standard vs airstrip.
+    function airValue() {
+      const t = H.share.travel; if (!t || !t.rateFor) return null;
+      const a = t.rateFor("standard"), b = t.rateFor("airstrip");
+      if (!a || !b) return null;
+      const perHour = b.perHour - a.perHour;
+      return { a, b, perHour, perDay: perHour * (Number(st.hours) || 0) };
+    }
+    function render() {
+      if (!data) return busy ? `<p class="msg">Loading the rental market…</p>` : `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}<p class="msg">Tap Refresh to load Private Islands for rent.</p>`;
+      const av = airValue();
+      const daily = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : (data.baseUpkeep || 0));
+      let rows = data.list.filter(r => r.perDay != null && r.happy);
+      const total = rows.length;
+      if (st.air) rows = rows.filter(r => r.air !== false);
+      const withAir = rows.length;
+      if (Number(st.minDays) > 0) rows = rows.filter(r => r.days == null || r.days >= Number(st.minDays));
+      if (Number(st.maxDay) > 0) rows = rows.filter(r => daily(r) <= Number(st.maxDay));
+      const top = Math.max(0, ...rows.map(r => r.happy));
+      const per = r => daily(r) / r.happy;
+      rows.sort(st.sort === "day" ? (a, b) => daily(a) - daily(b) : st.sort === "per" ? (a, b) => per(a) - per(b) : (a, b) => b.happy - a.happy || daily(a) - daily(b));
+      const unknownAir = rows.some(r => r.air == null);
+      const upNote = rows.some(r => r.upkeep == null);
+      const market = `https://www.torn.com/properties.php?step=rentalmarket#/property=${data.pid}`;
+      const card = r => {
+        const d = daily(r), net = av ? av.perDay - d : null;
+        const other = r.mods.filter(m => !/airstrip/i.test(m));
+        return `<div class="card"><div class="r1"><span class="nm">${H.fmt(r.happy)} happy${r.happy >= top * 0.99 ? ` <span class="chip" style="color:var(--ok)">top happy</span>` : ""}</span><span class="v">${H.money(d)}/day</span></div>
+          <div class="chips"><span class="chip">Rent <b>${H.money(r.perDay)}</b>/day</span><span class="chip">Upkeep <b>${r.upkeep != null ? H.money(r.upkeep) : "~" + H.money(data.baseUpkeep || 0)}</b>/day</span>
+            <span class="chip"><b>${H.money(d / r.happy)}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
+            <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span></div>
+          ${av ? `<p class="msg">${net >= 0 ? `Airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, so it pays for itself with <b style="color:var(--ok)">${H.money(net)}</b>/day to spare.` : `Airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, <b style="color:var(--bad)">${H.money(-net)}</b>/day short of the cost; the rest is for the happy.`}</p>` : ""}
+          ${other.length ? `<details><summary class="msg">${other.length} other upgrade${other.length === 1 ? "" : "s"}${r.staff.length ? ` · ${r.staff.length} staff` : ""}</summary><p class="msg">${H.esc(other.concat(r.staff).join(", "))}</p></details>` : ""}</div>`;
+      };
+      return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
+        <div class="card"><div class="r1"><b>Airstrip value</b>${av ? `<span class="v">+${H.money(av.perHour)}/hr</span>` : ""}</div>
+          ${av ? `<p class="msg">Your best trip now: ${av.a.flag} ${H.esc(av.a.name)} at <b>${H.money(av.a.perHour)}</b>/hr on a standard ticket; with an airstrip, ${av.b.flag} ${H.esc(av.b.name)} at <b>${H.money(av.b.perHour)}</b>/hr (30% shorter flights, 15 items instead of 10 before your other perks).</p>`
+            : `<p class="msg">Open the Travel planner once so this can compare your trips with and without an airstrip.</p>`}
+          <div class="fg"><label for="tah-ih">Hours a day you fly<span class="h">${av ? `+${H.money(av.perDay)} a day at this many hours` : "Used to turn $/hr into $/day"}</span></label><input id="tah-ih" class="n" type="number" min="0" max="24" inputmode="decimal" data-f="hours" value="${H.esc(st.hours)}"></div></div>
+        <div class="card"><div class="r1"><b>Private Islands for rent</b><a href="${market}" style="color:var(--ac)">Rental market ›</a></div>
+          <p class="msg">${withAir} of ${total} listed ${st.air ? "have an airstrip" : "shown"}${rows.length !== withAir ? `, ${rows.length} after your filters` : ""} · checked ${H.dur((Date.now() - data.ts) / 1000)} ago</p>
+          ${H.seg("sort", st.sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]])}
+          <div class="fg"><label for="tah-ia">Airstrip only</label><input id="tah-ia" type="checkbox" data-f="air"${st.air ? " checked" : ""}>
+            <label for="tah-id">Lease at least<span class="h">Days</span></label><input id="tah-id" class="n" type="number" min="0" inputmode="numeric" data-f="minDays" value="${H.esc(st.minDays)}" placeholder="any">
+            <label for="tah-im">Most per day<span class="h">Rent + upkeep</span></label><input id="tah-im" class="n" type="number" min="0" inputmode="numeric" data-f="maxDay" value="${H.esc(st.maxDay)}" placeholder="any"></div></div>
+        ${rows.length ? rows.slice(0, 40).map(card).join("") : `<p class="msg">No islands match. Try fewer filters.</p>`}
+        ${unknownAir ? `<p class="msg">"Airstrip ?" = Torn's data didn't list this island's upgrades; check it on the rental market.</p>` : ""}
+        <p class="msg">Cost per day is rent plus upkeep, which the tenant pays${upNote ? ` (~ = the island's base upkeep; staff can add more)` : ""}. Find a lease on the rental market by its happy and price; nothing here leases for you.</p>
+        <details><summary class="msg">Data check</summary><p class="msg">Response keys: ${H.esc(data.keys.join(", "))}</p><pre style="white-space:pre-wrap;font-size:11px;color:var(--mu)">${H.esc(JSON.stringify(data.sample, null, 1) || "no listings")}</pre></details>`;
+    }
+    return {
+      id: "isle", name: "Island lease", icon: "🏝️", desc: "Private Islands for rent with an airstrip: cost per day and per happy",
+      open() {
+        H.panel({ id: "isle", title: "Island <b>Lease</b>", render, refresh: load,
+          onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); } },
+          onChange(f, el) { st[f] = el.type === "checkbox" ? el.checked : el.value.trim(); save(); H.rerender("isle"); } });
+        if (!data || Date.now() - data.ts > 15 * 60e3) load();
+      },
+      status() { return data ? `${data.list.filter(r => r.air).length} with an airstrip listed · checked ${H.dur((Date.now() - data.ts) / 1000)} ago` : "Private Islands for rent with an airstrip"; },
+    };
+  })());
+
   // ---------- Menu ----------
   const css = `
   #tah-btn{position:fixed;right:calc(12px + env(safe-area-inset-right,0px));bottom:calc(112px + env(safe-area-inset-bottom,0px));z-index:999990;
@@ -4263,7 +4395,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.32.0";
+  const GM_VERSION = "1.33.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
