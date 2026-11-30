@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.36.0
+// @version      1.37.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4218,7 +4218,6 @@
       { k: "doctor", name: "Doctor", lv: [["", 25, 25000]], note: "needed for the Medical Facility's extra health regen" },
       { k: "pilot", name: "Pilot", lv: [["", 50, 30000]], note: "needed to fly from an airstrip" },
     ];
-    const PILOT = 30000;
     const st = Object.assign({}, DEF, H.LS.get("tah_isle", {}));
     st.cur = Object.assign({}, DEF.cur, st.cur);
     st.staff = Object.assign({}, st.staff);
@@ -4308,15 +4307,6 @@
       busy = false; H.rerender("isle");
     }
     const hm = m => m >= 60 ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, "0")}m` : `${Math.round(m)}m`;
-    // What an airstrip adds to your trips: the travel planner's best trip per hour, standard vs airstrip.
-    function airValue() {
-      const t = H.share.travel; if (!t || !t.rateFor) return null;
-      const a = t.rateFor("standard"), b = t.rateFor("airstrip");
-      if (!a || !b) return null;
-      const perHour = b.perHour - a.perHour;
-      const gross = perHour * (Number(st.hours) || 0);
-      return { a, b, perHour, gross, perDay: gross - PILOT };
-    }
     // Your lease for comparing: what you typed wins, otherwise what Torn reported.
     function current() {
       const m = (data && data.mine) || {}, c = st.cur, pick = (k, v) => c[k] !== "" && c[k] != null ? Number(c[k]) : v;
@@ -4379,7 +4369,7 @@
     }
     function render() {
       if (!data) return busy ? `<p class="msg">Loading the rental market…</p>` : `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}<p class="msg">Tap Refresh to load Private Islands for rent.</p>`;
-      const av = airValue(), cur = current();
+      const cur = current();
       // Your happy jump on each island: same energy, candy, eDVDs and Ecstasy, with the island's happy (plus your staff) as the base.
       const J = st.jumpOn && H.share.jump, jReady = J && J.ready();
       if (J && !jReady && !loadingJump) { loadingJump = true; J.load().then(() => { loadingJump = false; H.rerender("isle"); }, () => { loadingJump = false; }); }
@@ -4403,7 +4393,7 @@
       const upNote = rows.some(r => r.upkeep == null);
       const market = `https://www.torn.com/properties.php?step=rentalmarket#/property=${data.pid}`;
       const card = r => {
-        const d = daily(r), net = av ? av.perDay - d : null;
+        const d = daily(r);
         const other = r.mods.filter(m => !/airstrip/i.test(m));
         const [sh, sc] = staffSum();
         const withStaff = sh || sc ? `<span class="chip">With your staff <b>${H.fmt(r.happy + sh)}</b> happy · <b>${H.money(d + sc)}</b>/day</span>` : "";
@@ -4429,14 +4419,9 @@
             <span class="chip"><b>${H.money(d / r.happy)}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
             <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span>${withStaff}</div>
           ${vs}${jl}
-          ${av && !(cur.ok && cur.air) ? `<p class="msg">${net >= 0 ? `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, so it pays for itself with <b style="color:var(--ok)">${H.money(net)}</b>/day to spare.` : `After its Pilot, airstrip trips earn about <b>${H.money(av.perDay)}</b>/day, <b style="color:var(--bad)">${H.money(-net)}</b>/day short of the cost; the rest is for the happy.`}</p>` : ""}
           ${other.length ? `<details><summary class="msg">${other.length} other upgrade${other.length === 1 ? "" : "s"}${r.staff.length ? ` · ${r.staff.length} staff` : ""}</summary><p class="msg">${H.esc(other.concat(r.staff).join(", "))}</p></details>` : ""}</div>`;
       };
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
-        <div class="card"><div class="r1"><b>Airstrip value</b>${av ? `<span class="v">+${H.money(av.perHour)}/hr</span>` : ""}</div>
-          ${av ? `<p class="msg">Your best trip now: ${av.a.flag} ${H.esc(av.a.name)} at <b>${H.money(av.a.perHour)}</b>/hr on a standard ticket; with an airstrip, ${av.b.flag} ${H.esc(av.b.name)} at <b>${H.money(av.b.perHour)}</b>/hr (30% shorter flights, 15 items instead of 10 before your other perks).</p>`
-            : `<p class="msg">Open the Travel planner once so this can compare your trips with and without an airstrip.</p>`}
-          <div class="fg"><label for="tah-ih">Hours a day you fly<span class="h">${av ? `+${H.money(av.gross)} a day at this many hours, ${H.money(av.perDay)} after the $30k/day Pilot an airstrip needs` : "Used to turn $/hr into $/day"}</span></label><input id="tah-ih" class="n" type="number" min="0" max="24" inputmode="decimal" data-f="hours" value="${H.esc(st.hours)}"></div></div>
         <div class="card"><div class="r1"><b>Private Islands for rent</b><a href="${market}" style="color:var(--ac)">Rental market ›</a></div>
           <p class="msg">${withAir} of ${total} listed ${st.air ? "have an airstrip" : "shown"}${rows.length !== withAir ? `, ${rows.length} after your filters` : ""} · checked ${H.dur((Date.now() - data.ts) / 1000)} ago</p>
           ${H.seg("sort", sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]].concat(jReady ? [["jump", "$ per jump happy"]] : []))}
@@ -4623,7 +4608,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.36.0";
+  const GM_VERSION = "1.37.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
