@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.39.0
+// @version      1.41.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3980,12 +3980,13 @@
     const H = HUB;
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
-      insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
+      insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, insFeeE: "auto", insE1: 24, insEn1: 33, insWk: 26, insWkX: 0, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
     // weav3r's terms changed on Nov 30: the fee is 6, 10 or 12 Xanax and both payouts come in Xanax.
     if (!saved.insTab) { st.insTab = JSON.parse(JSON.stringify(DEF.insTab)); st.insFee = 6; }
+    if (saved.insV !== 3) { st.insFeeE = "auto"; st.insV = 3; } // 1.41.0: the Ecstasy cover size follows your jump unless you pick one
     const save = () => H.LS.set("tah_jump", st);
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
 
@@ -4063,39 +4064,69 @@
       return { stat, S, G, E, gym: g, mine: String(gid) === String(myGym), eNow, eMax, start, xan, drinkE, total, capped: start + 250 * xan + drinkE + (Number(st.eOther) || 0) > 1000,
         base, candyH, edvdH, otherH, hJump, perks, jump, plain, cost, costs, boost, drugCd: Number(cds.drug) || 0, boosterCd: Number(cds.booster) || 0, extra: jump - plain };
     }
-    // OD insurance (weav3r's "OD FULL": covers the Xanax stack and the Ecstasy for one jump, 3-day window).
+    // OD insurance from weav3r, priced for the jump set up above. Every plan pays in Xanax (at 90% of live item
+    // prices) and every size scales: 2× costs and pays twice as much. Plans as of Nov 30:
+    //   OD ENERGY  – one Xanax overdose within 2 h: each Xanax of fee pays 33. Bought before each Xanax you take.
+    //   OD ECSTASY – the Ecstasy only: each Xanax of fee pays 24 (a Feathery Hotel Coupon + 2 Erotic DVDs + 1 Ecstasy).
+    //   OD FULL    – the Xanax stack and the Ecstasy for one jump, 3 days: 6 Xanax pays 33 (Xanax OD) or 24 (Ecstasy OD).
+    //   OD WEEK    – every Xanax overdose for 7 days: 16 Xanax pays 26 per overdose.
     // Overdose odds per dose are community estimates (about 2–3% Xanax, 4–6% Ecstasy), cut by the faction
-    // 'Overdosing' upgrade (up to 30%) and halved in a 7* Nightclub. You only take the Ecstasy if no Xanax ODs.
+    // 'Overdosing' upgrade (up to 30%) and halved in a 7* Nightclub. A Xanax OD ends the jump: no more Xanax, no Ecstasy.
+    const ECS_SIZES = [1, 2, 3, 5, 10, 20];
     function cover(p) {
       const cut = (1 - Math.min(30, Number(st.odFac) || 0) / 100) * (st.odClub ? 0.5 : 1);
       const px = Math.min(1, (Number(st.odX) || 0) / 100 * cut), pe = Math.min(1, (Number(st.odE) || 0) / 100 * cut);
-      const pX = 1 - Math.pow(1 - px, p.xan), pE = st.ecstasy ? (1 - pX) * pe : 0;
-      // weav3r pays in Xanax: for each fee size (in Xanax), how many Xanax you get back if Xanax ODs and if Ecstasy ODs.
-      const xp = price("Xanax"), tab = st.insTab || {};
-      const at = n => { const t = tab[n] || {}, x = Number(t.x) || 0, e = Number(t.e) || 0, fee = n * xp, back = (pX * x + pE * e) * xp;
-        return { n, fee, back, ev: back - fee, x, e, known: x > 0 || e > 0 }; };
-      const fees = Object.keys(tab).map(Number).sort((a, b) => a - b);
-      const now = at(Number(st.insFee) || fees[0] || 6), known = fees.map(at).filter(r => r.known);
-      const best = known.sort((a, b) => b.ev - a.ev)[0] || now;
-      now.fees = fees; now.unknown = fees.filter(n => !at(n).known);
-      const hours = p.xan * (Number(st.cd) || 0);
-      return Object.assign(now, { px, pe, pX, pE, best, hours, odds: pX + pE });
+      const n = p.xan, pX = 1 - Math.pow(1 - px, n), reach = 1 - pX, pE = st.ecstasy ? reach * pe : 0;
+      const D = px > 0 ? pX / px : n; // Xanax you expect to take: a Xanax OD ends the stack
+      const xp = price("Xanax"), cost = k => (p.costs.find(c => c[0] === k) || [0, 0])[1];
+      // What an overdose wastes: a Xanax OD the energy stacked so far (at most the whole stack); an Ecstasy OD the happy built for it.
+      const lossX = cost("Xanax"), lossE = st.ecstasy ? cost("Candy") + cost("Erotic DVDs") + cost("Ecstasy") : 0;
+      const en = Number(st.insEn1) || 0, e1 = Number(st.insE1) || 0, t6 = (st.insTab || {})[6] || {}, fx = Number(t6.x) || 0, fe = Number(t6.e) || 0;
+      const wk = Number(st.insWk) || 0, wOther = Math.max(0, Number(st.insWkX) || 0), hours = n * (Number(st.cd) || 0);
+      // Ecstasy cover that fits the jump: the size whose payout is closest to the happy items at risk.
+      const fit = e1 && xp && lossE ? ECS_SIZES.reduce((a, b) => Math.abs(b * e1 * xp - lossE) < Math.abs(a * e1 * xp - lossE) ? b : a, 1) : 1;
+      const auto = st.insFeeE === "auto" || !ECS_SIZES.includes(Number(st.insFeeE)), m = auto ? fit : Number(st.insFeeE);
+      const pct = x => (Math.round(x * 1000) / 10) + "%";
+      // fee: Xanax you send at most; paid: Xanax you send on average; back: Xanax you get back on average.
+      const row = (id, name, fee, paid, back, pays, when) => ({ id, name, fee, ev: (back - paid) * xp, pays, when });
+      const rows = [];
+      if (n && en) rows.push(row("en", "Energy 1×", n, D, pX * en, `${en} Xanax if a Xanax ODs (${pct(pX)})`,
+        `Before each Xanax, send 1 Xanax with the message <b>OD ENERGY</b> (covers one overdose for 2 hours).`));
+      if (st.ecstasy && e1) rows.push(row("ecs", `Ecstasy ${m}×`, m, reach * m, pE * m * e1, `${m * e1} Xanax if the Ecstasy ODs (${pct(pE)})`,
+        `Right before the Ecstasy, send ${m} Xanax with the message <b>OD ECSTASY</b>.`));
+      if (rows.length === 2) rows.push({ id: "both", name: "Energy + Ecstasy", fee: rows[0].fee + rows[1].fee, ev: rows[0].ev + rows[1].ev, pays: "Both of the above", when: `${rows[0].when} ${rows[1].when}` });
+      if ((n || st.ecstasy) && (fx || fe)) rows.push(row("full", "Full 6×", 6, 6, pX * fx + pE * fe, `${fx} if a Xanax ODs, ${fe} if the Ecstasy does${hours > 72 ? `. Your stack takes about ${Math.round(hours)} h, over the 3 days` : ""}`,
+        `Before the first Xanax, send 6 Xanax with the message <b>OD FULL</b> (covers 3 days).`));
+      if (n && wk) rows.push(row("wk", "Week 16×", 16, 16, (pX + wOther * px) * wk, `${wk} Xanax per Xanax OD in 7 days (${pX + wOther * px < 1 ? pct(pX + wOther * px) + " chance of one" : (Math.round((pX + wOther * px) * 10) / 10) + " expected"})`,
+        `Send 16 Xanax with the message <b>OD WEEK</b> (covers every Xanax overdose for 7 days).`));
+      const best = rows.slice().sort((a, b) => b.ev - a.ev)[0] || null;
+      return { px, pe, pX, pE, n, xp, rows, best, lossX, lossE, fit, m, auto, e1, hours, odds: pX + pE };
     }
     function coverCard(p) {
-      const c = cover(p), pct = x => (Math.round(x * 1000) / 10) + "%";
-      const verdict = !p.xan && !st.ecstasy ? "Nothing to cover: no Xanax or Ecstasy in this jump." : !c.fee ? "Xanax price not loaded yet." :
-        c.ev >= 0 ? `<b style="color:var(--ok)">Worth it</b>: you'd get back ${H.money(c.back)} on average for a ${H.money(c.fee)} fee (+${H.money(c.ev)}).`
-        : `<b style="color:var(--bad)">Not worth it on average</b>: ${H.money(c.back)} back for a ${H.money(c.fee)} fee (${H.money(c.ev)}). Still worth it if losing ${H.money(p.cost)} would set you back badly.`;
-      return `<div class="card"><div class="r1"><b>OD insurance</b><span class="v">${pct(c.odds)} OD chance</span></div>
+      const c = cover(p), b = c.best;
+      const items = [Number(st.edvd) ? `${st.edvd} Erotic DVD${Number(st.edvd) > 1 ? "s" : ""}` : "", (p.costs.find(x => x[0] === "Candy") || [])[1] ? "candy" : "", st.ecstasy ? "the Ecstasy" : ""].filter(Boolean);
+      const list = items.length > 1 ? items.slice(0, -1).join(", ") + " and " + items[items.length - 1] : items.join("");
+      const risk = [c.n ? `A Xanax OD ends the jump and wastes the energy stacked so far (at most ${c.n} Xanax, ${H.money(c.lossX)}).` : "",
+        st.ecstasy ? `An Ecstasy OD wastes the happy you built: ${list} (${H.money(c.lossE)})${Number(st.hOther) ? "; the other happy you typed in isn't priced" : ""}.` : ""].filter(Boolean).join(" ");
+      const verdict = !c.n && !st.ecstasy ? "Nothing to cover: no Xanax or Ecstasy in this jump." : !c.xp ? "Xanax price not loaded yet." : !b ? "Type in what the plans pay below." :
+        b.ev >= 0 ? `<b style="color:var(--ok)">Best for this jump: ${b.name}</b>, +${H.money(b.ev)} on average.`
+        : `<b style="color:var(--bad)">No cover pays off on average at these odds.</b> Least costly: ${b.name} (${H.money(b.ev)} on average). Still worth it if losing ${H.money(c.lossX + c.lossE)} would set you back badly.`;
+      const tr = r => `<tr><td><b>${r.name}</b>${r === b ? ` <span style="color:var(--ok)">best</span>` : ""}<br><span class="msg">${H.fmt(r.fee)} Xanax (${H.money(r.fee * c.xp)})</span></td><td style="text-align:left">${r.pays}</td><td class="${r.ev >= 0 ? "pos" : "neg"}">${r.ev >= 0 ? "+" : ""}${H.money(r.ev)}</td></tr>`;
+      return `<div class="card"><div class="r1"><b>OD insurance</b><span class="v">${(Math.round(c.odds * 1000) / 10)}% OD chance</span></div>
         <p class="msg" style="color:var(--ink)">${verdict}</p>
-        ${c.fee && (p.xan || st.ecstasy) ? `<p class="msg">${c.best.ev < 0 ? "No fee size pays off on average at these odds." : c.best.n === c.n ? `Best fee: ${c.n} Xanax.` : `Best fee: <b>${c.best.n} Xanax</b> (${c.best.ev >= 0 ? "+" : ""}${H.money(c.best.ev)} on average).`}${c.unknown.length ? ` Type in what ${c.unknown.map(n => n + "×").join(" and ")} pay${c.unknown.length === 1 ? "s" : ""} below to compare.` : ""}</p>` : ""}
-        ${H.seg("insFee", String(c.n), c.fees.map(n => [String(n), n + "× fee"]))}
-        <div class="chips">${p.xan ? `<span class="chip">Xanax OD <b>${pct(c.pX)}</b> · pays <b>${H.fmt(c.x)}</b> Xanax (${H.money(c.x * (c.fee / c.n || 0))})</span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy OD <b>${pct(c.pE)}</b> · pays <b>${H.fmt(c.e)}</b> Xanax (${H.money(c.e * (c.fee / c.n || 0))})</span>` : ""}<span class="chip">Fee <b>${H.fmt(c.n)}</b> Xanax (${H.money(c.fee)})</span></div>
-        <p class="msg">Send the fee with the message <b>OD FULL</b>: weav3r says a blank message means no cover.</p>
-        ${c.hours > 72 ? `<p class="msg err">Your Xanax stack takes about ${Math.round(c.hours)} h, longer than the 3-day cover.</p>` : ""}
+        ${b && c.xp ? `<p class="msg">${b.when} A blank message means no cover.</p>` : ""}
+        ${c.rows.length && c.xp ? `<div style="overflow-x:auto"><table><thead><tr><th>Cover</th><th style="text-align:left">Pays</th><th>Average</th></tr></thead><tbody>${c.rows.map(tr).join("")}</tbody></table></div>` : ""}
+        ${risk ? `<p class="msg">${risk}</p>` : ""}
+        ${st.ecstasy && c.e1 ? `<p class="msg" style="margin-top:6px">Ecstasy cover size${c.lossE && c.xp ? `: ✓ fits your jump (${c.fit}× pays ${H.money(c.fit * c.e1 * c.xp)} against ${H.money(c.lossE)} at risk)${c.m > c.fit ? `. ${c.m}× pays more than you'd lose: same odds, bigger stakes` : ""}` : ""}</p>
+        ${H.seg("insFeeE", c.auto || c.m === c.fit ? "auto" : String(c.m), ECS_SIZES.map(k => [k === c.fit ? "auto" : String(k), k === c.fit ? `${k}× ✓` : `${k}×`]))}` : ""}
+        <p class="msg">Average = what you'd get back on average minus the fee, at the odds below. Each plan's sizes scale: 2× costs and pays twice as much.</p>
         <details><summary>Cover terms and odds</summary><div class="fg">
-          <label for="tah-ix">Xanax OD pays at ${H.esc(c.n)}× fee<span class="h">Xanax sent (weav3r Nov 30: 33 at 6×)</span></label><input id="tah-ix" class="n" type="number" min="0" inputmode="numeric" data-f="ins.${c.n}.x" value="${H.esc((st.insTab[c.n] || {}).x)}" placeholder="?">
-          <label for="tah-ie">Ecstasy OD pays at ${H.esc(c.n)}× fee<span class="h">Xanax sent (weav3r Nov 30: 24 at 6×)</span></label><input id="tah-ie" class="n" type="number" min="0" inputmode="numeric" data-f="ins.${c.n}.e" value="${H.esc((st.insTab[c.n] || {}).e)}" placeholder="?">
+          <label for="tah-in">Energy: pays per Xanax of fee<span class="h">weav3r Nov 30: 33</span></label><input id="tah-in" class="n" type="number" min="0" inputmode="numeric" data-f="insEn1" value="${H.esc(st.insEn1)}" placeholder="?">
+          <label for="tah-i1">Ecstasy: pays per Xanax of fee<span class="h">weav3r Nov 30: 24 (90% of a Feathery Hotel Coupon + 2 Erotic DVDs + 1 Ecstasy, priced live)</span></label><input id="tah-i1" class="n" type="number" min="0" inputmode="numeric" data-f="insE1" value="${H.esc(st.insE1)}" placeholder="?">
+          <label for="tah-ix">Full 6×: Xanax OD pays<span class="h">weav3r Nov 30: 33</span></label><input id="tah-ix" class="n" type="number" min="0" inputmode="numeric" data-f="ins.6.x" value="${H.esc((st.insTab[6] || {}).x)}" placeholder="?">
+          <label for="tah-ie">Full 6×: Ecstasy OD pays<span class="h">weav3r Nov 30: 24</span></label><input id="tah-ie" class="n" type="number" min="0" inputmode="numeric" data-f="ins.6.e" value="${H.esc((st.insTab[6] || {}).e)}" placeholder="?">
+          <label for="tah-iw">Week 16×: pays per Xanax OD<span class="h">weav3r Nov 30: 26 (1.67 Feathery Hotel Coupons)</span></label><input id="tah-iw" class="n" type="number" min="0" inputmode="numeric" data-f="insWk" value="${H.esc(st.insWk)}" placeholder="?">
+          <label for="tah-iwx">Other Xanax this week<span class="h">Besides this jump; only the Week plan covers them</span></label><input id="tah-iwx" class="n" type="number" min="0" inputmode="numeric" data-f="insWkX" value="${H.esc(st.insWkX)}">
           <label for="tah-ox">Xanax OD % per dose<span class="h">Community estimate 2–3%</span></label><input id="tah-ox" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odX" value="${H.esc(st.odX)}">
           <label for="tah-oe">Ecstasy OD %<span class="h">Community estimate 4–6%</span></label><input id="tah-oe" class="n" type="number" min="0" step="0.1" inputmode="decimal" data-f="odE" value="${H.esc(st.odE)}">
           <label for="tah-of">Faction OD cut %<span class="h">'Overdosing' upgrade, 0–30</span></label><input id="tah-of" class="n" type="number" min="0" max="30" inputmode="numeric" data-f="odFac" value="${H.esc(st.odFac)}">
@@ -4650,7 +4681,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.39.0";
+  const GM_VERSION = "1.41.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
