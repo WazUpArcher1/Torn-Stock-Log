@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.41.0
+// @version      1.43.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3980,7 +3980,8 @@
     const H = HUB;
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
-      insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, insFeeE: "auto", insE1: 24, insEn1: 33, insWk: 26, insWkX: 0, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24 };
+      insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, ins: "", insFeeE: "auto", insE1: 24, insEn1: 33, insWk: 26, insWkX: 0, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24,
+      build: "baldr", main: "dexterity", gymHi: "", gymPct: "", gymXan: 0 };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
@@ -3989,6 +3990,29 @@
     if (saved.insV !== 3) { st.insFeeE = "auto"; st.insV = 3; } // 1.41.0: the Ecstasy cover size follows your jump unless you pick one
     const save = () => H.LS.set("tah_jump", st);
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
+
+    // #120 Progress to the next gym: Torn shows it only on its gym page (the API has no figure), so read it there and keep it.
+    // Untested on the real page: looks for a progress bar, then a "N% … gym/unlock" line, inside the gym's own area only.
+    function readGymProgress() {
+      const root = document.querySelector("#gymroot") || document.querySelector("[class*='gymContent'], [class*='gym___']") || document.querySelector(".content-wrapper");
+      if (!root) return null;
+      for (const el of root.querySelectorAll("[role=progressbar][aria-valuenow]")) {
+        const v = Number(el.getAttribute("aria-valuenow")), mx = Number(el.getAttribute("aria-valuemax")) || 100;
+        if (v >= 0 && mx > 0 && v <= mx) return { pct: v / mx * 100, src: "progress bar" };
+      }
+      const t = root.innerText || "";
+      const m = t.match(/(\d{1,3}(?:\.\d+)?)\s*%\s*(?:of the way|progress|complete|to (?:the |your )?next|towards?)/i) || t.match(/(?:progress|next gym|unlock)[^%\n]{0,40}?(\d{1,3}(?:\.\d+)?)\s*%/i);
+      if (m && Number(m[1]) <= 100) return { pct: Number(m[1]), src: "text: " + m[0].slice(0, 60) };
+      for (const el of root.querySelectorAll("[class*='progress' i][style*='width'], [class*='progress' i] [style*='width']")) {
+        const w = String(el.style.width || "").match(/([\d.]+)%/); if (w && Number(w[1]) <= 100) return { pct: Number(w[1]), src: "bar width" };
+      }
+      return null;
+    }
+    if (/^\/gym\.php/.test(location.pathname)) {
+      let n = 0;
+      const look = () => { const r = readGymProgress(), old = H.LS.get("tah_gymprog", null); if (r && (!old || old.pct !== r.pct || Date.now() - old.ts > 36e5)) H.LS.set("tah_gymprog", Object.assign(r, { ts: Date.now() })); if (++n < 120) setTimeout(look, 5000); };
+      setTimeout(look, 1500);
+    }
 
     // Candy and energy drinks from Torn's item list, with the happy/energy and booster cooldown read from each item's effect text.
     const num = s => Number(String(s).replace(/,/g, ""));
@@ -4061,8 +4085,12 @@
       const cost = costs.reduce((t, c) => t + c[1], 0);
       const boost = sumOf(cat && cat.candy, st.candy, x => x.boost || 0) + sumOf(cat && cat.drinks, st.drinks, x => x.boost || 0);
       const cds = me.cooldowns || {};
-      return { stat, S, G, E, gym: g, mine: String(gid) === String(myGym), eNow, eMax, start, xan, drinkE, total, capped: start + 250 * xan + drinkE + (Number(st.eOther) || 0) > 1000,
+      const o = { stat, S, G, E, gym: g, mine: String(gid) === String(myGym), eNow, eMax, start, xan, drinkE, total, capped: start + 250 * xan + drinkE + (Number(st.eOther) || 0) > 1000,
         base, candyH, edvdH, otherH, hJump, perks, jump, plain, cost, costs, boost, drugCd: Number(cds.drug) || 0, boosterCd: Number(cds.booster) || 0, extra: jump - plain };
+      // The OD insurance you picked: its fee (the most Xanax you'd send for it) is part of what the jump costs.
+      const c = cover(o); o.cover = c; o.ins = st.ins ? c.rows.find(r => r.id === st.ins) || null : null;
+      if (o.ins && c.xp) { o.costs = costs.concat([["OD insurance", o.ins.fee * c.xp]]); o.cost += o.ins.fee * c.xp; }
+      return o;
     }
     // OD insurance from weav3r, priced for the jump set up above. Every plan pays in Xanax (at 90% of live item
     // prices) and every size scales: 2× costs and pays twice as much. Plans as of Nov 30:
@@ -4103,19 +4131,23 @@
       return { px, pe, pX, pE, n, xp, rows, best, lossX, lossE, fit, m, auto, e1, hours, odds: pX + pE };
     }
     function coverCard(p) {
-      const c = cover(p), b = c.best;
+      const c = p.cover || cover(p), b = c.best, mine = p.ins;
       const items = [Number(st.edvd) ? `${st.edvd} Erotic DVD${Number(st.edvd) > 1 ? "s" : ""}` : "", (p.costs.find(x => x[0] === "Candy") || [])[1] ? "candy" : "", st.ecstasy ? "the Ecstasy" : ""].filter(Boolean);
       const list = items.length > 1 ? items.slice(0, -1).join(", ") + " and " + items[items.length - 1] : items.join("");
       const risk = [c.n ? `A Xanax OD ends the jump and wastes the energy stacked so far (at most ${c.n} Xanax, ${H.money(c.lossX)}).` : "",
         st.ecstasy ? `An Ecstasy OD wastes the happy you built: ${list} (${H.money(c.lossE)})${Number(st.hOther) ? "; the other happy you typed in isn't priced" : ""}.` : ""].filter(Boolean).join(" ");
       const verdict = !c.n && !st.ecstasy ? "Nothing to cover: no Xanax or Ecstasy in this jump." : !c.xp ? "Xanax price not loaded yet." : !b ? "Type in what the plans pay below." :
-        b.ev >= 0 ? `<b style="color:var(--ok)">Best for this jump: ${b.name}</b>, +${H.money(b.ev)} on average.`
-        : `<b style="color:var(--bad)">No cover pays off on average at these odds.</b> Least costly: ${b.name} (${H.money(b.ev)} on average). Still worth it if losing ${H.money(c.lossX + c.lossE)} would set you back badly.`;
-      const tr = r => `<tr><td><b>${r.name}</b>${r === b ? ` <span style="color:var(--ok)">best</span>` : ""}<br><span class="msg">${H.fmt(r.fee)} Xanax (${H.money(r.fee * c.xp)})</span></td><td style="text-align:left">${r.pays}</td><td class="${r.ev >= 0 ? "pos" : "neg"}">${r.ev >= 0 ? "+" : ""}${H.money(r.ev)}</td></tr>`;
+        mine ? `Using <b>${mine.name}</b>: ${H.fmt(mine.fee)} Xanax (${H.money(mine.fee * c.xp)}), added to the jump's cost. ${mine.ev >= 0 ? "+" : ""}${H.money(mine.ev)} on average.${b !== mine && b.ev > mine.ev ? ` Best for this jump: ${b.name} (${b.ev >= 0 ? "+" : ""}${H.money(b.ev)}).` : ""}`
+        : (b.ev >= 0 ? `<b style="color:var(--ok)">Best for this jump: ${b.name}</b>, +${H.money(b.ev)} on average.`
+        : `<b style="color:var(--bad)">No cover pays off on average at these odds.</b> Least costly: ${b.name} (${H.money(b.ev)} on average). Still worth it if losing ${H.money(c.lossX + c.lossE)} would set you back badly.`) + " Pick one below to add it to the jump's cost.";
+      const use = (id, label) => `<input type="radio" name="tah-ins" data-f="ins" value="${id}"${(mine ? mine.id : "") === id ? " checked" : ""} aria-label="Use ${H.esc(label)}">`;
+      const tr = r => `<tr><td><b>${r.name}</b>${r === b ? ` <span style="color:var(--ok)">best</span>` : ""}<br><span class="msg">${H.fmt(r.fee)} Xanax (${H.money(r.fee * c.xp)})</span></td><td style="text-align:left">${r.pays}</td><td class="${r.ev >= 0 ? "pos" : "neg"}">${r.ev >= 0 ? "+" : ""}${H.money(r.ev)}</td><td>${use(r.id, r.name)}</td></tr>`;
       return `<div class="card"><div class="r1"><b>OD insurance</b><span class="v">${(Math.round(c.odds * 1000) / 10)}% OD chance</span></div>
         <p class="msg" style="color:var(--ink)">${verdict}</p>
-        ${b && c.xp ? `<p class="msg">${b.when} A blank message means no cover.</p>` : ""}
-        ${c.rows.length && c.xp ? `<div style="overflow-x:auto"><table><thead><tr><th>Cover</th><th style="text-align:left">Pays</th><th>Average</th></tr></thead><tbody>${c.rows.map(tr).join("")}</tbody></table></div>` : ""}
+        ${mine && c.xp ? `<p class="msg">${mine.when} A blank message means no cover.</p>` : ""}
+        ${st.ins && !mine ? `<p class="msg err">The cover you picked doesn't fit this jump (no ${st.ins === "ecs" ? "Ecstasy" : st.ins === "both" ? "Xanax and Ecstasy" : "Xanax"} in it), so it isn't counted.</p>` : ""}
+        ${c.rows.length && c.xp ? `<details${mine ? "" : " open"}><summary>Insurance${mine ? ` (${mine.name}, ${H.money(mine.fee * c.xp)})` : ": none"}</summary><div style="overflow-x:auto"><table><thead><tr><th>Cover</th><th style="text-align:left">Pays</th><th>Average</th><th>Use</th></tr></thead><tbody>
+          <tr><td><b>None</b></td><td style="text-align:left">No cover</td><td>—</td><td>${use("", "no cover")}</td></tr>${c.rows.map(tr).join("")}</tbody></table></div></details>` : ""}
         ${risk ? `<p class="msg">${risk}</p>` : ""}
         ${st.ecstasy && c.e1 ? `<p class="msg" style="margin-top:6px">Ecstasy cover size${c.lossE && c.xp ? `: ✓ fits your jump (${c.fit}× pays ${H.money(c.fit * c.e1 * c.xp)} against ${H.money(c.lossE)} at risk)${c.m > c.fit ? `. ${c.m}× pays more than you'd lose: same odds, bigger stakes` : ""}` : ""}</p>
         ${H.seg("insFeeE", c.auto || c.m === c.fit ? "auto" : String(c.m), ECS_SIZES.map(k => [k === c.fit ? "auto" : String(k), k === c.fit ? `${k}× ✓` : `${k}×`]))}` : ""}
@@ -4132,6 +4164,93 @@
           <label for="tah-of">Faction OD cut %<span class="h">'Overdosing' upgrade, 0–30</span></label><input id="tah-of" class="n" type="number" min="0" max="30" inputmode="numeric" data-f="odFac" value="${H.esc(st.odFac)}">
           <label for="tah-oc">7* Nightclub<span class="h">Halves the odds</span></label><input id="tah-oc" type="checkbox" data-f="odClub"${st.odClub ? " checked" : ""}>
         </div></details></div>`;
+    }
+    // ===== #120 Train next: which stat to train for the build you're aiming at, looking ahead to the next gym =====
+    // Standard gyms 1–24 unlock in order (active_gym is that index). GYM_E[i]: the wiki's estimate of the energy you spend in
+    // gym i before gym i+1 opens; gym EXP comes from energy whichever stat you train, +30% with the Music Store job perk.
+    const GYM_E = [0, 200, 500, 1000, 2000, 2750, 3000, 3500, 4000, 6000, 7000, 8000, 11000, 12420, 18000, 18100, 24140, 31260, 36610, 46640, 56520, 67775, 84535, 106305, 0];
+    const PAIR = { strength: "speed", speed: "strength", defense: "dexterity", dexterity: "defense" };
+    const SHORT = { strength: "Str", speed: "Spd", defense: "Def", dexterity: "Dex" };
+    const SOLO = { strength: "Gym 3000", speed: "Total Rebound", defense: "Mr. Isoyamas", dexterity: "Elites" };
+    const cap = x => x.charAt(0).toUpperCase() + x.slice(1);
+    // Targets relative to your main stat, kept a little inside the specialist gyms' 25% rules so a day's training never breaks them.
+    // Baldr's: main 100, its partner 78, the other two 70 (Elites/Isoyamas… and the main pair's gym). Hank's: main 100, the other
+    // pair 78 each, the partner left at 22 (single gym and the other pair's gym). Balanced: all equal, no specialist gyms.
+    function buildOf() {
+      const kind = st.build || "baldr", m = st.main || "dexterity", p = PAIR[m], o = Object.keys(STATS).filter(x => x !== m && x !== p);
+      if (kind === "balanced") return { kind, name: "balanced", t: { strength: 1, speed: 1, defense: 1, dexterity: 1 }, rules: [] };
+      const duo = x => x === "defense" || x === "dexterity" ? "Balboas Gym" : "Frontline Fitness";
+      const t = kind === "hank" ? { [m]: 1, [p]: 0.22, [o[0]]: 0.78, [o[1]]: 0.78 } : { [m]: 1, [p]: 0.78, [o[0]]: 0.7, [o[1]]: 0.7 };
+      const hi2 = S => Math.max(1, ...Object.keys(S).filter(k => k !== m).map(k => S[k]));
+      const rules = [kind === "hank"
+        ? { gym: duo(o[0]), at: 20, atName: "Cha Cha's", txt: `${SHORT[o[0]]} + ${SHORT[o[1]]} 25% above ${SHORT[m]} + ${SHORT[p]}`, ratio: S => (S[o[0]] + S[o[1]]) / Math.max(1, S[m] + S[p]), add: S => [o[0], 1.25 * (S[m] + S[p]) - S[o[0]] - S[o[1]]] }
+        : { gym: duo(m), at: 20, atName: "Cha Cha's", txt: `${SHORT[m]} + ${SHORT[p]} 25% above ${SHORT[o[0]]} + ${SHORT[o[1]]}`, ratio: S => (S[m] + S[p]) / Math.max(1, S[o[0]] + S[o[1]]), add: S => [m, 1.25 * (S[o[0]] + S[o[1]]) - S[m] - S[p]] },
+        { gym: SOLO[m], at: 24, atName: "George's", txt: `${SHORT[m]} 25% above your next-highest stat`, ratio: S => S[m] / hi2(S), add: S => [m, 1.25 * hi2(S) - S[m]] }];
+      return { kind, name: `${kind === "hank" ? "Hank's" : "Baldr's"} ratio, ${m} main`, t, rules, m };
+    }
+    function gymExp() {
+      let m = 1;
+      if (me) Object.keys(me).filter(k => /_perks$/.test(k) && Array.isArray(me[k])).forEach(k => me[k].forEach(x => { const r = String(x).match(/\+\s*(\d+(?:\.\d+)?)%\s*gym (?:experience|exp)/i); if (r) m *= 1 + Number(r[1]) / 100; }));
+      return m;
+    }
+    function advise(p) {
+      if (!me || !gyms || !gyms.gyms || !Object.keys(gyms.gyms).length) return null;
+      const G = gyms.gyms, b = buildOf(), stats = Object.keys(STATS);
+      const S = Object.fromEntries(stats.map(x => [x, Number((me.battlestats && me.battlestats[x]) || me[x]) || 0]));
+      const act = Number(me.active_gym || (me.gym && me.gym.active_gym)) || 0;
+      const hi = Math.min(24, Math.max(1, Number(st.gymHi) || (act >= 1 && act <= 24 ? act : 1)));
+      const dots = (id, x) => G[id] ? (Number(G[id][x]) || 0) / 10 : 0;
+      const ids = Array.from({ length: hi }, (_, i) => String(i + 1));
+      // Specialist gyms count once you could join them: the standard gym they need is unlocked and you meet the ratio now.
+      b.rules.forEach(r => { const id = Object.keys(G).find(k => G[k].name === r.gym); r.id = id; r.ok = r.ratio(S) >= 1.25; if (id && hi >= r.at && r.ok) ids.push(id); });
+      const best = x => ids.reduce((a, id) => { const d = dots(id, x); return d > a.d ? { d, id, E: Number(G[id].energy) || 10 } : a; }, { d: 0, id: "", E: 10 });
+      const exp = gymExp(), need = GYM_E[hi] || 0;
+      const prog = H.LS.get("tah_gymprog", null), typed = st.gymPct !== "" && st.gymPct != null;
+      const pct = typed ? Number(st.gymPct) : prog ? prog.pct : null;
+      const left = need ? need * (1 - (pct == null ? 0 : pct) / 100) / exp : 0;
+      const e = me.energy || {}, perDay = (Number(e.increment) || 5) * 86400 / (Number(e.interval) || 600) + 250 * (Number(st.gymXan) || 0);
+      const days = left && perDay ? left / perDay : null, next = hi < 24 ? String(hi + 1) : "";
+      const soon = !!next && days != null && days <= 7; // look ahead only when the next gym is within about a week
+      const total = stats.reduce((t, x) => t + S[x], 0), tsum = stats.reduce((t, x) => t + b.t[x], 0);
+      const rows = stats.map(x => {
+        const now = best(x), nx = next ? dots(next, x) : 0, later = soon ? Math.max(now.d, nx) : now.d;
+        return { s: x, S: S[x], now, nx, look: later ? now.d / later : 1, r: total ? S[x] / (b.t[x] / tsum * total) : 1, perk: perkMult(x) };
+      });
+      // Train the stat furthest behind its target; stats within 5% of that tie, and among them the one whose dots won't improve at the
+      // next gym (then the one with the best dots now). Stats more than 2% over target wait.
+      const cands = rows.filter(x => x.r <= 1.02 && x.now.d > 0), maxB = cands.length ? Math.max(...cands.map(x => 1 - x.r)) : 0;
+      const focus = cands.filter(x => 1 - x.r >= maxB - 0.05);
+      const pick = focus.slice().sort((a, c) => c.look - a.look || c.now.d * c.perk - a.now.d * a.perk)[0] || null;
+      const behind = focus.slice().sort((a, c) => a.r - c.r)[0] || null;
+      // Energy for a number of stat points in your best gym for that stat, at your base happy (a rough guide).
+      const energyFor = (x, pts) => { const g = best(x); if (!g.d || pts <= 0) return 0; const per = train(x, S[x], p ? p.base : 0, g.d, g.E, perkMult(x), 1000) / 1000; return per > 0 ? pts / per : 0; };
+      const checks = b.rules.map(r => { const [x, pts] = r.add(S); return Object.assign({}, r, { val: r.ratio(S), stat: x, pts: Math.max(0, pts), en: energyFor(x, pts) }); });
+      return { b, S, G, hi, act, next, pct, typed, prog, left, days, perDay, need, exp, rows, pick, behind, maxB, checks, soon };
+    }
+    function trainNextCard(p) {
+      const a = advise(p); if (!a) return "";
+      const G = a.G, nm = id => id && G[id] ? H.esc(G[id].name) : "?", x = a.pick;
+      const pc = r => Math.round(r * 100) + "%";
+      let why = !x ? "No stat can be trained in your gyms." : a.maxB > 0.05 ? `it's furthest behind your target (${pc(x.r)} of where it should be).` : "your stats are on target, so it's the one with the best dots right now.";
+      if (x && a.behind && a.behind !== x && a.soon) why += ` ${cap(a.behind.s)} is about as far behind, but its dots go from ${a.behind.now.d.toFixed(1)} to ${a.behind.nx.toFixed(1)} at ${nm(a.next)}, so save it for then.`;
+      const row = r => `<tr><td><b>${cap(r.s)}</b>${x && r.s === x.s ? ` <span style="color:var(--ok)">next</span>` : ""}<br><span class="msg">${H.fmt(r.S)}</span></td><td class="${r.r < 0.95 ? "neg" : r.r > 1.02 ? "" : "pos"}">${pc(r.r)}</td><td>${r.now.d ? r.now.d.toFixed(1) : "—"}<br><span class="msg">${r.now.id ? nm(r.now.id) : ""}</span></td><td>${a.next ? (r.nx ? r.nx.toFixed(1) : "—") : "—"}</td></tr>`;
+      const gymLine = !a.next ? `You're at ${nm(String(a.hi))}, the last standard gym.` :
+        `Gym ${a.hi} of 24: <b>${nm(String(a.hi))}</b>. Next: <b>${nm(a.next)}</b> (${H.money(Number(G[a.next] && G[a.next].cost) || 0)} to join), about <b>${H.fmt(Math.round(a.left / 10) * 10)}</b> energy away${a.pct != null ? ` (${Math.round(a.pct)}% done${a.typed ? ", typed in" : a.prog ? `, from the gym page ${H.dur((Date.now() - a.prog.ts) / 1000)} ago` : ""})` : " (open Torn's gym page, or type your progress below, to count what you've done)"}${a.days != null ? `: about ${a.days < 1 ? "under a day" : `${Math.round(a.days * 10) / 10} days`} at ${H.fmt(Math.round(a.perDay))} energy a day` : ""}.${a.exp > 1 ? ` Counts your +${Math.round((a.exp - 1) * 100)}% gym EXP.` : ""}`;
+      const chk = c => `<li>${c.val >= 1.25 ? "✓" : "✗"} <b>${H.esc(c.gym)}</b> (opens with ${c.atName}${a.hi >= c.at ? ", unlocked" : ""}): needs ${c.txt}. Now ${c.val.toFixed(2)}×${c.val >= 1.25 ? "" : `: about +${H.fmt(Math.round(c.pts))} ${c.stat}${c.en ? ` (~${H.fmt(Math.round(c.en / 100) * 100)} energy at your base happy)` : ""}`}.</li>`;
+      return `<div class="card"><div class="r1"><b>Train next</b><span class="v">${x ? cap(x.s) : "—"}</span></div>
+        ${x ? `<p class="msg" style="color:var(--ink)">Train <b>${cap(x.s)}</b>: ${why}</p>` : `<p class="msg">${why}</p>`}
+        ${x && st.stat !== x.s ? `<button type="button" class="pri" data-a="useStat" data-s="${x.s}">Plan this jump on ${cap(x.s)}</button>` : ""}
+        <div style="overflow-x:auto"><table><thead><tr><th>Stat</th><th>Of target</th><th>Dots now</th><th>${a.next ? "Next gym" : "Next"}</th></tr></thead><tbody>${a.rows.map(row).join("")}</tbody></table></div>
+        <p class="msg">${gymLine}</p>
+        ${a.checks.length ? `<ul class="msg" style="margin:4px 0 0;padding-left:18px">${a.checks.map(chk).join("")}</ul>` : ""}
+        <details><summary>Build and gym progress</summary><div class="fg">
+          <label for="tah-gb">Build<span class="h">${H.esc(a.b.name)}</span></label><select id="tah-gb" data-f="build"><option value="baldr"${st.build === "baldr" ? " selected" : ""}>Baldr's ratio</option><option value="hank"${st.build === "hank" ? " selected" : ""}>Hank's ratio</option><option value="balanced"${st.build === "balanced" ? " selected" : ""}>Balanced</option></select>
+          <label for="tah-gm">Main stat</label><select id="tah-gm" data-f="main">${Object.keys(STATS).map(k => `<option value="${k}"${st.main === k ? " selected" : ""}>${cap(k)}</option>`).join("")}</select>
+          <label for="tah-gh">Highest gym unlocked<span class="h">Your active gym unless you set it</span></label><select id="tah-gh" data-f="gymHi" style="max-width:170px"><option value="">${a.act >= 1 && a.act <= 24 ? `Active: ${nm(String(a.act))}` : "Active gym"}</option>${Array.from({ length: 24 }, (_, i) => String(i + 1)).filter(id => G[id]).map(id => `<option value="${id}"${String(st.gymHi) === id ? " selected" : ""}>${id}. ${nm(id)}</option>`).join("")}</select>
+          <label for="tah-gp">Progress to next gym %<span class="h">${a.prog ? `Gym page: ${Math.round(a.prog.pct)}% (${H.esc(a.prog.src)})` : "Read from Torn's gym page when you open it"}; type to override</span></label><input id="tah-gp" class="n" type="number" min="0" max="100" inputmode="decimal" data-f="gymPct" value="${H.esc(st.gymPct)}" placeholder="${a.prog ? Math.round(a.prog.pct) : "?"}">
+          <label for="tah-gx">Xanax a day<span class="h">For the days to the next gym</span></label><input id="tah-gx" class="n" type="number" min="0" inputmode="numeric" data-f="gymXan" value="${st.gymXan || ""}" placeholder="0">
+        </div></details>
+        <p class="msg">Targets keep each stat a little inside the specialist gyms' 25% rules. The energy to each gym is the Torn wiki's estimate. Gym EXP comes from energy whichever stat you train.</p></div>`;
     }
     const countInput = (f, x) => `<input class="n" style="width:64px" type="number" min="0" inputmode="numeric" data-f="${f}" data-id="${x.id}" value="${Number(st[f === "candyN" ? "candy" : "drinks"][x.id]) || ""}" placeholder="0" aria-label="${H.esc(x.name)} count">`;
     // Best jump: for the Xanax and Ecstasy you choose, try every mix of Erotic DVDs, the cheapest candy (per happy) and the
@@ -4195,13 +4314,17 @@
       const p = plan(); if (!p) return `<p class="msg">Couldn't read your bars.</p>`;
       const t0 = Date.now() / 1000; let t = t0 + p.drugCd;
       const steps = [];
+      const has = id => !!p.ins && (p.ins.id === id || (p.ins.id === "both" && (id === "en" || id === "ecs")));
+      if (has("full")) steps.push(`Before the first Xanax, send 6 Xanax with the message <b>OD FULL</b> on weav3r (covers 3 days).`);
+      if (has("wk")) steps.push(`Send 16 Xanax with the message <b>OD WEEK</b> on weav3r (covers every Xanax overdose for 7 days).`);
       if (p.xan) {
-        for (let i = 1; i <= p.xan; i++) { steps.push(`Take Xanax ${i} of ${p.xan}${i === 1 ? (p.drugCd ? ` when your drug cooldown ends (${H.clock(t)})` : " now") : ` around ${H.clock(t)}`}. Don't train; let energy stack.`); t += st.cd * 3600; }
+        for (let i = 1; i <= p.xan; i++) { steps.push(`${has("en") ? "Send 1 Xanax with the message <b>OD ENERGY</b> on weav3r, then t" : "T"}ake Xanax ${i} of ${p.xan}${i === 1 ? (p.drugCd ? ` when your drug cooldown ends (${H.clock(t)})` : " now") : ` around ${H.clock(t)}`}. Don't train; let energy stack.`); t += st.cd * 3600; }
       } else steps.push(st.eStart === "current" ? `Start from your current ${H.fmt(p.eNow)} energy.` : `Let your energy fill to ${H.fmt(p.eMax)} without training.`);
       const cnt = (list, counts) => (list || []).filter(x => Number(counts[x.id]) > 0).map(x => `${counts[x.id]}× ${H.esc(x.name)}`).join(", ");
       if (p.drinkE) steps.push(`Drink ${cnt(cat.drinks, st.drinks)} (+${H.fmt(p.drinkE)} energy).`);
       if (p.candyH) steps.push(`Eat ${cnt(cat.candy, st.candy)} (+${H.fmt(p.candyH)} happy).`);
       if (p.edvdH) steps.push(`Use ${st.edvd} Erotic DVD${st.edvd > 1 ? "s" : ""} (+${H.fmt(p.edvdH)} happy).`);
+      if (st.ecstasy && has("ecs")) steps.push(`Send ${p.cover.m} Xanax with the message <b>OD ECSTASY</b> on weav3r.`);
       if (st.ecstasy) steps.push(`Take Ecstasy last, so it doubles everything above${p.xan ? `, once the drug cooldown from your last Xanax ends (around ${H.clock(t)})` : p.drugCd ? `, once your drug cooldown ends (${H.clock(t0 + p.drugCd)})` : ""}.`);
       steps.push(`Train all ${H.fmt(p.total)} energy in ${H.esc(p.gym ? p.gym.name : "your gym")} on ${p.stat} straight away.`);
       const gymOpts = gyms && gyms.gyms ? Object.entries(gyms.gyms).filter(([, g]) => Number(g[p.stat]) > 0).sort((a, b) => (a[1].stage || 0) - (b[1].stage || 0) || (Number(a[1][p.stat]) - Number(b[1][p.stat]))) : [];
@@ -4211,6 +4334,7 @@
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
         <div class="hero"><div><div class="big">+${H.fmt(p.jump)}</div><div class="sub">${p.stat}</div></div><div class="sub">vs <b>+${H.fmt(p.plain)}</b> training the same energy at your base happy<br><b>${p.plain ? (p.jump / p.plain).toFixed(2) : "—"}×</b> · ${p.extra > 0 ? `extra ${H.fmt(p.extra)}` : "no extra"} for <b>${H.money(p.cost)}</b>${p.extra > 0 && p.cost ? `<br>${H.money(p.cost / p.extra)} per extra stat point` : ""}</div></div>
         ${H.seg("stat", st.stat, Object.keys(STATS).map(k => [k, k.slice(0, 3).toUpperCase()]))}
+        ${trainNextCard(p)}
         <div class="card"><b>Now</b><div class="chips"><span class="chip">Energy <b>${H.fmt(p.eNow)}</b>/${H.fmt(p.eMax)}</span><span class="chip">${p.stat} <b>${H.fmt(p.S)}</b></span><span class="chip">Drug cd <b>${p.drugCd ? H.dur(p.drugCd) : "none"}</b></span><span class="chip">Booster cd <b>${p.boosterCd ? H.dur(p.boosterCd) : "none"}</b></span>${p.perks > 1 ? `<span class="chip">Gym perks <b>+${Math.round((p.perks - 1) * 1000) / 10}%</b></span>` : ""}</div>
           <div class="fg"><label for="tah-jg">Gym<span class="h">${p.G ? `${p.G.toFixed(1)} ${p.stat} · ${p.E} energy a train` : "Gym gains unknown"}</span></label><select id="tah-jg" data-f="gym" style="max-width:170px"><option value="">Your gym${p.mine && p.gym ? ` (${H.esc(p.gym.name)})` : ""}</option>${gymOpts.map(([id, g]) => `<option value="${id}"${String(st.gym) === id ? " selected" : ""}>${H.esc(g.name)} (${(Number(g[p.stat]) / 10).toFixed(1)})</option>`).join("")}</select></div></div>
 
@@ -4231,8 +4355,8 @@
           <div class="chips"><span class="chip">Base <b>${H.fmt(p.base)}</b></span>${p.candyH ? `<span class="chip">Candy <b>+${H.fmt(p.candyH)}</b></span>` : ""}${p.edvdH ? `<span class="chip">eDVDs <b>+${H.fmt(p.edvdH)}</b></span>` : ""}${p.otherH ? `<span class="chip">Other <b>+${H.fmt(p.otherH)}</b></span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy <b>×2</b></span>` : ""}</div>
           ${p.boost ? `<p class="msg">Candy and drinks add about ${H.dur(p.boost * 60)} of booster cooldown${p.boosterCd ? ` on top of your current ${H.dur(p.boosterCd)}` : ""}. Torn limits how much booster cooldown you can build up.</p>` : ""}</div>
 
-        ${p.costs.length ? `<div class="card"><b>Cost</b><div class="chips">${p.costs.map(([n, c]) => `<span class="chip">${n} <b>${H.money(c)}</b></span>`).join("")}</div></div>` : ""}
         ${coverCard(p)}
+        ${p.costs.length ? `<div class="card"><div class="r1"><b>Cost</b><span class="v">${H.money(p.cost)}</span></div><div class="chips">${p.costs.map(([n, c]) => `<span class="chip">${n} <b>${H.money(c)}</b></span>`).join("")}</div></div>` : ""}
         <h3 class="sec">Steps</h3><ol class="msg" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;color:var(--ink)">${steps.map(s => `<li>${s}</li>`).join("")}</ol>
         <p class="msg">Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy, so treat them as estimates. Candy and drink amounts come from each item's description in Torn; prices are Torn's market value. Taking Xanax or Ecstasy rules out the Sports Science Lab gym.</p>
         ${bestCard(p)}`;
@@ -4253,6 +4377,7 @@
         H.panel({ id: "jump", title: "Happy <b>Jump</b>", render, refresh: load,
           onAction(act, el) {
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); }
+            if (act === "useStat" && STATS[el.dataset.s]) { st.stat = el.dataset.s; save(); H.rerender("jump"); }
             if (act === "useBest" && lastBest) {
               const { r, b } = lastBest;
               st.xanax = b.X; st.ecstasy = b.ecs; st.edvd = r.nE;
@@ -4265,6 +4390,9 @@
             if (f === "candyN" || f === "drinkN") { const o = st[f === "candyN" ? "candy" : "drinks"], n = Math.max(0, Math.floor(Number(el.value) || 0)); if (n) o[el.dataset.id] = n; else delete o[el.dataset.id]; }
             else if (f === "ecstasy" || f === "odClub" || f === "bE") st[f] = el.checked;
             else if (f.startsWith("ins.")) { const [, n, k] = f.split("."); (st.insTab[n] = st.insTab[n] || {})[k] = el.value.trim() === "" ? "" : Math.max(0, Number(el.value) || 0); }
+            else if (f === "ins") st.ins = el.value;
+            else if (f === "build" || f === "main" || f === "gymHi") st[f] = el.value;
+            else if (f === "gymPct") st.gymPct = el.value.trim() === "" ? "" : Math.max(0, Math.min(100, Number(el.value) || 0));
             else if (f === "gym" || f === "baseHappy") st[f] = el.value.trim();
             else st[f] = Math.max(0, Number(el.value) || 0);
             save(); H.rerender("jump");
@@ -4681,7 +4809,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.41.0";
+  const GM_VERSION = "1.43.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
