@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.47.0
+// @version      1.47.1
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2482,10 +2482,14 @@
           const mw = maxWait(), P = mw && c ? predictable(code, it) : null; if (!P) return null;
           const tr = P.tr; if (tr.peak != null && tr.peak < need) return null; // its restocks are smaller than your load
           const now = minNow(), raw = c.back != null ? c.back : c.out != null ? c.out + tr.wait : null;
-          const R = raw == null ? null : nextTick(now + raw) - now; // restocks land on Torn's 15-minute ticks
-          if (R != null && R > arrive - 1) { // the predicted restock is just after you land
+          // Restocks land on Torn's 15-minute ticks. A time already on a tick stays there: `now` has moved on a few ms since
+          // `back` was worked out, and outside sources give a time some seconds past the tick.
+          const R = raw == null ? null : nextTick(now + raw - (c.src ? 1 : 0.05)) - now;
+          if (R != null && R > arrive - 5) { // the predicted restock is just before (up to 5 min) or after you land
             if (R - arrive > mw) return null;
-            const gap = Math.max(0, R - arrive);
+            const gap = R - arrive;
+            // Due just before you land: it's most likely there; if the restock is a tick late, it comes 15 min later.
+            if (gap < 1) return { wait: Math.min(mw, 3), upTo: Math.min(mw, Math.max(5, R + 15 - arrive)), p: 0.85, at: R, err: P.err, n: P.n };
             return { wait: Math.min(mw, gap + 3), upTo: Math.min(mw, gap + Math.max(5, P.err)), p: 0.85, at: R, err: P.err, n: P.n };
           }
           // you'd land in a sold-out spell whose start isn't known: on average you wait half a spell, at most the longest seen
@@ -2568,7 +2572,7 @@
         // #125 The planned wait at the shop, in words. `at` turns minutes from now into a clock time.
         function waitTxt(r, at, arrive) {
           const w = r.wait, nm = esc(r.top.it.name);
-          const when = w.at != null ? `It's due back about ${at(w.at)}, ${w.at - arrive >= 1 ? `${dur(w.at - arrive)} after you land` : "around when you land"}`
+          const when = w.at != null ? `It's due back about ${at(w.at)}, ${w.at - arrive >= 1 ? `${dur(w.at - arrive)} after you land` : w.at - arrive <= -1 ? `${dur(arrive - w.at)} before you land` : "around when you land"}`
             : `If it's sold out when you land, it's usually back within ${dur(w.hi)}`;
           return `<b>Wait at the shop:</b> ${when} (your log has predicted ${nm}'s restocks to within ${Math.max(5, Math.round(w.err))} min over ${w.n} restocks), so wait up to ${dur(w.upTo)} for it if it's sold out. The trip time counts about ${dur(w.wait)}.`;
         }
@@ -4902,7 +4906,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.47.0";
+  const GM_VERSION = "1.47.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
