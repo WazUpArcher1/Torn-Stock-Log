@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.8.0
+// @version      1.8.1
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -51,7 +51,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.8.0"; // lets the Torn Addons menu show the radar's switch
+  document.documentElement.dataset.twr = "1.8.1"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -744,7 +744,7 @@
       else st.stars = [...st.stars, id];
       save(); paint(); return;
     }
-    const b = e.target.closest("[data-twr]"); if (!b) return;
+    const b = e.target.closest(".twr-bar [data-twr]"); if (!b) return; // only the radar's own buttons, never <html data-twr>
     e.preventDefault();
     if (b.dataset.twr === "on") { st.on = !st.on; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) cycle(); paint(); }
     if (b.dataset.twr === "gear") document.querySelector(".twr-bar").classList.toggle("open");
