@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.44.0
+// @version      1.45.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2047,7 +2047,7 @@
         let me = null;                              // { cash, perks, travel, status }
         let meLast = LS.get("ttp_me", null);        // last known perks, so timing alerts work before a refresh
         const live = {};                            // id -> { ts, price }
-        let loading = false, errMsg = "";
+        let loading = false, errMsg = "", checkedAt = 0; // checkedAt: when you last tapped Refresh
 
         // Abroad stock comes from two public feeds with the same layout, YATA and Prombot. Per country the newer
         // reading wins. Prombot also carries a next-restock time per item.
@@ -2248,7 +2248,9 @@
             loadEdu(force).catch(() => {}), // optional: only used to mark the Nikeh shop as locked
           ]);
           errMsg = errs.filter(m => !/NOKEY/.test(m)).join(" · ");
-          loading = false; render();
+          loading = false;
+          if (force) { checkedAt = Date.now(); setTimeout(render, 8000); } // says what Refresh found, for a few seconds
+          render();
           autoCheckExports();
         }
 
@@ -3150,7 +3152,7 @@
         .ttp .num{font-variant-numeric:tabular-nums}
         .ttp .status{background:var(--sf);border:1px solid var(--ln);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px}
         .ttp .status .top{display:flex;justify-content:space-between;gap:10px;align-items:center}
-        .ttp .status .top .st{display:flex;align-items:baseline;gap:6px;min-width:0;white-space:nowrap}
+        .ttp .status .top .st{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;min-width:0;white-space:nowrap}
         .ttp .status .top .st b{min-width:0;overflow:hidden;text-overflow:ellipsis} .ttp .status .top .btn,.ttp .status .top .sub{flex:none}
         .ttp .status .top b{font-size:15px} .ttp .status .sub{font-size:12px;color:var(--mu);white-space:nowrap}
         .ttp .chips{display:flex;flex-wrap:wrap;gap:6px}
@@ -3534,11 +3536,24 @@
           const now = Date.now() / 1000;
           const state = w.state === "outbound" ? `${dur((w.landAt - now) / 60)} to ${COUNTRIES[w.code].flag} ${esc(({ cay: "Cayman", uni: "UK", sou: "S. Africa" })[w.code] || COUNTRIES[w.code].name)}` :
             w.state === "abroad" ? `In ${flagName(w.code)}` : w.state === "returning" ? `${dur((w.landAt - now) / 60)} to Torn` : "In Torn";
-          const age = yata ? Math.max(...Object.keys(COUNTRIES).map(c => ageMin(c) || 0)) : null;
+          // Each country only updates when a player who shares stock (YATA or Prombot) is there, so ages differ.
+          // Show the oldest of the fresh ones, and name countries not reported for 20+ minutes.
+          const ago = m => m < 1 ? "now" : m < 60 ? Math.round(m) + "m" : dur(m);
+          const ages = yata ? (enabledCountries().length ? enabledCountries() : Object.keys(COUNTRIES)).map(c => [c, ageMin(c)]).filter(a => a[1] != null).sort((a, b) => b[1] - a[1]) : [];
+          const stale = ages.filter(a => a[1] >= 20), fresh = ages.filter(a => a[1] < 20);
+          const ageTxt = !ages.length ? "—" : !fresh.length ? ago(ages[0][1]) :
+            ago(fresh[0][1]) + stale.slice(0, 2).map(([c, m]) => ` · <span title="${esc(COUNTRIES[c].name)}">${COUNTRIES[c].flag} ${ago(m)}</span>`).join("") + (stale.length > 2 ? ` · +${stale.length - 2}` : "");
+          const mins = m => m < 60 ? Math.round(m) + " min" : dur(m);
+          const shown = stale.slice(0, 3), lo = shown[shown.length - 1], hi = stale[0];
+          const who = stale.length > 3 ? shown.map(([c]) => COUNTRIES[c].name).join(", ") + " and others" : shown.map(([c]) => COUNTRIES[c].name).join(", ").replace(/, ([^,]*)$/, " and $1");
+          const span = !stale.length ? "" : stale.length < 2 ? mins(hi[1]) : hi[1] < 60 ? Math.round(lo[1]) + "–" + mins(hi[1]) : mins(lo[1]) + " to " + mins(hi[1]);
+          const checked = Date.now() - checkedAt < 8000 ? (stale.length ?
+            `Checked just now. ${who} ${stale.length > 1 ? "haven't" : "hasn't"} been reported for ${span}: a country only updates when a player who shares stock is there, so Refresh can't make it newer. The planner allows for older stock.` :
+            "Checked just now: all stock is up to date.") : "";
           return `<div class="status">
-            <div class="top"><span class="st"><b>${state}</b><span class="sub">· stock ${yata ? (age < 1 ? "now" : age < 60 ? Math.round(age) + "m" : dur(age)) : "—"}</span></span><a class="btn" href="${TRAVEL_URL}">Agency</a></div>
+            <div class="top"><span class="st"><b>${state}</b><span class="sub">· stock ${ageTxt}</span></span><a class="btn" href="${TRAVEL_URL}">Agency</a></div>
             ${me && !p ? `<p class="msg">Your key can't read perks, so capacity and travel method use your settings.</p>` : ""}
-            ${errMsg ? `<p class="msg err">${esc(errMsg)}</p>` : loading ? `<p class="msg">Updating…</p>` : ""}
+            ${errMsg ? `<p class="msg err">${esc(errMsg)}</p>` : loading ? `<p class="msg">Updating…</p>` : checked ? `<p class="msg">${checked}</p>` : ""}
           </div>`;
         }
 
@@ -4866,7 +4881,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.44.0";
+  const GM_VERSION = "1.45.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
