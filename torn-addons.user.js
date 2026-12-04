@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.47.1
+// @version      1.48.1
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2001,7 +2001,7 @@
         // ---------- Settings ----------
         const DEFAULTS = {
           tab: "trips", method: "auto", book: "auto", capOverride: "", special: "auto", tourism: false,
-          tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30,
+          tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 80,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
           blacklist: [], until: "23:00", from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
@@ -2280,7 +2280,8 @@
         function autoCheckExports() {
           if (cfg.exports === false || liveRun || !yata || !items || !me) return;
           try {
-            const ids = [...new Set(exportRows(setup()).filter(r => r.est && r.each > 0).sort((a, b) => b.profit - a.profit).map(r => r.it.id))].slice(0, 10);
+            const rows = exportRows(setup()).filter(r => r.each > 0 && !r.short).sort((a, b) => b.profit - a.profit);
+            const ids = [...new Set(rows.filter(r => !r.est).concat(rows.filter(r => r.est)).map(r => r.it.id))].slice(0, 10); // counted ones first
             if (ids.length) checkLive(ids, "auto");
           } catch (e) { /* optional */ }
         }
@@ -2465,6 +2466,8 @@
         // (irregular items like Xanax in Japan are off by an hour or more, so they never wait). Then a sold-out
         // item is worth a short wait (up to the limit in Settings, default 30 min): either its predicted restock is due
         // soon after you land, or (when you'd land in a later sold-out spell) its spells are short enough to sit out.
+        // #126 How likely an item must be (in stock when you land, or after your wait) for the Plan to buy it.
+        const sureMin = () => { const v = cfg.sureMin; return v === "" || v == null ? 0.8 : Math.max(0.5, Math.min(0.95, (Number(v) || 80) / 100)); };
         const maxWait = () => { const v = cfg.maxWait; return v === "" || v == null ? 30 : Math.max(0, Math.min(120, Number(v) || 0)); };
         function predictable(code, it) {
           const tr = trend(code, it.id), sc = score(code, it.id).own;
@@ -2571,7 +2574,7 @@
         }
         // #125 The planned wait at the shop, in words. `at` turns minutes from now into a clock time.
         function waitTxt(r, at, arrive) {
-          const w = r.wait, nm = esc(r.top.it.name);
+          const w = r.wait, nm = esc((w.it || r.top.it).name);
           const when = w.at != null ? `It's due back about ${at(w.at)}, ${w.at - arrive >= 1 ? `${dur(w.at - arrive)} after you land` : w.at - arrive <= -1 ? `${dur(arrive - w.at)} before you land` : "around when you land"}`
             : `If it's sold out when you land, it's usually back within ${dur(w.hi)}`;
           return `<b>Wait at the shop:</b> ${when} (your log has predicted ${nm}'s restocks to within ${Math.max(5, Math.round(w.err))} min over ${w.n} restocks), so wait up to ${dur(w.upTo)} for it if it's sold out. The trip time counts about ${dur(w.wait)}.`;
@@ -2890,7 +2893,8 @@
         // Each row: buy on the Item Market in Torn, carry out, sell to the shop abroad. `alt` = another country
         // that sells the item cheaper than Torn's market right now (needs a trip there first to bring it home).
         // The Item Market's real listings for an item, if looked up in the last 15 minutes: [[price, amount], …].
-        const liveBook = id => (live[id] && live[id].book && Date.now() - live[id].ts < 15 * 60e3 ? live[id].book : null);
+        const BOOK_MIN = 5; // cheap listings under a shop's buy-back price don't last: trust a check for 5 minutes
+        const liveBook = id => (live[id] && live[id].book && Date.now() - live[id].ts < BOOK_MIN * 60e3 ? live[id].book : null);
         // Each row: buy on the Item Market in Torn, carry out, sell to the shop abroad.
         //  - With the real listings (after a refresh): walks them cheapest first and only counts units that cost less
         //    than the shop pays, so one cheap listing can't make a whole load look profitable.
@@ -2902,16 +2906,20 @@
             const black = isBlack(it), pays = black ? it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
             const cap = s.general + (it.group === "flower" ? s.flower : 0) + (it.group === "plushie" ? s.plushie : 0);
             const cash = isFinite(s.cash) ? Math.max(0, s.cash - ticketCost(c, s)) : Infinity;
-            let mkt, each, n, need, profit, short = false, est = !book, avail = null;
+            let mkt, each, n, need, profit, short = false, est = !book, avail = null, used = 0, thin = false;
             if (book) {
               let cost = 0, got = 0; avail = 0;
               for (const [p, a] of book) {
                 if (p >= pays) break;
                 avail += a;
                 const take = Math.min(a, cap - got, Math.floor((cash - cost) / p));
-                if (take > 0) { got += take; cost += take * p; }
+                if (take > 0) { got += take; cost += take * p; used++; }
               }
               short = avail > 0 && got === 0;                    // some pay, but you can't afford one
+              // Without its cheapest listing, does it still pay? If not, it rests on one listing: shown, never counted.
+              let c2 = 0, g2 = 0;
+              for (const [p, a] of book.slice(1)) { if (p >= pays) break; const t = Math.min(a, cap - g2, Math.floor((cash - c2) / p)); if (t > 0) { g2 += t; c2 += t * p; } }
+              thin = got > 0 && g2 * pays - c2 <= 0;
               n = got; need = cost; profit = got * pays - cost;
               mkt = got ? Math.round(cost / got) : book[0][0];   // what you'd really pay per item
               each = got ? Math.round(profit / got) : pays - book[0][0];
@@ -2926,17 +2934,22 @@
             let alt = null;
             all.forEach(o => { if (o === c) return; const x = shop(o).find(y => y.id === it.id); if (x && x.qty > 0 && x.cost > 0 && x.cost < pays && (!(mkt > 0) || x.cost < mkt) && (!alt || x.cost < alt.price)) alt = { price: x.cost, from: o }; });
             if (!(mkt > 0) && !alt) return;                       // no Torn price known: nothing to say
-            rows.push({ it, code: c, black, pays, mkt, each, alt, cap, n, short, est, avail, profit, need, mins: tripMin(c, s) });
+            rows.push({ it, code: c, black, pays, mkt, each, alt, cap, n, short, est, avail, used, thin, checked: book ? live[it.id].ts : 0, profit, need, mins: tripMin(c, s) });
           }));
           // Order: checked and pays; pays on paper (unchecked); more than your cash; only from another country; loses money.
-          const grp = r => r.each > 0 ? (r.short ? 2 : r.est ? 1 : 0) : r.alt ? 3 : 4;
+          const grp = r => r.each > 0 ? (r.short ? 2 : r.est || r.thin ? 1 : 0) : r.alt ? 3 : 4;
           return rows.sort((a, b) => grp(a) - grp(b) || b.profit - a.profit || (b.alt ? b.pays - b.alt.price : 0) - (a.alt ? a.pays - a.alt.price : 0) || b.each - a.each);
         }
         // The best thing to buy on the market and sell at this destination on the way out (null if nothing pays).
-        function bestExport(code, s) { return exportRows(s, [code]).find(r => r.each > 0 && !r.short && !r.est) || null; }
+        function bestExport(code, s) { return exportRows(s, [code]).find(r => r.each > 0 && !r.short && !r.est && !r.thin) || null; }
         // No export for the country you're already in or flying to: it's too late to buy anything for that flight.
         const withOut = (l, s) => { l.out = etaMin(l.code) != null ? null : bestExport(l.code, s); return l; };
-        const outLine = l => cfg.exports !== false && l.out ? `<div class="r2 xo">Export: take ${l.out.n}× ${esc(l.out.it.name)} from the market (${short(l.out.need)}), sell there for <b>+${short(l.out.profit)}</b></div>` : "";
+        const outLine = l => {
+          if (cfg.exports === false || !l.out) return "";
+          const o = l.out, ago = o.checked ? Math.max(0, Math.round((Date.now() - o.checked) / 60e3)) : null;
+          const from = o.used ? `${o.used} listing${o.used > 1 ? "s" : ""}, ` : "";
+          return `<div class="r2 xo">Export: take ${o.n}× ${esc(o.it.name)} from the market (${from}${short(o.need)}${ago != null ? `, checked ${ago < 1 ? "just now" : ago + "m ago"}` : ""}), sell there for <b>+${short(o.profit)}</b>. Buy only if the market still has them under ${money(o.pays)}.</div>`;
+        };
 
         // Where you are: in Torn, abroad, or flying (and when you could next leave Torn).
         function where() {
@@ -2981,10 +2994,81 @@
         function plan(s) {
           const w = where(), now = Date.now() / 1000;
           const steps = [];
+          const cycCache = new Map();
+          const cyc = (code, it) => {
+            const k = code + ":" + it.id; if (cycCache.has(k)) return cycCache.get(k);
+            let r = null;
+            const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id);
+            const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
+            if (nr && nr.min != null && C && C >= 30) {
+              const L = lasts(code, it, C);
+              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src };
+            }
+            cycCache.set(k, r); return r;
+          };
+          const pAt = (cy, T, base) => {
+            const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
+            const w = Math.exp(-Math.max(0, j) / 3), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
+            return Math.max(0, Math.min(1, base + (aim - base) * w));
+          };
+          const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
+          // #126 Consistent plan: a trip only buys items at least SURE likely to be there when you land, or after a
+          // planned wait at the shop (#125). The most valuable item leads only when it's likely; otherwise the trip is
+          // planned around what is, so there's no "if it's gone, buy this instead" to work out at the shop.
+          const SURE = sureMin();
+          // Odds for one item: live stock for a trip leaving within 45 min; later, its restock pattern, else its
+          // in-stock share. A wait at the shop counts when it lifts the odds.
+          const itemOdds = (code, it, n, dep) => {
+            const leaveIn = Math.max(0, (dep - now) / 60);
+            if (leaveIn <= 45) {
+              const c = chance(code, it, n, s, leaveIn);
+              const w = c.p < SURE ? waitPlan(code, it, n, s, c, c.eta != null ? c.eta : leaveIn + oneWay(code, s)) : null;
+              return w && w.p > c.p ? { p: w.p, c, w } : { p: c.p, c };
+            }
+            const T = dep + oneWay(code, s) * 60, c0 = chance(code, it, n, s, leaveIn), cy = cyc(code, it);
+            let c = c0;
+            if (cy) { const j = Math.floor((T - cy.R1) / cy.C), prev = cy.R1 + j * cy.C; c = Object.assign({}, c0, { p: pAt(cy, T, c0.p), cy: { j, prev, next: prev + cy.C, lasts: cy.D / 60, src: cy.Dsrc } }); }
+            const w = c.p < SURE ? waitPlan(code, it, n, s, {}, (T - now) / 60) : null;
+            return w && w.p > c.p ? { p: w.p, c, w } : { p: c.p, c };
+          };
+          // The best load of items that are all likely there, leaving at `dep` (null if there's none).
+          // live: today's stock (the next trip); otherwise any item can be planned, at its odds for that time.
+          const sureCache = new Map(), outCache = new Map();
+          const outFor = code => { if (!outCache.has(code)) outCache.set(code, withOut({ code }, s).out); return outCache.get(code); }; // exports don't change with the time
+          const sureLoad = (code, dep, live, noWait) => {
+            const key = code + ":" + Math.round(dep / 60) + ":" + (live ? "l" : "") + (noWait ? "n" : "");
+            if (sureCache.has(key)) return sureCache.get(key);
+            const ex = new Set(), skipped = []; let l = null, odds = [];
+            for (let k = 0; k < 12; k++) {
+              l = live ? loadout(code, s, null, ex) : anyStock(() => loadout(code, s, null, ex));
+              if (!l.picks.length) { l = null; break; }
+              odds = l.picks.map(pk => Object.assign({ pk }, itemOdds(code, pk.it, pk.n, dep)));
+              const bad = odds.filter(o => o.p < SURE || (noWait && o.w));
+              if (!bad.length) break;
+              bad.forEach(o => { ex.add(o.pk.it.id); skipped.push({ it: o.pk.it, p: o.w ? o.c.p : o.p, wait: o.p >= SURE && o.w ? o.w.wait : 0 }); });
+              l = null;
+            }
+            let r = null;
+            if (l) {
+              const waitO = odds.filter(o => o.w).sort((a, b) => b.w.wait - a.w.wait)[0], wait = waitO ? waitO.w.wait : 0;
+              const exp = l.net - odds.reduce((t, o) => t + (1 - o.p) * o.pk.n * o.pk.it.unit, 0);
+              const topO = odds.reduce((a, b) => b.pk.n * b.pk.it.unit > a.pk.n * a.pk.it.unit ? b : a);
+              const risk = Object.assign({}, topO.c, { p: topO.p, top: topO.pk, backup: null, sure: true });
+              if (topO.w) risk.p0 = topO.c.p;
+              if (waitO) risk.wait = Object.assign({}, waitO.w, { it: waitO.pk.it, p0: waitO.c.p });
+              r = Object.assign({}, l, { exp, wait, expHour: exp / ((l.mins + wait) / 60), risk, skipped, out: outFor(code) });
+              if (wait > 0 && !noWait) { // a wait at the shop has to pay for itself against the best load that needs none
+                const alt = sureLoad(code, dep, live, true);
+                if (alt && val(alt) / spanMin(alt) >= val(r) / spanMin(r)) r = alt;
+              }
+            }
+            sureCache.set(key, r); return r;
+          };
           let start = now;
           if (w.state === "outbound" || w.state === "abroad") {
             const land = w.state === "outbound" ? w.landAt : now;
-            const l = withRisk(loadout(w.code, s), s, 0); // chance() counts only the time left until you land there
+            // chance() counts only the time left until you land there. Nothing likely? Then the best you can do there.
+            const l = (safe() && sureLoad(w.code, now, true)) || withRisk(loadout(w.code, s), s, 0);
             const back = land + (oneWay(w.code, s) + Number(cfg.transfer || 0) + (l.wait || 0)) * 60;
             steps.push({ code: w.code, leave: land, abroad: land, back, l, first: w.state });
             start = back;
@@ -3022,49 +3106,17 @@
           fixed.forEach(f => { const last = keep[keep.length - 1]; if (f.back > end + 30 || (last && f.leave < last.back)) dropped.push(f); else keep.push(f); });
           // Values use each item's usual availability (later trips can't use today's live stock).
           // Later trips can't use today's live stock, so an item sold out right now still counts (at its usual odds).
-          const anyStock = fn => { const rs = cfg.respectStock; cfg.respectStock = false; try { return fn(); } finally { cfg.respectStock = rs; } };
           const opts = enabledCountries().map(c => withOut(withRisk(anyStock(() => loadout(c, s)), s, 60), s)).filter(t => val(t) > 0 && t.mins <= W);
           // #91 Restock timing. For a trip whose main item restocks on a pattern (your log or the community
           // model), its odds depend on when you land: high just after a restock, low once it usually sells out.
           // Each step picks the best profit per minute among: leave now, or wait so you land just after the next
           // restock (and fly a short trip in the wait if one fits). Odds drift back to the usual average for
           // restocks further ahead, since each predicted restock is less certain than the one before.
-          const cycCache = new Map();
-          const cyc = (code, it) => {
-            const k = code + ":" + it.id; if (cycCache.has(k)) return cycCache.get(k);
-            let r = null;
-            const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id);
-            const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
-            if (nr && nr.min != null && C && C >= 30) {
-              const L = lasts(code, it, C);
-              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src };
-            }
-            cycCache.set(k, r); return r;
-          };
-          const pAt = (cy, T, base) => {
-            const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
-            const w = Math.exp(-Math.max(0, j) / 3), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
-            return Math.max(0, Math.min(1, base + (aim - base) * w));
-          };
-          const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
-          const liveCache = new Map();
+          // A trip leaving at `dep`: its consistent load (#126). The next trip (within 45 min) uses today's live stock.
           const valAt = (o, dep) => {
             if (!safe() || !o.risk) return { v: val(o), l: o };
-            if ((dep - now) / 60 <= 45) { // the next trip: today's live stock beats any pattern
-              const k = o.code + ":" + Math.round(dep / 60);
-              if (!liveCache.has(k)) liveCache.set(k, withOut(withRisk(loadout(o.code, s), s, Math.max(0, (dep - now) / 60)), s));
-              const l = liveCache.get(k); return { v: val(l), l, live: true };
-            }
-            const cy = cyc(o.code, o.risk.top.it); if (!cy) return { v: val(o), l: o };
-            const T = dep + oneWay(o.code, s) * 60, p = pAt(cy, T, o.risk.p);
-            let exp = p * o.net + (1 - p) * o.risk.backup.exp, wait = 0, rw = null;
-            const j = Math.floor((T - cy.R1) / cy.C), prev = cy.R1 + j * cy.C; // #119 the restock before you land, and the one after
-            if (p < 0.75) { // #125 land in a sold-out spell of a predictable item: sit it out if that pays better per hour
-              const w = waitPlan(o.code, o.risk.top.it, o.risk.top.n, s, {}, (T - now) / 60);
-              if (w) { const ew = w.p * o.net + (1 - w.p) * o.risk.backup.exp; if (ew / (o.mins + w.wait) > exp / o.mins) { exp = ew; wait = w.wait; rw = w; } }
-            }
-            const l = Object.assign({}, o, { exp, wait, expHour: exp / ((o.mins + wait) / 60), risk: Object.assign({}, o.risk, { p: rw ? rw.p : p, p0: rw ? p : undefined, wait: rw, cy: { j, prev, next: prev + cy.C, lasts: cy.D / 60, src: cy.Dsrc } }) });
-            return { v: val(l), l };
+            const live = (dep - now) / 60 <= 45, l = sureLoad(o.code, dep, live);
+            return l ? { v: val(l), l, live } : { v: 0, l: o, live };
           };
           // #96 You switched the next trip to the safer option: fly that first (as many times as it said), then
           // plan the rest of the day around it. The pick lapses once its trips should be over.
@@ -3091,7 +3143,8 @@
                 const cy = safe() && o.risk ? cyc(o.code, o.risk.top.it) : null; if (!cy) return;
                 const nl = nextLand(cy, t + oneWay(o.code, s) * 60), dep = nl.land - oneWay(o.code, s) * 60;
                 if (dep - t < 5 * 60 || dep - t > cy.C || dep + o.mins * 60 > gapEnd) return;
-                const r = valAt(o, dep), timed = { o, dep, r, restock: nl.restock };
+                const r = valAt(o, dep); if (!r.l.picks.some(p => p.it.id === o.risk.top.it.id)) return; // still unlikely: not worth timing
+                const timed = { o, dep, r, restock: nl.restock };
                 consider(r.v, dep - t + spanMin(r.l) * 60, timed);
                 opts.forEach((f, k) => { if (nowV[k] && spanMin(nowV[k].l) * 60 <= dep - t) consider(nowV[k].v + r.v, dep - t + spanMin(r.l) * 60, { o: f, dep: t, r: nowV[k] }); });
               });
@@ -3110,8 +3163,14 @@
             r.out.forEach(x => { x.spare = r.spare; steps.push(x); t = x.back; });
             if (f) { steps.push(f); t = f.back; } else idle = r.spare;
           });
+          const outUsed = new Set();
+          steps.forEach(x => {
+            const o = x.l && x.l.out; if (!o) return;
+            if (outUsed.has(o.it.id)) { x.l = Object.assign({}, x.l, { out: null }); if (x.now) x.now = x.l; } else outUsed.add(o.it.id);
+          });
           const total = steps.reduce((n, x) => n + val(x.l), 0);
-          return { steps, total, start, shownStart: steps.length && steps[0].first ? now : start, end, idle, W, dropped };
+          const idleFits = opts.some(o => o.mins <= idle); // a trip would fit in the empty time: it's empty because nothing was likely enough
+          return { steps, total, start, shownStart: steps.length && steps[0].first ? now : start, end, idle, idleFits, W, dropped };
         }
 
         // ---------- Formatting ----------
@@ -3778,13 +3837,13 @@
           if (!rows.length) return `<div class="sec">Export to ${esc(COUNTRIES[code].name)}</div><p class="msg">No prices loaded for this country's items yet.</p>`;
           return `<div class="sec">Export to ${esc(COUNTRIES[code].name)}</div>
             <div class="tw"><table class="it"><thead><tr><th>Market</th><th>Shop pays</th><th>Each</th></tr></thead><tbody>
-            ${rows.map(r => { const ok = r.each > 0, dim = ok && !r.short && !r.est ? "" : " out", altEach = r.alt ? r.pays - r.alt.price : 0;
-              const load = !ok ? (r.alt ? "not from market" : "loses money") : r.short ? `need ${short(r.need)}` : r.est ? `maybe ${r.n}× +${short(r.profit)}` : `${r.n}× ${short(r.need)} → +${short(r.profit)}`;
+            ${rows.map(r => { const ok = r.each > 0, dim = ok && !r.short && !r.est && !r.thin ? "" : " out", altEach = r.alt ? r.pays - r.alt.price : 0;
+              const load = !ok ? (r.alt ? "not from market" : "loses money") : r.short ? `need ${short(r.need)}` : r.est ? `maybe ${r.n}× +${short(r.profit)}` : r.thin ? `only 1 cheap listing: +${short(r.profit)}` : `${r.n}× ${short(r.need)} → +${short(r.profit)}`;
               return `<tr class="h${dim}"><td colspan="3"><span class="hl"><span class="n"><a href="${marketLink(r.it.id)}">${esc(r.it.name)}</a><span class="tag ${r.black ? "live" : "mu"}">${r.black ? "Black Market" : "75%"}</span>${ok && r.est ? '<span class="tag warn">unchecked</span>' : ok && !r.short && r.n < r.cap ? `<span class="tag mu">only ${r.n} cheap</span>` : ""}</span><span class="ld">${load}</span></span></td></tr>
                 <tr class="v${dim}${r.alt ? " na" : ""}"><td>${r.mkt > 0 ? short(r.mkt) : "—"}</td><td class="best">${short(r.pays)}</td><td class="${ok ? "pos" : "neg"}">${r.mkt > 0 ? short(r.each) : "—"}</td></tr>
                 ${r.alt ? `<tr class="a${dim}"><td colspan="3">${flagName(r.alt.from)} sells it for ${short(r.alt.price)}: +${short(altEach)} each if you bring it home first</td></tr>` : ""}`; }).join("")}
             </tbody></table></div>
-            <p class="msg">Buy on the Item Market, sell here. Profit counts only the listings cheaper than the shop pays, so Market is your real average cost. "Unchecked" = a guess from market value until you tap Refresh market prices; it isn't counted in the trip.</p>`;
+            <p class="msg">Buy on the Item Market, sell here. Profit counts only the listings cheaper than the shop pays, so Market is your real average cost. "Unchecked" = a guess from market value until you tap Refresh market prices; it isn't counted in the trip. Neither is an export that only one cheap listing pays for (someone else can buy it first), and listings count for ${BOOK_MIN} minutes after they're checked.</p>`;
         }
 
         // What to buy instead if the planned item(s) are gone when you land.
@@ -3849,7 +3908,7 @@
         // already counts if it's gone. The next trip has its own lines (Heads up / Stock outlook).
         function laterWhy(x, s) {
           const r = x.l.risk;
-          if (r && r.wait && !x.now && !x.first && !x.fixed && !x.timed) return `<div class="bk" data-stop="1">Lands ${clock(x.abroad)}${x.n > 1 ? " on the first trip" : ""}. ${esc(r.top.it.name)} is likely sold out then (${Math.round((r.p0 || 0) * 100)}%), but ${waitTxt(r, m => clock(Date.now() / 1000 + m * 60), (x.abroad - Date.now() / 1000) / 60).replace("<b>Wait at the shop:</b> ", "").replace(/^I/, "i")}</div>`;
+          if (r && r.wait && !x.now && !x.first && !x.fixed && !x.timed) return `<div class="bk" data-stop="1">Lands ${clock(x.abroad)}${x.n > 1 ? " on the first trip" : ""}. ${esc((r.wait.it || r.top.it).name)} ${(() => { const q = (r.wait.p0 != null ? r.wait.p0 : r.p0) || 0; return `${q < 0.45 ? "is likely" : "may be"} sold out then (${Math.round(q * 100)}% chance it's there)`; })()}, but ${waitTxt(r, m => clock(Date.now() / 1000 + m * 60), (x.abroad - Date.now() / 1000) / 60).replace("<b>Wait at the shop:</b> ", "").replace(/^I/, "i")}</div>`;
           if (!r || x.now || x.first || x.fixed || x.picked || x.timed || r.p >= 0.75) return "";
           const nm = esc(r.top.it.name), pct = Math.round(r.p * 100), c = r.cy;
           let t = `Lands ${clock(x.abroad)}${x.n > 1 ? " on the first trip" : ""}. `;
@@ -3861,6 +3920,13 @@
           const b = r.backup;
           t += b && b.picks.length ? ` If it's gone you'd buy ${loadText(b)} instead (about ${short(b.exp)}); the expected value already counts that.` : " Nothing else there is worth buying if it's gone.";
           return `<div class="bk${r.p < 0.45 ? " warn" : ""}" data-stop="1">${t}</div>`;
+        }
+        // #126 Items worth more each than something in the trip, left out because they're unlikely there.
+        function leftOut(l) {
+          const sk = l && l.skipped; if (!sk || !sk.length || !l.picks.length) return "";
+          const floor = Math.min(...l.picks.map(p => p.it.unit)), seen = new Set();
+          const list = sk.filter(x => x.it.unit > floor && !seen.has(x.it.id) && seen.add(x.it.id)).sort((a, b) => b.it.unit - a.it.unit).slice(0, 3);
+          return list.length ? `<div class="r2">Left out: ${list.map(x => `${esc(x.it.name)} (${x.wait ? `waiting ${dur(x.wait)} for it makes less` : `${Math.round(x.p * 100)}% likely when you land`})`).join(", ")}</div>` : "";
         }
         function planHTML(s) {
           const p = plan(s);
@@ -3875,7 +3941,7 @@
           p.steps.forEach(x => {
             const g = groups[groups.length - 1];
             const warned = y => y.now && y.now.risk && y.now.risk.p < 0.45; // keep a flagged next trip on its own line
-            if (g && !x.first && !g.first && !x.fixed && !g.fixed && !x.timed && !g.timed && !(x.wait >= 1) && !warned(g) && g.code === x.code && bucket(g) === bucket(x)) { g.n++; g.back = x.back; g.total += val(x.l); }
+            if (g && !x.first && !g.first && !x.fixed && !g.fixed && !x.timed && !g.timed && !(x.wait >= 1) && !warned(g) && g.code === x.code && bucket(g) === bucket(x) && loadText(g.l) === loadText(x.l) && !g.l.out === !x.l.out) { g.n++; g.back = x.back; g.total += val(x.l); }
             else groups.push(Object.assign({}, x, { n: 1, total: val(x.l) }));
           });
           const maxCost = Math.max(0, ...p.steps.map(x => Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket));
@@ -3883,7 +3949,7 @@
             const key = "p:" + i + ":" + x.code, isOpen = open.has(key), cost = Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket;
             return `<li data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
               <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk, x.first === "abroad" ? null : x.abroad)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
-              <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}
+              <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}${leftOut(x.l)}
               <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), spanMin(x.l))}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}. ${backupWhy(x.code, b, x.abroad)}` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p >= 0.45 && (x.now || x.l).risk.p < 0.75 && (x.now || x.l).risk.why !== "prior" ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}</div>` : ""}
@@ -3904,8 +3970,9 @@
             <div class="hero"><div><div class="big">${short(p.total)}</div><div class="sub">${safe() ? "expected, " : ""}${p.steps.length} trip${p.steps.length === 1 ? "" : "s"}</div></div>
               <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
             ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
-            ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No profitable round trip fits before ${clock(p.end)}. Try a later end time.</p>`}
-            <p class="msg">${safe() ? "Trips are valued at expected profit, timed to restocks where an item has a pattern" : "Assumes items are in stock when you land"}. Only the next trip uses live stock.</p>`;
+            ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No ${safe() ? `trip with items at least ${Math.round(sureMin() * 100)}% likely to be there` : "profitable round trip"} fits before ${clock(p.end)}. Try ${safe() ? "more countries, a later end time, or a lower <b>Plan: how sure</b> in ⚙" : "a later end time"}.</p>`}
+            ${p.steps.length && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}
+            <p class="msg">${safe() ? `Each trip only buys items at least ${Math.round(sureMin() * 100)}% likely to be there when you land${maxWait() ? " or after a short wait at the shop" : ""}, timed to restocks where an item has a pattern` : "Assumes items are in stock when you land"}. Only the next trip uses live stock.</p>`;
         }
 
         // Which outside downloads worked last time (also the quickest way to check them on a new device).
@@ -3942,6 +4009,7 @@
               <label for="ttp-tax">Market tax %<span class="h">Taken off sell prices</span></label><input class="n" id="ttp-tax" type="number" min="0" max="50" step="0.5" data-f="tax" value="${esc(cfg.tax)}">
               <label for="ttp-transfer">Minutes per trip to buy and sell</label><input class="n" id="ttp-transfer" type="number" min="0" max="60" data-f="transfer" value="${esc(cfg.transfer)}">
               <label for="ttp-maxWait">Wait abroad for a restock (minutes)<span class="h">Up to this long, only for items whose restock timing your log predicts well. 0 = never wait</span></label><input class="n" id="ttp-maxWait" type="number" min="0" max="120" data-f="maxWait" value="${esc(cfg.maxWait)}">
+              <label for="ttp-sureMin">Plan: how sure (%)<span class="h">Each Plan trip only buys items at least this likely to be in stock when you land, or after your wait. Higher = steadier, sometimes less money</span></label><input class="n" id="ttp-sureMin" type="number" min="50" max="95" step="5" data-f="sureMin" value="${esc(cfg.sureMin)}">
               <label for="ttp-safeRank">Safe ranking<span class="h">Rank trips by expected profit, counting the chance the main item is sold out when you land. Off = assume everything is in stock</span></label><input id="ttp-safeRank" type="checkbox" data-f="safeRank"${safe() ? " checked" : ""}>
               <label for="ttp-exports">Count exports<span class="h">Show what to sell on the flight out, and add the best one to each trip</span></label><input id="ttp-exports" type="checkbox" data-f="exports"${cfg.exports !== false ? " checked" : ""}>
               <label for="ttp-shopSale">Count shop sales<span class="h">Value an item at a Torn shop's price when that beats the market after your fee</span></label><input id="ttp-shopSale" type="checkbox" data-f="shopSale"${cfg.shopSale !== false ? " checked" : ""}>
@@ -4906,7 +4974,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.47.1";
+  const GM_VERSION = "1.48.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
