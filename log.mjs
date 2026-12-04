@@ -1,7 +1,8 @@
 // Torn abroad stock logger. Runs on GitHub Actions every 10 minutes: reads the public YATA and Prombot
 // stock feeds and keeps a 10-day history of each item's stock. No Torn API key is used.
-// Files: history.json (10 days) and recent.json (last 36 hours, small, what the planner downloads often).
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+// Files: history.json (10 days) and recent.json (last 36 hours, small, what the planner downloads often), plus
+// archive/YYYY-MM.json: one summary per UTC day, kept for good (see the end of this file).
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 
 const FEEDS = { yata: "https://yata.yt/api/v1/travel/export/", prom: "https://api.prombot.co.uk/api/travel" };
 const COUNTRIES = ["mex", "cay", "can", "haw", "uni", "arg", "swi", "jap", "chi", "uae", "sou"];
@@ -63,3 +64,60 @@ h.ts = Math.round(nowS);
 writeFileSync("history.json", JSON.stringify(h));
 writeFileSync("recent.json", JSON.stringify({ v: 1, ts: h.ts, up: h.up, s: cut(h.s, RECENT_MIN) }));
 console.log(`countries updated: ${changed}, items: ${Object.keys(h.s).length}`);
+
+// ===== Long-term archive: one summary per UTC day in archive/YYYY-MM.json, never pruned =====
+// A day is written 12 h after it ends (so most of its restocks have sold out by then), and any day the job missed is
+// filled in later while it's still in the 10-day history. Days already in an archive file are left alone, so if the files
+// ever fail to save, the next run simply writes them again.
+const GAP = 75; // minutes between two points of one item that mean the log had no data (flat stock still gets a point hourly)
+const DAY = 1440, dayStr = d => new Date(d * DAY * 60000).toISOString().slice(0, 10);
+const ABOUT = "One entry per UTC day. cov: minutes the log had data, per country. s: per country:itemId, [minutes in stock "
+  + "(while there was data), restocks], each restock [minute of the day (UTC), size, minutes since it sold out (null if unknown), "
+  + "minutes until it sold out again (null if unknown; negative = still in stock that many minutes later when the day was written)].";
+function archive() {
+  const keys = Object.keys(h.s); if (!keys.length) return 0;
+  const first = Math.floor(Math.min(...keys.map(k => h.s[k][0])) / DAY), ready = Math.floor((nowM - 12 * 60) / DAY) - 1;
+  let d = first;
+  if (d > ready) return 0;
+  // Each country's covered time: the union of its items' points, split where nothing came in for over GAP minutes.
+  const ranges = {};
+  const pts = {}; for (const k of keys) { const c = k.split(":")[0], a = h.s[k]; (pts[c] = pts[c] || []); for (let i = 0; i < a.length; i += 2) pts[c].push(a[i]); }
+  for (const [c, ts] of Object.entries(pts)) { ts.sort((x, y) => x - y); const r = []; for (const t of ts) { const l = r[r.length - 1]; if (l && t - l[1] <= GAP) l[1] = Math.max(l[1], t); else r.push([t, t]); } ranges[c] = r; }
+  const covered = (c, a, b) => (ranges[c] || []).reduce((n, [x, y]) => n + Math.max(0, Math.min(b, y) - Math.max(a, x)), 0);
+  const files = {}, dirty = new Set();
+  const file = ds => { const m = ds.slice(0, 7); if (!files[m]) { const f = `archive/${m}.json`; files[m] = existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : { v: 1, about: ABOUT, days: {} }; } return files[m]; };
+  let wrote = 0;
+  for (; d <= ready; d++) {
+    if (file(dayStr(d)).days[dayStr(d)]) continue;
+    const a0 = d * DAY, a1 = a0 + DAY, out = { cov: {}, s: {} };
+    for (const c of Object.keys(ranges)) { const m = covered(c, a0, a1); if (m) out.cov[c] = m; }
+    for (const k of keys) {
+      const a = h.s[k], ev = []; let inS = 0, seen = false, zeroAt = null;
+      for (let i = 0; i < a.length; i += 2) {
+        const t = a[i], q = a[i + 1], tp = i ? a[i - 2] : null, pq = i ? a[i - 1] : null, hole = tp != null && t - tp > GAP;
+        if (hole) zeroAt = null; // a restock and sell-out could hide in the hole
+        if (tp != null && !hole && pq > 0) inS += Math.max(0, Math.min(a1, t) - Math.max(a0, tp)); // stock pq held from tp to t
+        if (t >= a0 && t < a1) seen = true;
+        if (tp != null && q > pq + Math.max(25, pq * 0.25)) {
+          if (t >= a0 && t < a1) {
+            let lasted = null, j = i + 2;
+            for (; j < a.length; j += 2) { if (a[j] - a[j - 2] > GAP) break; if (a[j + 1] === 0) { lasted = a[j] - t; break; } }
+            if (j >= a.length) lasted = -(a[a.length - 2] - t);
+            ev.push([t - a0, q - pq, pq === 0 && zeroAt != null && !hole ? t - zeroAt : null, lasted]);
+          }
+          zeroAt = null;
+        }
+        if (q === 0 && pq > 0) zeroAt = hole ? null : t; // seen sold out (the first point of a series doesn't say when)
+        if (t >= a1) break;
+      }
+      if (seen || inS || ev.length) out.s[k] = ev.length ? [Math.round(inS), ev] : [Math.round(inS)];
+    }
+    file(dayStr(d)).days[dayStr(d)] = out; dirty.add(dayStr(d).slice(0, 7)); wrote++;
+  }
+  if (!wrote) return 0;
+  mkdirSync("archive", { recursive: true });
+  for (const m of dirty) writeFileSync(`archive/${m}.json`, JSON.stringify(files[m]));
+  return wrote;
+}
+try { const n = archive(); if (n) console.log(`archived ${n} day(s) to archive/`); }
+catch (e) { console.log("archive failed:", e.message); } // never stop the 10-minute log over the archive
