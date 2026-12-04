@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.45.0
+// @version      1.47.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2004,7 +2004,7 @@
           tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
-          blacklist: [], until: "23:00", from: "", safeRank: true, learn: true, shopHelper: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
+          blacklist: [], until: "23:00", from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
         };
         let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
         cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
@@ -3403,6 +3403,7 @@
           drawBar();
         }
         function drawBar() {
+          if (cfg.shopBar === false) { if (shopUI.bar) { shopUI.bar.remove(); shopUI.bar = null; } return; } // tags only
           const p = shopUI.plan; if (!p || shopUI.closed) return;
           if (!shopUI.bar) {
             shopUI.bar = document.createElement("div"); shopUI.bar.id = "ttp-shopbar"; shopUI.bar.setAttribute("role", "status");
@@ -3945,6 +3946,7 @@
               <label for="ttp-respectStock">Only buy what's in stock<span class="h">Off = assume a full load is always there</span></label><input id="ttp-respectStock" type="checkbox" data-f="respectStock"${cfg.respectStock ? " checked" : ""}>
               <label for="ttp-tct">Show Torn time (TCT)</label><input id="ttp-tct" type="checkbox" data-f="tct"${cfg.tct ? " checked" : ""}>
               <label for="ttp-shopHelper">Abroad shop helper<span class="h">Outlines the planned item in the foreign shop</span></label><input id="ttp-shopHelper" type="checkbox" data-f="shopHelper"${cfg.shopHelper ? " checked" : ""}>
+              <label for="ttp-shopBar">Plan box at the top of the shop<span class="h">Off = only the "Plan: buy" tags next to the items</span></label><input id="ttp-shopBar" type="checkbox" data-f="shopBar"${cfg.shopBar !== false ? " checked" : ""}>
               <label for="ttp-autoFill">Fill in the quantity<span class="h">You still tap Torn's Buy yourself</span></label><input id="ttp-autoFill" type="checkbox" data-f="autoFill"${cfg.autoFill ? " checked" : ""}>
             </div></div>
 
@@ -4011,6 +4013,7 @@
           cfg[f] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
           save(); render();
           if (f === "outside") refresh(true);
+          if (f === "shopBar") { shopUI.closed = false; drawBar(); } // shows or hides it on the shop right away
           if (f === "logRepo") { rlog = null; loadRemoteLog(true).then(render, render); }
         }
 
@@ -4804,6 +4807,8 @@
   .tah .pips{display:flex;gap:4px} .tah .pips i{flex:1;height:6px;border-radius:3px;background:var(--sf2)} .tah .pips i.on{background:var(--ok)} .tah .pips i.goal{box-shadow:inset 0 0 0 1px var(--ac)}
   .tah button.tool{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:12px 14px;border-radius:12px;background:var(--sf);border:1px solid var(--ln);min-width:0}
   .tah .tool .ic{font-size:24px;line-height:1;flex:none;width:30px;text-align:center}
+  .tah div.tool{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border-radius:12px;background:var(--sf);border:1px solid var(--ln);min-width:0}
+  .tah div.tool b{font-weight:900} .tah div.tool .seg{margin-top:8px} .tah div.tool .seg button{padding:6px 4px}
   .tah .tool .tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px} .tah .tool b{font-size:15px}
   .tah .tool small{font-size:12.5px;color:var(--mu);font-weight:500;line-height:1.3;overflow-wrap:anywhere}
   .tah .tool .ch{color:var(--mu);font-size:20px;flex:none} .tah .tool.off{opacity:.5}
@@ -4862,6 +4867,22 @@
     <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
 
   let showSettings = false;
+  // War Radar is its own script; it keeps its settings in localStorage. This row shows whether your faction is at
+  // war and switches the radar's mode (the radar picks it up at once from the "twr-mode" event).
+  function radarRow() {
+    if (!document.documentElement.dataset.twr) return ""; // War Radar 1.8.0+ not installed
+    const c = LS.get("twr_cfg", {}) || {}, md = ["war", "always", "off"].includes(c.mode) ? c.mode : "war";
+    const w = LS.get("twr_war", null), t = Date.now() / 1000;
+    const live = !!(w && !w.none && w.enemy && w.enemy.id && (!w.end || w.end > t));
+    const hm = x => { x = Math.max(0, x); const h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60); return h >= 24 ? Math.floor(h / 24) + "d " + h % 24 + "h" : h ? h + "h " + m + "m" : m + "m"; };
+    const kind = live && w.kind ? w.kind[0].toUpperCase() + w.kind.slice(1) + " war" : "War";
+    const warTxt = live ? `${kind} vs ${esc(w.enemy.name || "faction " + w.enemy.id)}${w.start > t ? ` starts in ${hm(w.start - t)}` : ""}` : "";
+    const msg = md === "off" ? "Off: no checks at all"
+      : md === "always" ? (warTxt ? warTxt + " · on" : "On all the time")
+      : live ? warTxt + " · on" : "Asleep: no war right now. Checks every 30 min and wakes up when one starts";
+    return `<div class="tool radar"><span class="ic">🎯</span><span class="tx"><b>War Radar</b><small>${msg}</small>
+      <span class="seg" role="radiogroup" aria-label="War Radar">${[["war", "Wars only"], ["always", "Always"], ["off", "Off"]].map(([k, l]) => `<button type="button" data-a="twr" data-v="${k}" class="${md === k ? "on" : ""}" role="radio" aria-checked="${md === k}">${l}</button>`).join("")}</span></span></div>`;
+  }
   function menuHTML() {
     const key = getKey();
     const row = m => {
@@ -4872,7 +4893,7 @@
     };
     return `${key ? "" : `<div class="card"><b>Add your API key</b><div class="keybox"><input id="tah-key" type="password" maxlength="16" placeholder="16-character API key" autocomplete="off"><button type="button" class="pri" data-a="savekey">Save</button></div>
         <p class="msg">Create one under Settings → API Keys in Torn. A Limited key unlocks every tool. Stored in this browser only, sent only to api.torn.com.</p>${tosHTML()}</div>`}
-      <div class="list">${mods.map(row).join("")}</div>
+      <div class="list">${mods.map(row).join("")}${radarRow()}</div>
       <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
       ${showSettings ? `<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div>
         <p class="msg">A tool you switch off stops completely after the page reloads.</p></div>
@@ -4881,7 +4902,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.45.0";
+  const GM_VERSION = "1.47.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
@@ -4889,6 +4910,11 @@
         else if (act === "settings") { showSettings = !showSettings; rerender("menu"); }
         else if (act === "savekey") { const v = document.getElementById("tah-key").value.trim(); if (v.length === 16) { setKey(v); location.reload(); } }
         else if (act === "forgetkey") { dropKey(); rerender("menu"); }
+        else if (act === "twr") {
+          const c = LS.get("twr_cfg", {}) || {}; c.mode = el.dataset.v; LS.set("twr_cfg", c);
+          document.dispatchEvent(new Event("twr-mode"));
+          rerender("menu"); setTimeout(() => rerender("menu"), 3000); // shows the war once the radar has checked
+        }
       },
       onChange(f, el) { if (f === "nervebanner") { const fl = LS.get("tmt_filters", {}) || {}; fl.nerveBanner = el.checked; LS.set("tmt_filters", fl); window.dispatchEvent(new CustomEvent("tah-nerve-banner", { detail: el.checked })); }
         else if (f === "mod") { modOn[el.dataset.id] = el.checked; LS.set("tah_mods", modOn); rerender("menu"); } },

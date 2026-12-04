@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.7.0
+// @version      1.8.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -35,6 +35,9 @@
   Always-on log (optional): a GitHub job of yours (war.mjs, next to the stock log) checks the enemy every 10 minutes
   around the clock and saves war.json in your repo; the radar reads it every 15 minutes and adds those hours to its own.
   Where: your faction's war page, your faction page, any faction's profile page (its member list), and player profiles.
+  Radar mode (⚙, or the 🎯 row in the Torn Addons menu): "Wars only" (default) keeps it asleep until your faction
+  has a war or one is coming up: no bar, no overlays, no alerts, just one war check every 30 minutes. It wakes up
+  by itself when a war is found and goes back to sleep after it ends. "Always" = on every time. "Off" = no calls at all.
 
   API use (Torn API terms): your key is only sent to api.torn.com, and nothing is stored anywhere else. The always-on
   log is a public file read from raw.githubusercontent.com; your key isn't sent there.
@@ -48,6 +51,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
+  document.documentElement.dataset.twr = "1.8.0"; // lets the Torn Addons menu show the radar's switch
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -126,7 +130,7 @@
   // ---------- Settings ----------
   const old = LS.get("tah_war", {}); // carry over watched targets and settings from the Torn Addons war radar
   const st = Object.assign({ on: false, offAt: 0, fid: old.fid || "", alertSec: old.alertSec || 20, every: old.every || 30, stars: old.stars || [],
-    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, auto: [], noauto: [], logRepo: "WazUpArcher1/torn-stock-log" }, LS.get("twr_cfg", {}));
+    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, mode: "war", auto: [], noauto: [], logRepo: "WazUpArcher1/torn-stock-log" }, LS.get("twr_cfg", {}));
   const save = () => LS.set("twr_cfg", st);
   if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
 
@@ -166,12 +170,16 @@
     const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
     if (pick) {
       const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
-      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target, start: Number(x.start) || 0 };
+      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target, start: Number(x.start) || 0, end: Number(x.end) || 0 };
     } else war = { ts: Date.now(), none: "Your faction has no war right now." };
     LS.set("twr_war", war);
     return war;
   }
   const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
+  // Radar mode: "war" = only while your faction has a war (or one is coming up), "always", or "off".
+  const mode = () => ["war", "always", "off"].includes(st.mode) ? st.mode : "war";
+  const atWar = () => !!(war && !war.none && war.enemy && war.enemy.id && (!war.end || war.end > now()));
+  const active = () => mode() === "always" || (mode() === "war" && atWar());
   const myFid = () => (mine && mine.fid) || 0;
   // Someone in your own faction: shown, but never starred or alerted.
   const isMine = id => { const f = facs[myFid()]; return !!(f && f.members[id]); };
@@ -428,6 +436,10 @@
     syncLS();
     try {
       if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
+      if (mode() === "off") throw "sleep";                                   // no calls at all
+      // Wars only: is there a war? Every 30 minutes (every 5 on the war page). Nothing else until there is.
+      if (mode() === "war") await loadWar(false, page().kind === "war" ? 5 * 60e3 : 30 * 60e3);
+      if (!active()) throw "sleep";
       const pg = page(), every = Math.max(15, Number(st.every) || 30) * 1000, want = new Set();
       if (st.on || pg.kind === "war") { if (!st.fid) await loadWar(false); const e = enemyId(); if (e) want.add(e); }
       if (pg.kind === "faction" && pg.fid) want.add(pg.fid);
@@ -441,9 +453,15 @@
       await checkHomes();
       await loadRemote().catch(() => {});
       if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
-    } catch (e) { err = e.message; }
+    } catch (e) { err = e === "sleep" ? "" : e.message; }
     busy = false;
     paint();
+  }
+  // Asleep: take every mark off the page, so Torn's own Status cells show again.
+  function clearUI() {
+    document.querySelectorAll(".twr-bar, .twr-o, .twr-bans").forEach(e => e.remove());
+    edges.forEach(e => e.remove()); edges.clear();
+    if (layer) { layer.remove(); layer = null; }
   }
 
   // ---------- Overlay ----------
@@ -592,6 +610,7 @@
     const set = el.querySelector(".set");
     const opt = k => [["off", "Off"], ["star", "★ watched"], ["all", "Every enemy"]].map(([v, x]) => `<option value="${v}"${st[k] === v ? " selected" : ""}>${x}</option>`).join("");
     const html = `
+        <label for="twr-mode">Radar <span class="m">(Wars only = asleep until your faction has a war)</span></label><select id="twr-mode" data-twr-f="mode"><option value="war"${mode() === "war" ? " selected" : ""}>Wars only</option><option value="always"${mode() === "always" ? " selected" : ""}>Always</option><option value="off"${mode() === "off" ? " selected" : ""}>Off</option></select>
         <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
         <label for="twr-repo">Always-on log <span class="m">(your GitHub repo, blank = off)</span></label><input id="twr-repo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="logRepo" value="${esc(st.logRepo)}" placeholder="owner/repo">
         <label for="twr-auto">Auto-★ enemies who are online</label><select id="twr-auto" data-twr-f="autoOn"><option value="1"${st.autoOn ? " selected" : ""}>On</option><option value="0"${st.autoOn ? "" : " selected"}>Off</option></select>
@@ -644,6 +663,7 @@
     if (b.scrollWidth > b.clientWidth + 1) { b.classList.add("s1"); if (b.scrollWidth > b.clientWidth + 1) { b.classList.remove("s1"); b.classList.add("s2"); } }
   }
   function paint() {
+    if (!active()) { if (document.querySelector(".twr-bar, .twr-o, .twr-bans, .twr-layer") || edges.size) clearUI(); return; }
     scan();
     document.querySelectorAll(".twr-o").forEach(b => {
       const id = Number(b.dataset.id), row = b.closest("li, tr"), own = isMine(id), e = row && !own && edgeFor(id, row);
@@ -684,7 +704,7 @@
     return true;
   }
   function alerts() {
-    if (!st.on) { events.length = 0; return; }
+    if (!st.on || !active()) { events.length = 0; return; }
     const t = now(), warn = Number(st.alertSec || 20), name = m => `${esc(m.name)} [${m.level}]`;
     let fired = false;
     const ids = new Set(st.stars.map(Number));
@@ -736,6 +756,7 @@
     const v = e.target.value.trim();
     if (f === "key") { if (/^[A-Za-z0-9]{16}$/.test(v)) LS.set("tah_key", v); e.target.value = ""; }
     else if (f === "fid") { st.fid = v; war = null; LS.del("twr_war"); }
+    else if (f === "mode") st.mode = ["war", "always", "off"].includes(v) ? v : "war";
     else if (f === "logRepo") { st.logRepo = v; remote = null; LS.del("twr_remote"); }
     else if (f === "alertSec") st.alertSec = Math.max(5, Math.min(300, Number(v) || 20));
     else if (f === "every") st.every = Math.max(15, Math.min(300, Number(v) || 30));
@@ -756,6 +777,8 @@
   }).observe(document.body, { childList: true, subtree: true });
   let lastHref = location.href;
   setInterval(() => { if (location.href !== lastHref) { lastHref = location.href; cycle(); } }, 1000);
+
+  document.addEventListener("twr-mode", () => { syncLS(); paint(); cycle(); });
 
   paint();
   cycle();
