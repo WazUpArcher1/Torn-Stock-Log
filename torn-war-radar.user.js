@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.6.1
+// @version      1.7.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
 // @connect      api.torn.com
+// @connect      raw.githubusercontent.com
 // @run-at       document-end
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
@@ -31,9 +32,12 @@
   Enemy online hours: as soon as your faction has a war (or one is coming up), the radar checks the enemy every
   10 minutes on any Torn page and logs when each member is active, from their "last action" time. The Hours
   button shows when they're usually online and offline, for the whole faction and each member.
+  Always-on log (optional): a GitHub job of yours (war.mjs, next to the stock log) checks the enemy every 10 minutes
+  around the clock and saves war.json in your repo; the radar reads it every 15 minutes and adds those hours to its own.
   Where: your faction's war page, your faction page, any faction's profile page (its member list), and player profiles.
 
-  API use (Torn API terms): your key is only sent to api.torn.com, and nothing is stored anywhere else.
+  API use (Torn API terms): your key is only sent to api.torn.com, and nothing is stored anywhere else. The always-on
+  log is a public file read from raw.githubusercontent.com; your key isn't sent there.
   One call fetches a whole faction's members. While a war or faction page is open, or the radar is on,
   that is one call per faction every 30 seconds (15 minimum). It shares the Torn Addons call budget, so
   the two scripts together stay under Torn's limit.
@@ -122,7 +126,7 @@
   // ---------- Settings ----------
   const old = LS.get("tah_war", {}); // carry over watched targets and settings from the Torn Addons war radar
   const st = Object.assign({ on: false, offAt: 0, fid: old.fid || "", alertSec: old.alertSec || 20, every: old.every || 30, stars: old.stars || [],
-    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, auto: [], noauto: [] }, LS.get("twr_cfg", {}));
+    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, auto: [], noauto: [], logRepo: "WazUpArcher1/torn-stock-log" }, LS.get("twr_cfg", {}));
   const save = () => LS.set("twr_cfg", st);
   if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
 
@@ -262,6 +266,51 @@
     A.polls++; A.first = A.first || t; A.last = t;
     LS.set("twr_act_" + fid, A);
   }
+  // ---------- Always-on log (optional) ----------
+  // war.json from your GitHub repo: the same per-member, per-day hour masks, logged every 10 minutes by the GitHub job
+  // even while Torn is closed. Read every 15 minutes and OR-ed into the radar's own log for that faction.
+  let remote = LS.get("twr_remote", null); // { repo, got (ms), ts (s, the job's last run), war, wars, err }
+  const logRepo = () => String(st.logRepo || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$|\/+$/g, "");
+  async function getText(url) {
+    try { const r = await fetch(url, { cache: "no-store" }); if (r.status === 404) return null; if (!r.ok) throw new Error("HTTP " + r.status); return await r.text(); }
+    catch (e) {
+      if (typeof window.PDA_httpGet !== "function") throw e;
+      const r = await window.PDA_httpGet(url); if (Number(r.status) === 404) return null; return r.responseText;
+    }
+  }
+  async function loadRemote() {
+    const repo = logRepo(); if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
+    remote = LS.get("twr_remote", remote);
+    if (remote && remote.repo === repo && Date.now() - remote.got < 15 * 60e3) return;
+    let d = null, bad = "";
+    try { const txt = await getText(`https://raw.githubusercontent.com/${repo}/main/war.json?t=${Math.floor(Date.now() / 60e3)}`); if (txt == null) bad = "none"; else d = JSON.parse(txt); }
+    catch (e) { bad = "not reached"; }
+    remote = { repo, got: Date.now(), ts: d ? Number(d.ts) || 0 : 0, war: (d && d.war) || null, wars: (d && d.wars) || "", err: bad || (d && d.err) || "" };
+    LS.set("twr_remote", remote);
+    const a = d && d.act; if (!a || !a.fid || !a.m) return;
+    const key = "twr_act_" + a.fid, A = LS.get(key, null) || { fid: a.fid, polls: 0, first: 0, last: 0, n: {}, m: {} };
+    Object.entries(a.m).forEach(([id, days]) => {
+      const r = A.m[id] || (A.m[id] = {});
+      Object.entries(days).forEach(([day, v]) => { const c = r[day] || (r[day] = [0, 0]); c[0] |= Number(v[0]) || 0; c[1] |= Number(v[1]) || 0; });
+      if (a.n && a.n[id]) A.n[id] = a.n[id];
+    });
+    const oldest = Math.floor(now() / 86400) - ACT_DAYS;
+    Object.values(A.m).forEach(r => Object.keys(r).forEach(day => { if (Number(day) < oldest) delete r[day]; }));
+    A.rpolls = Number(a.polls) || 0; A.rlast = Number(a.last) || 0;
+    const f = Math.min(A.first || Infinity, Number(a.first) || Infinity); A.first = isFinite(f) ? f : 0;
+    A.last = Math.max(A.last || 0, Number(a.last) || 0);
+    LS.set(key, A); act = null;
+  }
+  function remoteLine(A) {
+    const R = remote; if (!logRepo() || !R) return "";
+    if (R.err === "none") return `<div class="m">Always-on log: not set up yet (no war.json in ${esc(R.repo)}).</div>`;
+    if (R.err === "not reached") return `<div class="m">Always-on log: couldn't reach GitHub; trying again in 15 minutes.</div>`;
+    const e = enemyId(), w = R.war;
+    return `<div class="m">Always-on log (GitHub): ${R.ts ? `last check ${dur(now() - R.ts)} ago${now() - R.ts > 3600 ? " ⚠ the job hasn't run for over an hour" : ""}` : "no checks yet"}`
+      + `${A && A.rpolls ? ` · ${A.rpolls} checks` : ""} · ${w ? `logging ${esc(w.name || w.id)}${w.src === "typed" ? " (from ENEMY_FACTION)" : ""}` : "no war found"}.`
+      + `${R.wars && R.wars !== "ok" ? ` Its key can't see your faction's wars (${esc(R.wars)}), so give it the enemy once: on GitHub, Settings → Secrets and variables → Actions → Variables → New repository variable ENEMY_FACTION = the enemy faction's ID.` : ""}`
+      + `${w && e && w.id !== e ? ` That isn't the radar's enemy (${e}), so its hours aren't shown here.` : ""}${R.err ? ` Error: ${esc(R.err)}` : ""}</div>`;
+  }
   // Local hour (your phone's time zone) for a UTC hour.
   const tzShift = () => Math.round(-new Date().getTimezoneOffset() / 60);
   const hr12 = h => (h % 12 || 12) + (h < 12 ? "a" : "p");
@@ -289,7 +338,7 @@
   function hoursHTML() {
     const e = enemyId(); if (!e) return `<div class="m">No war enemy yet. Logging starts when your faction gets a war.</div>`;
     const A = actFor(e);
-    if (!A.polls) return `<div class="m">Logging starts with the next check of the enemy.</div>`;
+    if (!A.polls && !A.rpolls) return `<div class="m">Logging starts with the next check of the enemy.</div>${remoteLine(A)}`;
     const per = Object.keys(A.m).map(id => ({ id, name: A.n[id] || id, loc: hoursOf(A, id) }));
     const tot = Array.from({ length: 24 }, (_, h) => per.reduce((s, p) => [s[0] + p.loc[h][0], s[1] + p.loc[h][1]], [0, 0]));
     const rate = ([a, o]) => o ? a / o : null, nowH = new Date().getHours();
@@ -304,10 +353,11 @@
         if (!pick || (best ? r < pick.r : r > pick.r)) pick = { h, r }; }
       return pick ? `${hr12(pick.h)}–${hr12((pick.h + 3) % 24)} (${Math.round(pick.r * 100)}% active)` : null; };
     const quiet = win(true), busy = win(false), days = Math.max(1, Math.round((A.last - A.first) / 86400 * 10) / 10);
-    let out = `<div class="m">Enemy activity by hour, your time · ${days} day${days === 1 ? "" : "s"} logged · ${A.polls} checks</div>
+    let out = `<div class="m">Enemy activity by hour, your time · ${days} day${days === 1 ? "" : "s"} logged · ${A.polls + (A.rpolls || 0)} checks</div>
       <svg viewBox="0 0 ${W} ${H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${bars}${labels}</svg>
       <div>${quiet ? `Quietest 3 hours: <b>${quiet}</b>` : `<span class="m">Not enough data yet for quiet hours. It fills in as the radar checks them over a few days.</span>`}${busy ? `<br>Busiest: ${busy}` : ""}</div>
       <div class="m">Grey = little data yet. It logs while Torn is open on your phone, but each check also shows when every enemy last did anything, so hours you're away fill in too.</div>
+      ${remoteLine(A)}
       <button type="button" data-twr="hrsList" style="margin-top:6px">${hrsList ? "Hide members" : `Each member (${per.length})`}</button>`;
     if (hrsList) {
       // Members most likely offline right now first.
@@ -389,6 +439,7 @@
       }
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
       await checkHomes();
+      await loadRemote().catch(() => {});
       if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
     } catch (e) { err = e.message; }
     busy = false;
@@ -536,12 +587,13 @@
     const hb = el.querySelector('[data-twr="hrs"]'), hp = el.querySelector(".hrs");
     hb.style.display = pg.kind === "profile" || !enemyId() ? "none" : "";
     hb.className = el.classList.contains("hopen") ? "on2" : "";
-    if (el.classList.contains("hopen")) { const A = enemyId() && actFor(enemyId()), k = [A && A.last, new Date().getHours(), hrsList].join(":"); if (hp._k !== k) { hp._k = k; hp.innerHTML = hoursHTML(); } }
+    if (el.classList.contains("hopen")) { const A = enemyId() && actFor(enemyId()), k = [A && A.last, new Date().getHours(), hrsList, remote && remote.got].join(":"); if (hp._k !== k) { hp._k = k; hp.innerHTML = hoursHTML(); } }
     // Settings only change when you change them, and never while you're typing in one.
     const set = el.querySelector(".set");
     const opt = k => [["off", "Off"], ["star", "★ watched"], ["all", "Every enemy"]].map(([v, x]) => `<option value="${v}"${st[k] === v ? " selected" : ""}>${x}</option>`).join("");
     const html = `
         <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
+        <label for="twr-repo">Always-on log <span class="m">(your GitHub repo, blank = off)</span></label><input id="twr-repo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="logRepo" value="${esc(st.logRepo)}" placeholder="owner/repo">
         <label for="twr-auto">Auto-★ enemies who are online</label><select id="twr-auto" data-twr-f="autoOn"><option value="1"${st.autoOn ? " selected" : ""}>On</option><option value="0"${st.autoOn ? "" : " selected"}>Off</option></select>
         ${ALERTS.map(([k, label]) => `<label for="twr-${k}">Alert: ${label}</label><select id="twr-${k}" data-twr-f="${k}">${opt(k)}</select>`).join("\n        ")}
         <label for="twr-as">Seconds of warning <span class="m">(hospital and landing)</span></label><input id="twr-as" type="number" inputmode="numeric" data-twr-f="alertSec" value="${esc(st.alertSec)}">
@@ -684,6 +736,7 @@
     const v = e.target.value.trim();
     if (f === "key") { if (/^[A-Za-z0-9]{16}$/.test(v)) LS.set("tah_key", v); e.target.value = ""; }
     else if (f === "fid") { st.fid = v; war = null; LS.del("twr_war"); }
+    else if (f === "logRepo") { st.logRepo = v; remote = null; LS.del("twr_remote"); }
     else if (f === "alertSec") st.alertSec = Math.max(5, Math.min(300, Number(v) || 20));
     else if (f === "every") st.every = Math.max(15, Math.min(300, Number(v) || 30));
     else if (ALERTS.some(([k]) => k === f)) st[f] = ["off", "star", "all"].includes(v) ? v : "star";
