@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 24
       - run: node log.mjs
       - name: War log
         run: node war.mjs
@@ -33,5 +33,11 @@ jobs:
           if [ -f war.json ]; then git add war.json; fi
           git diff --cached --quiet && exit 0
           git commit -m "stock log"
-          git pull --rebase --quiet || true
-          git push
+          # GitHub now and then drops a push (exit code 128). Try 3 times, catching up with anything pushed meanwhile.
+          for i in 1 2 3; do
+            git pull --rebase --quiet || { git rebase --abort 2>/dev/null || true; }
+            git push --quiet && exit 0
+            echo "Push failed (try $i of 3)"
+            sleep $((i * 10))
+          done
+          exit 1
