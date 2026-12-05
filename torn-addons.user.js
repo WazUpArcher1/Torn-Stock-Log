@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.48.1
+// @version      1.50.0
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -62,10 +62,13 @@
   async function fetchTorn(url, prio) {
     await slot(prio || "normal");
     let d;
-    try { d = await (await fetch(url)).json(); }
-    catch (e) {
-      if (typeof window.PDA_httpGet === "function") { const r = await window.PDA_httpGet(url); d = JSON.parse(r.responseText); }
-      else throw new Error("Couldn't reach api.torn.com.");
+    const late = () => sleep(20000).then(() => { throw new Error("Torn API didn't answer in 20 s; try again."); }); // never wait forever
+    try {
+      const ac = typeof AbortController === "function" ? new AbortController() : null, t = ac ? setTimeout(() => ac.abort(), 20000) : 0;
+      try { d = await Promise.race([fetch(url, ac ? { signal: ac.signal } : undefined).then(r => r.json()), late()]); } finally { clearTimeout(t); }
+    } catch (e) {
+      if (typeof window.PDA_httpGet === "function") d = await Promise.race([window.PDA_httpGet(url).then(r => JSON.parse(r.responseText)), late()]);
+      else throw new Error(/abort|20 s/i.test(String(e && (e.name + e.message))) ? "Torn API didn't answer in 20 s; try again." : "Couldn't reach api.torn.com.");
     }
     if (d && d.error) {
       const c = d.error.code;
@@ -831,7 +834,6 @@
           const budget = Math.max(1, Number(state.nerveBudget) || NERVE_PER_DAY);
           const full = state.planScope !== "next";
           const dayOf = n => Math.max(1, Math.ceil(n / budget));
-          const seg = segHTML;
 
           // Headline + milestones
           const totalDays = dayOf(plan.total);
@@ -2159,6 +2161,7 @@
           try { d = await api("user/?selections=profile,perks,money,travel"); }
           catch (e) { if (e.code === 16 || e.code === 4) d = await api("user/?selections=profile,travel"); else throw e; }
           me = { cash: d.money_onhand, travel: d.travel || null, status: d.status || null, perks: parsePerks(d), fetched: Date.now() };
+          try { const w0 = where(); if (w0.code) LS.set("ttp_lastabroad", { code: w0.code, t: Date.now() / 1000 }); recordFlight(me.travel); } catch (e) {} // #63
           LS.set("ttp_where", Object.assign({ t: Date.now() }, where())); // lets the shop helper skip API calls when you're home
           meLast = { perks: me.perks, t: Date.now() }; LS.set("ttp_me", meLast);
         }
@@ -2252,6 +2255,7 @@
           if (force) { checkedAt = Date.now(); setTimeout(render, 8000); } // says what Refresh found, for a few seconds
           render();
           autoCheckExports();
+          loadArchive(force).then(ok => { if (ok) render(); }).catch(() => {}); // #70
         }
 
         // Look up the Item Market price for these items (one API call each): the average of the five cheapest
@@ -2353,6 +2357,8 @@
           saveHist();
         }
         const median = arr => arr.length ? arr.slice().sort((x, y) => x - y)[Math.floor(arr.length / 2)] : null;
+        // Two sold-out readings close enough to be one sold-out spell: within 90 min, or up to 7 h apart where the log is thinned.
+        const sameSpell = (t0, t1) => t1 - t0 <= 90 || (t1 - t0 <= 420 && t0 < minNow() - FULL_MIN + 30);
         const nextTick = m => { const abs = hist.base + m; return Math.ceil(abs / 15) * 15 - hist.base; }; // restocks land on :00/:15/:30/:45
 
         // What the log says about one item: share of time in stock, sell rate, usual wait before a restock.
@@ -2367,7 +2373,7 @@
             let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
             P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(45, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
             // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
-            const rates = [], waits = [], peaks = [], lasts = [];
+            const rates = [], waits = [], peaks = [], lasts = [], lastsT = [];
             let peak = null, zeroAt = null;
             for (let i = 1; i < P.length; i++) {
               const [t0, q0] = P[i - 1], [t1, q1] = P[i];
@@ -2376,10 +2382,10 @@
                 if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
                 zeroAt = null;
               } else if (q0 === 0 && q1 === 0) {
-                if (t1 - t0 > 90) zeroAt = null; // a gap while empty: a whole restock may have come and gone unseen
+                if (!sameSpell(t0, t1)) zeroAt = null; // a gap while empty: a whole restock may have come and gone unseen
               } else if (q1 === 0 && q0 > 0) {
                 zeroAt = t1 - t0 <= 90 ? t0 + (t1 - t0) / 2 : null;
-                if (peak && zeroAt != null && zeroAt > peak[0]) { rates.push(peak[1] / (zeroAt - peak[0])); lasts.push(zeroAt - peak[0]); }
+                if (peak && zeroAt != null && zeroAt > peak[0]) { rates.push(peak[1] / (zeroAt - peak[0])); lasts.push(zeroAt - peak[0]); lastsT.push([peak[0], zeroAt - peak[0]]); }
                 peak = null;
               }
             }
@@ -2398,10 +2404,146 @@
             if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && P[i][0] - P[i - 1][0] <= 90) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
             const histRate = median(rates);
             r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
-              peak: median(peaks), sellMin: median(lasts), restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
+              peak: median(peaks), sellMin: median(lasts), lastsT, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
           }
           trendCache.set(k, r);
           return r;
+        }
+
+        // ---------- #70 #105 Longer memory: time-of-day patterns and restock windows ----------
+        // Your log (10 days) and the stock log's archive (one summary per UTC day, kept for good by the GitHub job) give, per
+        // item: minutes in stock in each hour of the day, every wait from selling out to the next restock, and how long each
+        // restock lasted at what time of day. Archive days count only once they're older than your 10-day log, so nothing is
+        // counted twice; the archive adds a day every day, so this sharpens over time.
+        const HR = m => Math.floor(((((hist.base + m) % 1440) + 1440) % 1440) / 60); // UTC hour of a log minute
+        // Minutes in stock / logged per day and hour, from your log's readings. Gaps over 90 min that change between in and out
+        // of stock are unknown; long same-status runs are thinned readings and count.
+        function histDays(k) {
+          const ck = "d:" + k; if (trendCache.has(ck)) return trendCache.get(ck);
+          const a = hist.s[k] || [], days = new Map();
+          const add = (t0, t1, v) => {
+            for (let t = t0; t < t1;) {
+              const abs = hist.base + t, e = Math.min(t1, t + (60 - (((abs % 60) + 60) % 60) || 60)), day = Math.floor(abs / 1440), h = HR(t);
+              let d = days.get(day); if (!d) days.set(day, d = { i: new Array(24).fill(0), c: new Array(24).fill(0) });
+              d.c[h] += e - t; d.i[h] += (e - t) * v; t = e;
+            }
+          };
+          for (let i = 0; i + 3 < a.length; i += 2) {
+            const t0 = a[i], q0 = a[i + 1], t1 = a[i + 2], q1 = a[i + 3], d = t1 - t0;
+            if (d <= 0 || d > 420 || (d > 90 && (q0 > 0) !== (q1 > 0))) continue;
+            if ((q0 > 0) === (q1 > 0)) add(t0, t1, q0 > 0 ? 1 : 0); else { add(t0, t0 + d / 2, q0 > 0 ? 1 : 0); add(t0 + d / 2, t1, q1 > 0 ? 1 : 0); }
+          }
+          trendCache.set(ck, days); return days;
+        }
+        // The long run: in stock per hour over your whole log plus the archive. `daily` is set only when the hour of the day
+        // really predicts this item: predicting each logged day from the others must beat the all-day share by 3%.
+        function longRun(code, id) {
+          const k = code + ":" + id, ck = "L:" + k; if (trendCache.has(ck)) return trendCache.get(ck);
+          const days = histDays(k), ap = arch && arch.p && arch.p[k];
+          const I = new Array(24).fill(0), C = new Array(24).fill(0), sum = x => x.reduce((t, v) => t + v, 0);
+          days.forEach(d => { for (let h = 0; h < 24; h++) { I[h] += d.i[h]; C[h] += d.c[h]; } });
+          if (ap && ap.n) for (let h = 0; h < 24; h++) { I[h] += ap.i[h]; C[h] += ap.n * 60; }
+          let r = null;
+          if (sum(C) >= 12 * 60) {
+            const K = 1200, all = sum(I) / sum(C); // hours with little data lean on the all-day share
+            const at = (Ii, Ci, base, h) => { let a = 0, c = 0; [[-2, .25], [-1, .5], [0, 1], [1, .5], [2, .25]].forEach(([o, w]) => { const x = (h + o + 24) % 24; a += w * Ii[x]; c += w * Ci[x]; }); return (a + K * base) / (c + K); };
+            let eh = 0, ea = 0, nd = 0;
+            if (days.size >= 5) days.forEach(d => {
+              const Io = I.map((v, h) => v - d.i[h]), Co = C.map((v, h) => v - d.c[h]), so = sum(Co); if (so < 600) return;
+              const ao = sum(Io) / so; nd++;
+              for (let h = 0; h < 24; h++) if (d.c[h] > 0) { const y = d.i[h] / d.c[h]; eh += d.c[h] * (at(Io, Co, ao, h) - y) ** 2; ea += d.c[h] * (ao - y) ** 2; }
+            });
+            const daily = nd >= 5 && eh < ea * 0.97;
+            r = { all, daily, at: h => daily ? at(I, C, all, h) : all, days: days.size + (ap ? ap.n : 0), I, C };
+          }
+          trendCache.set(ck, r); return r;
+        }
+        // Odds of being in stock at log minute A with nothing more specific to go on: half the last 24 h, half the long run
+        // (by hour of day where that's proven). Tested on your log, this beat the last 24 h alone.
+        function baseShare(code, id, A) {
+          const tr = trend(code, id), L = longRun(code, id), s24 = tr && tr.span >= 6 * 60 ? tr.inStock : null, lr = L ? L.at(HR(A)) : null;
+          const v = s24 != null && lr != null ? (s24 + lr) / 2 : s24 != null ? s24 : lr;
+          return v == null ? null : Math.min(0.95, v);
+        }
+        // Every wait from selling out to the next restock: your log's, plus the archive's older ones.
+        function waitSamples(code, id) {
+          const tr = trend(code, id), ap = arch && arch.p && arch.p[code + ":" + id];
+          return (tr && tr.waits ? tr.waits : []).concat(ap && ap.w ? ap.w : []);
+        }
+        // How long a restock landing at log minute R usually lasts: from restocks within 3 h of that time of day once there
+        // are 4+ (overnight restocks last longer), otherwise the all-day figure.
+        function lastsAt(code, it, R, cycleMin) {
+          const tr = trend(code, it.id), ap = arch && arch.p && arch.p[code + ":" + it.id], tod = m => (((hist.base + m) % 1440) + 1440) % 1440, T = tod(R);
+          const near = m => { const d = Math.abs(m - T); return Math.min(d, 1440 - d) <= 180; };
+          const xs = ((tr && tr.lastsT) || []).filter(([t]) => near(tod(t))).map(x => x[1]).concat(((ap && ap.l) || []).filter(([m]) => near(m)).map(x => x[1]));
+          return xs.length >= 4 ? { min: median(xs), src: "your log at that time of day" } : lasts(code, it, cycleMin);
+        }
+        // #105 How steady an item's restocks are, from the spread of its waits (middle half within a 15-minute tick or 30% of
+        // the usual wait = steady; within 45 min or 60% = fairly steady; otherwise irregular).
+        function regularity(code, id) {
+          const w = waitSamples(code, id).slice().sort((p, q) => p - q), n = w.length; if (n < 3) return null;
+          const mid = w[n >> 1] || 1, iqr = w[Math.floor(n * 0.75)] - w[Math.floor(n * 0.25)];
+          return { label: iqr <= Math.max(15, 0.3 * mid) ? "steady" : iqr <= Math.max(45, 0.6 * mid) ? "fairly steady" : "irregular", n, mid, lo: w[Math.floor(n * 0.1)], hi: w[Math.min(n - 1, Math.floor(n * 0.9))] };
+        }
+        // #105 Odds an item that sold out at log minute E is there when you land at A, over every wait your log has seen (not
+        // just the usual one), so an irregular item gets honest middling odds instead of yes or no. If the restock has likely
+        // sold out and come back again by then, the item's usual share for that time counts. lo-hi: when 80% of restocks came.
+        function backOdds(code, it, E, A) {
+          const ws = waitSamples(code, it.id); if (ws.length < 3) return null;
+          const tr = trend(code, it.id), wMed = median(ws), share = baseShare(code, it.id, A), cycle = tr && tr.sellMin ? wMed + tr.sellMin : null;
+          const ticks = ws.map(w => nextTick(E + w)).sort((a, b) => a - b);
+          let sum = 0, by = 0;
+          ticks.forEach(R => {
+            if (R > A) return; by++;
+            const L = lastsAt(code, it, R, cycle), gap = A - R;
+            sum += L ? (gap <= L.min + wMed ? restockOdds(gap, L.min, L.src === "guess") : share != null ? share : 0.5) : gap < 30 ? 0.8 : share != null ? share : 0.5;
+          });
+          const q = f => ticks[Math.min(ticks.length - 1, Math.floor(f * ticks.length))];
+          return { p: sum / ticks.length, by: by / ticks.length, lo: q(0.1), hi: q(0.9), n: ticks.length };
+        }
+        // #70 The archive, boiled down per item: minutes in stock per UTC hour over whole days (n days), and the waits and
+        // lasting times (with the restock's minute of the day). Loaded at most every 6 hours.
+        let arch = LS.get("ttp_arch", null); // { repo, got, first, days, p: { "code:id": { i: [24], n, w: [...], l: [[minOfDay, min], ...] } } }
+        // One archived day's in-stock spans (minutes of the day), or null if they can't be pieced together.
+        function dayIntervals(rs, inMin) {
+          if (!rs.length) return inMin >= 1380 ? [[0, 1440]] : inMin <= 5 ? [] : null;
+          const iv = [], f = rs[0];
+          if (f[2] != null && f[0] - f[2] > 0) iv.push([0, f[0] - f[2]]); // left over from the day before, until it sold out
+          for (let i = 0; i < rs.length; i++) {
+            const r = rs[i], L = r[3], nx = rs[i + 1];
+            const end = L != null && L > 0 ? r[0] + L : L != null && L < 0 ? 1440 : nx && nx[2] != null ? nx[0] - nx[2] : null;
+            if (end == null) return null;
+            iv.push([r[0], Math.min(1440, Math.max(r[0], end))]);
+          }
+          return iv;
+        }
+        async function loadArchive(force) {
+          const repo = logRepo(); if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return false;
+          if (arch && arch.repo === repo && Date.now() - arch.got < (force ? 60 : 360) * 60e3) return false;
+          const months = [], d = new Date(); d.setUTCDate(1);
+          for (let i = 0; i < 2; i++) { months.push(d.toISOString().slice(0, 7)); d.setUTCMonth(d.getUTCMonth() - 1); }
+          const files = await Promise.all(months.map(m => timed(crossGet(`https://raw.githubusercontent.com/${repo}/main/archive/${m}.json?t=${Math.floor(Date.now() / 36e5)}`), 20000).catch(() => null)));
+          let first = Infinity; Object.values(hist.s).forEach(a => { if (a.length) first = Math.min(first, a[0]); });
+          const firstDay = isFinite(first) ? new Date((hist.base + first) * 60e3).toISOString().slice(0, 10) : "9999-99-99";
+          const p = {}; let nDays = 0;
+          files.forEach(f => { if (!f || !f.days) return; Object.entries(f.days).forEach(([day, D]) => {
+            if (day >= firstDay || !D || !D.s) return; nDays++;
+            Object.entries(D.s).forEach(([k, e]) => {
+              const code = k.split(":")[0]; if (!COUNTRIES[code] || !Array.isArray(e)) return;
+              const rs = Array.isArray(e[1]) ? e[1].slice().sort((x, y) => x[0] - y[0]) : [], q = p[k] || (p[k] = { i: new Array(24).fill(0), n: 0, w: [], l: [] });
+              rs.forEach(r => { if (r[2] != null) q.w.push(r[2]); if (r[3] > 0) q.l.push([r[0], r[3]]); });
+              if (!D.cov || !(D.cov[code] >= 1380)) return; // whole days only for the hours
+              const inMin = Number(e[0]) || 0, iv = dayIntervals(rs, inMin); if (!iv) return;
+              if (Math.abs(iv.reduce((t, [a, b]) => t + b - a, 0) - inMin) > 90) return; // doesn't add up: skip that day
+              iv.forEach(([a, b]) => { for (let t = a; t < b;) { const h = Math.min(23, Math.floor(t / 60)), e2 = Math.min(b, (h + 1) * 60); q.i[h] += e2 - t; t = e2; } });
+              q.n++;
+            });
+          }); });
+          Object.values(p).forEach(q => { q.w = q.w.slice(-60); q.l = q.l.slice(-60); q.i = q.i.map(Math.round); });
+          arch = { repo, got: Date.now(), first: firstDay, days: nDays, p };
+          if (JSON.stringify(arch).length < 200e3) LS.set("ttp_arch", arch); else LS.del("ttp_arch"); // big: keep it in memory only (it reloads)
+          trendCache.clear();
+          return true;
         }
 
         // Chance the item still has `need` units when you land, if you leave `leaveIn` minutes from now.
@@ -2425,17 +2567,17 @@
         // A guessed L (no log of this item yet) gives a softer curve.
         const restockOdds = (gap, L, guess) => 0.05 + 0.8 / (1 + Math.exp((Math.max(0, gap) - L) / ((guess ? 0.35 : 0.15) * L + 3)));
         // Landing `gap` minutes after a restock: the odds above, if how long a restock lasts is known or can be guessed.
-        function fresh(code, it, gap) {
+        function fresh(code, it, gap, R) { // R: the restock's log minute, if known (#70 lasting time by time of day)
           const tr = trend(code, it.id), x = outside(code, it.id);
           const cyc = x && x.interval ? x.interval : tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null;
-          const L = lasts(code, it, cyc);
+          const L = R != null ? lastsAt(code, it, R, cyc) : lasts(code, it, cyc);
           return L && L.min > 0 ? { p: restockOdds(gap, L.min, L.src === "guess"), lasts: L.min, lsrc: L.src, gap: Math.max(0, gap) } : {};
         }
         function chanceAt(code, it, need, s, leaveIn, eta) {
           const ow = eta != null ? eta : oneWay(code, s), arrive = leaveIn + ow;
           const tr = trend(code, it.id), x = outside(code, it.id);
           const learned = tr && tr.span >= 6 * 60;
-          if (leaveIn > 45) return learned && tr.inStock != null ? { p: Math.min(0.95, tr.inStock), why: "share", tr } : { p: prior(ow), why: "prior", tr };
+          if (leaveIn > 45) { const b = baseShare(code, it.id, minNow() + arrive); return b != null ? { p: b, why: "share", tr } : { p: prior(ow), why: "prior", tr }; } // #70
           const own = !!tr && tr.span >= 60;                    // this device's log can project the item
           if (!own && !x) return { p: prior(ow), why: "prior", tr };
           const age = own ? Math.max(0, minNow() - tr.last) : Math.max(0, ageMin(code) || 0); // minutes since the reading
@@ -2447,7 +2589,11 @@
               if (left >= need) return { p: soft(0.9), why: "left", left, tr, rate, ext };
               if (left > 0) return { p: 0.55, why: "left", left, tr, rate, ext };
               const out = it.qty / rate - age; // minutes from now until it's empty
-              if (own && tr.wait != null) { if (out + tr.wait < arrive - 5) return Object.assign({ p: 0.45, why: "refill", out, back: out + tr.wait, tr, rate, ext }, fresh(code, it, arrive - out - tr.wait)); }
+              if (own && tr.wait != null) {
+                const back = out + tr.wait, bo = backOdds(code, it, minNow() + out, minNow() + arrive), fr = back < arrive - 5 ? fresh(code, it, arrive - back, minNow() + back) : {};
+                if (bo) return Object.assign(fr, { p: soft(bo.p), why: back < arrive - 5 ? "refill" : "gone", out, back, win: bo, tr, rate, ext }); // #105 every wait seen
+                if (back < arrive - 5) return Object.assign({ p: 0.45, why: "refill", out, back, tr, rate, ext }, fr);
+              }
               else if (x && x.next != null && x.next < arrive - 5) return Object.assign({ p: 0.45, why: "refillx", out, back: x.next, src: x.src, tr, rate, ext }, fresh(code, it, arrive - x.next));
               return { p: soft(0.1), why: "gone", out, tr, rate, ext };
             }
@@ -2455,8 +2601,10 @@
             return { p: learned ? Math.min(0.95, Math.max(0.8, tr.inStock || 0)) : 0.8, why: "steady", tr };
           }
           if (own && tr.wait != null && tr.emptySince != null) {
-            const back = nextTick(tr.emptySince + tr.wait) - minNow();
-            return back <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back, tr }, fresh(code, it, arrive - back)) : { p: 0.05, why: "empty", back, tr };
+            const back = nextTick(tr.emptySince + tr.wait) - minNow(), fr = back <= arrive - 5 ? fresh(code, it, arrive - back, minNow() + back) : {};
+            const bo = backOdds(code, it, tr.emptySince, minNow() + arrive); // #105 every wait seen, not just the usual one
+            if (bo) return Object.assign(fr, { p: bo.p, why: back <= arrive - 5 ? "restock" : "empty", back, win: bo, tr });
+            return back <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back, tr }, fr) : { p: 0.05, why: "empty", back, tr };
           }
           if (x && x.next != null) return x.next <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back: x.next, src: x.src, tr }, fresh(code, it, arrive - x.next)) : { p: 0.05, why: "empty", back: x.next, src: x.src, tr };
           return own ? { p: 0.1, why: "empty", tr } : { p: prior(ow), why: "prior", tr };
@@ -2778,7 +2926,34 @@
           const cash = cfg.maxCash !== "" && Number(cfg.maxCash) >= 0 ? Number(cfg.maxCash) : (me && me.cash != null ? me.cash : Infinity);
           return { method, book, general, flower, plushie, cash, mult: METHODS[method].mult * (book ? BOOK_MULT : 1) };
         }
-        const oneWay = (code, s) => Math.max(1, Math.round(COUNTRIES[code].min * s.mult));
+        // #63 Your real flight times: each flight's length (departed -> landing, from the travel data) per destination, travel
+        // method and book, return flights included. With 2+ flights the median replaces the table's time (flights vary about 3%).
+        let flights = LS.get("ttp_flights", {}) || {}; // { "uae:airstrip:0": [[departed, seconds], ...] }
+        const flKey = (code, method, book) => `${code}:${method}:${book ? 1 : 0}`;
+        const flCache = new Map();
+        function flightStat(code, method, book) {
+          const k = flKey(code, method, book); if (flCache.has(k)) return flCache.get(k);
+          const a = (flights[k] || []).map(x => x[1]);
+          const r = a.length >= 2 ? { min: median(a) / 60, n: a.length, lo: Math.min(...a) / 60, hi: Math.max(...a) / 60 } : null;
+          flCache.set(k, r); return r;
+        }
+        const METHOD_OF = m => /air/i.test(m) ? "airstrip" : /priv|wlt/i.test(m) ? "private" : /bus/i.test(m) ? "business" : /stand/i.test(m) ? "standard" : null;
+        function recordFlight(t) {
+          if (!t || !(Number(t.departed) > 0) || !(Number(t.timestamp) > Number(t.departed))) return;
+          const dest = String(t.destination || "").toLowerCase(), dep = Number(t.departed), sec = Number(t.timestamp) - dep;
+          let code = DEST_CODE[dest];
+          if (!code && /torn/.test(dest)) { const la = LS.get("ttp_lastabroad", null); if (la && dep - la.t > -900 && dep - la.t < 2 * 86400) code = la.code; } // a flight home
+          if (!code || sec < 10 * 60 || sec > 8 * 3600) return;
+          const s0 = setup(), k = flKey(code, METHOD_OF(t.method || "") || s0.method, s0.book), a = flights[k] || (flights[k] = []);
+          if (a.some(x => x[0] === dep)) return;
+          a.push([dep, sec]); if (a.length > 20) a.splice(0, a.length - 20);
+          flCache.clear(); LS.set("ttp_flights", flights);
+        }
+        const oneWay = (code, s) => { const f = s.method && flightStat(code, s.method, !!s.book); return Math.max(1, Math.round(f ? f.min : COUNTRIES[code].min * s.mult)); };
+        function flightsNote(s) {
+          const xs = Object.keys(COUNTRIES).map(c => [c, flightStat(c, s.method, !!s.book)]).filter(x => x[1]);
+          return xs.length ? `Your flights: ${xs.map(([c, f]) => `${COUNTRIES[c].flag} ${dur(f.min)} (${f.n})`).join(", ")}` : "Flight times: the table, until it has seen 2 of your flights to a country";
+        }
         const tripMin = (code, s) => 2 * oneWay(code, s) + Number(cfg.transfer || 0);
         function ticketCost(code, s) {
           if (s.method === "standard") return COUNTRIES[code].ticket;
@@ -2801,7 +2976,6 @@
           "pangolin scales": "Nikeh", "tiger bone powder": "Nikeh", "whale meat": "Nikeh",
           "bear gall": "Nikeh?", "shark fin": "Nikeh?", "turtle shell": "Nikeh?" };
         const shopOfName = n => SHOP_FOR[String(n || "").toLowerCase()] || "";
-        const shopOf = it => shopOfName(it.name);
         // Nikeh Performance only opens after the Sports Administration course. edu.nikeh: true/false, or edu null = not known.
         // Nikeh unlocked? Your Settings choice if you've made one, otherwise your education (unknown = yes).
         const nikehOn = () => cfg.nikeh != null ? !!cfg.nikeh : !(edu && edu.nikeh === false);
@@ -2861,7 +3035,6 @@
 
         // Work something out as if every item were in stock (for showing what a sold-out item would make).
         const anyStock = fn => { const rs = cfg.respectStock; cfg.respectStock = false; try { return fn(); } finally { cfg.respectStock = rs; } };
-        const stockFirst = (a, b) => (a.out ? 1 : 0) - (b.out ? 1 : 0) || b.perHour - a.perHour; // in stock first, sold out at the bottom
         // Every item every picked country sells, in four groups: buyable now, sold out, more than your cash,
         // and not worth it (loses money, type switched off, hidden, or no price known).
         function itemRows(s, codes) {
@@ -2998,17 +3171,17 @@
           const cyc = (code, it) => {
             const k = code + ":" + it.id; if (cycCache.has(k)) return cycCache.get(k);
             let r = null;
-            const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id);
+            const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id), rg = regularity(code, it.id);
             const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
-            if (nr && nr.min != null && C && C >= 30) {
+            if (nr && nr.min != null && C && C >= 30 && !(rg && rg.label === "irregular")) { // #105 an irregular item can't be projected hours ahead
               const L = lasts(code, it, C);
-              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src };
+              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src, k: rg && rg.label === "fairly steady" ? 1.5 : 3 };
             }
             cycCache.set(k, r); return r;
           };
           const pAt = (cy, T, base) => {
             const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
-            const w = Math.exp(-Math.max(0, j) / 3), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
+            const w = Math.exp(-Math.max(0, j) / (cy.k || 3)), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
             return Math.max(0, Math.min(1, base + (aim - base) * w));
           };
           const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
@@ -3703,7 +3876,7 @@
           for (let i = 2; i + 1 < a.length; i += 2) {
             const t0 = a[i - 2], q0 = a[i - 1], t1 = a[i], q1 = a[i + 1], close = t1 - t0 <= 90;
             if (q0 > 0 && q1 === 0) zero = close ? hist.base + (t0 + t1) / 2 : null;
-            else if (q0 === 0 && q1 === 0 && !close) zero = null;
+            else if (q0 === 0 && q1 === 0 && !sameSpell(t0, t1)) zero = null;
             else if (q0 === 0 && rise(q0, q1)) { if (close) out.push({ at: hist.base + Math.min(nextTick(t0), t1), zero }); zero = null; }
           }
           return out;
@@ -3772,16 +3945,28 @@
           let cyc = null, src = "";
           if (tr && tr.wait != null) { cyc = tr.wait + (tr.sellMin || 0); src = "your log"; } else if (x && x.interval) { cyc = x.interval; src = "community model"; }
           const L = lasts(code, it, cyc);
-          let reg = "";
-          if (tr && tr.waits && tr.waits.length >= 3) {
-            const w = tr.waits.slice().sort((p, q) => p - q), n = w.length, mid = w[n >> 1] || 1;
-            const spread = (w[Math.floor(n * 0.75)] - w[Math.floor(n * 0.25)]) / mid;
-            reg = spread <= 0.3 ? "steady" : spread <= 0.6 ? "fairly steady" : "irregular";
-          } else reg = tr && tr.restocks ? "too few restocks to tell how steady" : "";
+          const rg = regularity(code, it.id);
+          const reg = rg ? `${rg.label} (back ${dur(Math.max(1, rg.lo))}–${dur(Math.max(1, rg.hi))} after selling out, ${rg.n} restocks)` : tr && tr.restocks ? "too few restocks to tell how steady" : "";
+          // #105 When it's sold out now: the window most restocks have come in, and the odds by the time you'd land if you left now.
+          let win = "";
+          if (it.qty <= 0 && tr && tr.emptySince != null) {
+            const land = etaMin(code), A = minNow() + (land != null ? land : oneWay(code, setup())), bo = backOdds(code, it, tr.emptySince, A), abs = m => (hist.base + m) * 60;
+            if (bo) win = `. Back between ${clockS(abs(bo.lo))} and ${clockS(abs(bo.hi))} (8 in 10 restocks); ${land != null ? "when you land" : "if you left now, when you'd land"} (${clockS(abs(A))}): ${Math.round(bo.p * 100)}% it's there`;
+          }
           const line = [cyc ? `Restocks about every ${dur(cyc)}${src === "community model" ? " (community model)" : ""}` : "No restock pattern yet",
             L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ")
-            + (() => { const nr = nextRestock(code, it); return nr && nr.err != null ? `. Next restock from ${nr.src}, usually within ${dur(Math.max(5, nr.err))} (${nr.n} checked)` : ""; })();
-          if (pts.length < 2) return `<div class="chart"><p class="msg">No logged stock for ${esc(it.name)} in the last 36 hours yet.</p><p class="msg">${line}.</p></div>`;
+            + (() => { const nr = nextRestock(code, it); return nr && nr.err != null ? `. Next restock from ${nr.src}, usually within ${dur(Math.max(5, nr.err))} (${nr.n} checked)` : ""; })() + win;
+          // #70 In stock by hour of the day (your time), from your log and the archive.
+          const LR = longRun(code, it.id);
+          const hours = !LR || LR.days < 3 ? "" : (() => {
+            const off = cfg.tct ? 0 : -new Date().getTimezoneOffset(), cw = 340 / 24;
+            const cells = Array.from({ length: 24 }, (_, j) => { const hu = ((j * 60 - off) / 60 % 24 + 24) % 24 | 0, v = LR.C[hu] ? LR.I[hu] / LR.C[hu] : null;
+              return `<rect x="${(j * cw).toFixed(1)}" y="0" width="${(cw - 1).toFixed(1)}" height="12" rx="2" fill="${v == null ? "var(--ln)" : "var(--ok)"}" opacity="${v == null ? 1 : (0.12 + 0.88 * v).toFixed(2)}"><title>${j}:00 ${v == null ? "no data" : Math.round(v * 100) + "% in stock"}</title></rect>`; }).join("");
+            const lab = (j, txt) => `<text x="${(j * cw).toFixed(1)}" y="24" font-size="10" fill="var(--mu)">${txt}</text>`;
+            return `<svg viewBox="0 0 340 27" width="100%" role="img" aria-label="Share of time in stock by hour">${cells}${lab(0, cfg.tct ? "0:00" : "12a")}${lab(6, cfg.tct ? "6:00" : "6a")}${lab(12, cfg.tct ? "12:00" : "12p")}${lab(18, cfg.tct ? "18:00" : "6p")}</svg>
+              <p class="msg">In stock by hour (${LR.days} days; darker = more often). ${LR.daily ? "It has a daily pattern, so the planner uses the hour you land." : "No clear daily pattern yet, so the planner uses its all-day share."}</p>`;
+          })();
+          if (pts.length < 2) return `<div class="chart"><p class="msg">No logged stock for ${esc(it.name)} in the last 36 hours yet.</p><p class="msg">${line}.</p>${hours}</div>`;
           const W = 340, H = 70, top = 8, X = t => ((t - from) / (nowM - from)) * W, max = Math.max(1, ...pts.map(p => p[1]));
           const Y = q => top + (H - top) * (1 - q / max);
           let path = "", gaps = "", marks = "";
@@ -3800,7 +3985,7 @@
               <path d="${path}" fill="none" stroke="var(--ac)" stroke-width="1.6" stroke-linejoin="round"/>
               <text x="2" y="${top + 2}" font-size="10" fill="var(--mu)">${short(max).replace("$", "")}</text>
               ${lab(from, "start", clockS(abs(from)))}${lab(from + 18 * 60, "middle", clockS(abs(from + 18 * 60)))}${lab(nowM, "end", "now")}
-            </svg><p class="msg">${line}.</p></div>`;
+            </svg><p class="msg">${line}.</p>${hours}</div>`;
         }
         function itemTable(code, s, l, extra) {
           const rows = itemRows(s, [code]), planned = new Set(((l && l.picks) || []).map(p => p.it.id));
@@ -3808,11 +3993,11 @@
           const run = liveRun && liveRun.code === code;
           // Two lines per item: its name (tap it for the Item Market), tags and full-load profit; then the numbers.
           return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div><div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>Shop</th><th>/hr</th></tr></thead><tbody>
-            ${rows.map(r => { const it = r.it, mkt = tornPrice(it.id), npc = npcOf(it.id), hid = cfg.blacklist.includes(it.id), dim = r.g ? " out" : "", rs = nextRestock(code, it);
+            ${rows.map(r => { const it = r.it, mkt = tornPrice(it.id), npc = npcOf(it.id), hid = cfg.blacklist.includes(it.id), dim = r.g ? " out" : "", rs = nextRestock(code, it), rg = regularity(code, it.id);
               const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
               return `<tr class="h${dim}"><td colspan="6"><span class="hl"><span class="n"><a href="${marketLink(it.id)}"${planned.has(it.id) ? ' class="pl"' : ""}>${esc(it.name)}</a></span><span class="ld">${load}${ea}<button type="button" class="x" data-a="${hid ? "unhide" : "hide"}" data-id="${it.id}">${hid ? "unhide" : "hide"}</button></span></span></td></tr>
-                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src + (rs.err != null ? ", usually within " + dur(Math.max(5, rs.err)) : "")) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
+                <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src + (rs.err != null ? ", usually within " + dur(Math.max(5, rs.err)) : "") + (rg ? `, ${rg.label}` : "")) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : (rg && rg.label === "irregular" ? "~" : "") + clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
                 <td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td><td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
                 <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
                 ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
@@ -3987,7 +4172,7 @@
           }
           if (logRepo()) {
             const r = rlog && rlog.repo === logRepo() ? rlog : null, age = r && r.ts ? (Date.now() / 1000 - r.ts) / 60 : null;
-            t += ` · Stock log: ${!r ? "not loaded yet" : r.err && !r.ts ? "✕ " + r.err : age > 120 ? `⚠ last run ${ago(age)}. Open the repository's Actions tab and re-enable the job` : `✓ last run ${ago(age)}`}`;
+            t += ` · Stock log: ${!r ? "not loaded yet" : r.err && !r.ts ? "✕ " + r.err : age > 120 ? `⚠ last run ${ago(age)}. Open the repository's Actions tab and re-enable the job` : `✓ last run ${ago(age)}`}${arch && arch.repo === logRepo() ? ` · archive: ${arch.days ? `${arch.days} older day${arch.days === 1 ? "" : "s"} added` : "nothing older than your log yet"}` : ""}`;
           }
           return t + ".";
         }
@@ -3997,7 +4182,7 @@
           const tog = (obj, list) => `<div class="tog">${list.map(([k, l]) => `<button type="button" data-a="tog" data-o="${obj}" data-k="${k}" class="${cfg[obj][k] ? "on" : ""}" aria-pressed="${!!cfg[obj][k]}">${l}</button>`).join("")}</div>`;
           const detected = p ? `${METHODS[p.method].label}${p.book ? " + book" : ""}` : "unknown";
           return `<div class="card"><b>Travel</b><div class="fg">
-              <label for="ttp-method">Travel method<span class="h">Detected: ${esc(detected)}</span></label>${sel("method", [["auto", "Auto"], ["standard", "Standard"], ["airstrip", "Airstrip"], ["private", "Private (WLT)"], ["business", "Business Class"]])}
+              <label for="ttp-method">Travel method<span class="h">Detected: ${esc(detected)}. ${esc(flightsNote(s))}</span></label>${sel("method", [["auto", "Auto"], ["standard", "Standard"], ["airstrip", "Airstrip"], ["private", "Private (WLT)"], ["business", "Business Class"]])}
               <label for="ttp-book">Mailing Yourself Abroad<span class="h">25% shorter flights</span></label>${sel("book", [["auto", "Auto"], ["on", "On"], ["off", "Off"]])}
               <label for="ttp-capOverride">Carry capacity<span class="h">Auto: ${METHODS[s.method].base} base + ${p ? p.bonus : 0} from perks</span></label><input class="n" id="ttp-capOverride" type="number" min="1" placeholder="auto" data-f="capOverride" value="${esc(cfg.capOverride)}">
               <label for="ttp-special">Flower / Toy Shop special<span class="h">+5 flowers or plushies</span></label>${sel("special", [["auto", "Auto"], ["none", "None"], ["flower", "+5 flowers"], ["plushie", "+5 plushies"]])}
@@ -4128,7 +4313,7 @@
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
       insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, ins: "", insFeeE: "auto", insE1: 24, insEn1: 33, insWk: 26, insWkX: 0, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24,
-      build: "baldr", main: "dexterity", gymHi: "", gymPct: "", gymXan: 0 };
+      build: "baldr", main: "dexterity", gymHi: "", gymPct: "", gymXan: 0, gymAhead: 14, gymLag: 10 };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
@@ -4374,12 +4559,75 @@
       const checks = b.rules.map(r => { const [x, pts] = r.add(S); return Object.assign({}, r, { val: r.ratio(S), stat: x, pts: Math.max(0, pts), en: energyFor(x, pts) }); });
       return { b, S, G, hi, act, next, pct, typed, prog, left, days, perDay, need, exp, rows, pick, behind, maxB, checks, soon };
     }
+    // #127 Look ahead: the next `gymAhead` days of energy, in small steps. Each stat keeps the energy it would get from always
+    // training the stat furthest behind (so the build ends up on target), but spends it in the best gym it will have in that
+    // window: stats whose dots won't improve go first, stats whose dots jump wait for the unlock. A waiting stat that drops
+    // `gymLag`% behind its target trains anyway, so nothing waits forever. Gains use the gym formula at your base happy.
+    function aheadPlan(a, p) {
+      const days = Math.min(60, Math.max(0, Number(st.gymAhead) || 0)), lag = Math.min(50, Math.max(0, Number(st.gymLag) || 0)) / 100;
+      if (!days || !a.perDay || !a.G) return null;
+      const G = a.G, b = a.b, stats = Object.keys(STATS), Etot = a.perDay * days, N = 240, c = Etot / N;
+      const opens = []; // [energy from now, standard gym that opens]
+      for (let e = a.left, g = a.hi; g < 24 && e < Etot;) { opens.push([e, g + 1]); g++; if (!GYM_E[g]) break; e += GYM_E[g] / a.exp; }
+      const gymAt = e => opens.reduce((g, [x, n]) => x <= e ? n : g, a.hi);
+      const spec = b.rules.filter(r => r.id && r.ok), memo = new Map();
+      const best = (x, g) => { // best gym for stat x once standard gym g is open (specialist gyms you already qualify for included)
+        const k = x + g; if (memo.has(k)) return memo.get(k);
+        let r = { d: 0, E: 10, id: "" };
+        const look = id => { const gg = G[id], d = gg ? (Number(gg[x]) || 0) / 10 : 0; if (d > r.d) r = { d, E: Number(gg.energy) || 10, id }; };
+        for (let i = 1; i <= g; i++) look(String(i));
+        spec.forEach(rl => { if (g >= rl.at) look(rl.id); });
+        memo.set(k, r); return r;
+      };
+      const gEnd = gymAt(Etot), can = stats.filter(x => best(x, gEnd).d > 0); if (!can.length) return null;
+      const tsum = stats.reduce((t, x) => t + b.t[x], 0);
+      const ratio = (S, x) => { const tot = stats.reduce((t, y) => t + S[y], 0); return tot ? S[x] / (b.t[x] / tsum * tot) : 1; };
+      const behind = (S, xs) => xs.slice().sort((x, y) => ratio(S, x) - ratio(S, y))[0];
+      const gpe = (x, sv, g) => { const k = best(x, g); return k.d ? train(x, sv, p ? p.base : 0, k.d, k.E, perkMult(x), k.E) / k.E : 0; };
+      const sim = pick => {
+        const S = Object.assign({}, a.S), used = Object.fromEntries(stats.map(x => [x, 0])), seq = []; let gained = 0;
+        for (let i = 0; i < N; i++) { const g = gymAt(i * c), x = pick(S, used, g); const add = gpe(x, S[x], g) * c; S[x] += add; gained += add; used[x] += c; seq.push([x, g]); }
+        return { S, used, seq, gained };
+      };
+      const base = sim(S => behind(S, can)), share = base.used;
+      const ahead = sim((S, used, g) => {
+        const left = can.filter(x => share[x] - used[x] > c / 2); if (!left.length) return behind(S, can);
+        const late = left.filter(x => ratio(S, x) < 1 - lag); if (late.length) return behind(S, late);
+        const now = x => Math.round(100 * best(x, g).d / best(x, gEnd).d); // 100 = its dots won't get better in the window
+        return left.slice().sort((x, y) => now(y) - now(x) || ratio(S, x) - ratio(S, y))[0];
+      });
+      const segs = [];
+      ahead.seq.forEach(([x, g], i) => { const l = segs[segs.length - 1]; if (l && l.x === x) l.to = (i + 1) * c; else segs.push({ x, from: i * c, to: (i + 1) * c, d: best(x, g).d }); });
+      const first = ahead.seq[0][0], bf = base.seq[0][0];
+      let waits = null; // the stat that would have gone first, and the unlock it waits for
+      if (bf !== first) { const o = opens.find(([, n]) => best(bf, n).d > best(bf, a.hi).d + 0.05); if (o) waits = { s: bf, from: best(bf, a.hi).d, to: best(bf, o[1]).d, id: best(bf, o[1]).id, day: o[0] / a.perDay }; }
+      const extra = ahead.gained - base.gained;
+      return { days, lag: Math.round(lag * 100), opens, segs, first, waits, extra, pct: base.gained ? extra / base.gained : 0, perDay: a.perDay };
+    }
+    function aheadHTML(P, nm) {
+      const day = e => e / P.perDay, d1 = v => v < 0.05 ? "now" : `day ${Math.round(v * 10) / 10}`;
+      const gain = P.extra > 0 && P.pct >= 0.005 ? `This order: <b>+${H.fmt(Math.round(P.extra))} stats</b> (+${(P.pct * 100).toFixed(1)}%) over the next ${P.days} days, vs always training the stat furthest behind.`
+        : `Over the next ${P.days} days the order makes little difference: ${P.opens.length ? "the gyms that open don't favour one stat" : "no new gym opens in that time"}.`;
+      // One line per stretch between gym openings: which stats train in it, in order, with their energy and dots.
+      const cuts = [0].concat(P.opens.map(o => o[0])).concat([Infinity]), items = [];
+      for (let k = 0; k + 1 < cuts.length; k++) {
+        const ss = P.segs.filter(sg => sg.from >= cuts[k] - 1e-6 && sg.from < cuts[k + 1] - 1e-6); if (!ss.length) continue;
+        const tot = {}; ss.forEach(sg => { tot[sg.x] = tot[sg.x] || { e: 0, d: sg.d }; tot[sg.x].e += sg.to - sg.from; });
+        const end = Math.min(ss[ss.length - 1].to, cuts[k + 1]), turns = ss.length > Object.keys(tot).length;
+        if (k) items.push(`🔓 ${nm(String(P.opens[k - 1][1]))} opens`);
+        items.push(`<b>${cap(d1(day(k ? cuts[k] : ss[0].from)))} to ${d1(day(end))}</b>: ${Object.entries(tot).map(([x, t]) => `${cap(x)} ${H.fmt(Math.round(t.e / 10) * 10)} energy (${t.d.toFixed(1)} dots)`).join(turns ? ", " : ", then ")}${turns ? ", taking turns" : ""}`);
+      }
+      return `<p class="msg">${gain}</p><details><summary>Next ${P.days} days, in order</summary><ol class="msg" style="margin:4px 0 0;padding-left:18px">${items.map(i => `<li>${i}</li>`).join("")}</ol>
+        <p class="msg">Each stat gets the same energy it would get anyway, so your build stays on target; only the order changes. A waiting stat trains as soon as it's ${P.lag}% behind its target.</p></details>`;
+    }
     function trainNextCard(p) {
       const a = advise(p); if (!a) return "";
-      const G = a.G, nm = id => id && G[id] ? H.esc(G[id].name) : "?", x = a.pick;
-      const pc = r => Math.round(r * 100) + "%";
+      const G = a.G, nm = id => id && G[id] ? H.esc(G[id].name) : "?", P = aheadPlan(a, p); // #127
+      const x = P ? a.rows.find(r => r.s === P.first) || a.pick : a.pick;
+      const pc = r => Math.round(r * 100) + "%", dayTxt = v => v < 1 ? "under a day" : `${Math.round(v * 10) / 10} days`;
       let why = !x ? "No stat can be trained in your gyms." : a.maxB > 0.05 ? `it's furthest behind your target (${pc(x.r)} of where it should be).` : "your stats are on target, so it's the one with the best dots right now.";
-      if (x && a.behind && a.behind !== x && a.soon) why += ` ${cap(a.behind.s)} is about as far behind, but its dots go from ${a.behind.now.d.toFixed(1)} to ${a.behind.nx.toFixed(1)} at ${nm(a.next)}, so save it for then.`;
+      if (P && x && P.waits) why = `its dots won't get better in the next ${P.days} days (${pc(x.r)} of target). ${cap(P.waits.s)} is further behind, but its dots go from ${P.waits.from.toFixed(1)} to ${P.waits.to.toFixed(1)} when ${nm(P.waits.id)} is yours in about ${dayTxt(P.waits.day)}, so it waits for that.`;
+      else if (!P && x && a.behind && a.behind !== x && a.soon) why += ` ${cap(a.behind.s)} is about as far behind, but its dots go from ${a.behind.now.d.toFixed(1)} to ${a.behind.nx.toFixed(1)} at ${nm(a.next)}, so save it for then.`;
       const row = r => `<tr><td><b>${cap(r.s)}</b>${x && r.s === x.s ? ` <span style="color:var(--ok)">next</span>` : ""}<br><span class="msg">${H.fmt(r.S)}</span></td><td class="${r.r < 0.95 ? "neg" : r.r > 1.02 ? "" : "pos"}">${pc(r.r)}</td><td>${r.now.d ? r.now.d.toFixed(1) : "—"}<br><span class="msg">${r.now.id ? nm(r.now.id) : ""}</span></td><td>${a.next ? (r.nx ? r.nx.toFixed(1) : "—") : "—"}</td></tr>`;
       const gymLine = !a.next ? `You're at ${nm(String(a.hi))}, the last standard gym.` :
         `Gym ${a.hi} of 24: <b>${nm(String(a.hi))}</b>. Next: <b>${nm(a.next)}</b> (${H.money(Number(G[a.next] && G[a.next].cost) || 0)} to join), about <b>${H.fmt(Math.round(a.left / 10) * 10)}</b> energy away${a.pct != null ? ` (${Math.round(a.pct)}% done${a.typed ? ", typed in" : a.prog ? `, from the gym page ${H.dur((Date.now() - a.prog.ts) / 1000)} ago` : ""})` : " (open Torn's gym page, or type your progress below, to count what you've done)"}${a.days != null ? `: about ${a.days < 1 ? "under a day" : `${Math.round(a.days * 10) / 10} days`} at ${H.fmt(Math.round(a.perDay))} energy a day` : ""}.${a.exp > 1 ? ` Counts your +${Math.round((a.exp - 1) * 100)}% gym EXP.` : ""}`;
@@ -4387,6 +4635,7 @@
       return `<div class="card"><div class="r1"><b>Train next</b><span class="v">${x ? cap(x.s) : "—"}</span></div>
         ${x ? `<p class="msg" style="color:var(--ink)">Train <b>${cap(x.s)}</b>: ${why}</p>` : `<p class="msg">${why}</p>`}
         ${x && st.stat !== x.s ? `<button type="button" class="pri" data-a="useStat" data-s="${x.s}">Plan this jump on ${cap(x.s)}</button>` : ""}
+        ${P ? aheadHTML(P, nm) : ""}
         <div style="overflow-x:auto"><table><thead><tr><th>Stat</th><th>Of target</th><th>Dots now</th><th>${a.next ? "Next gym" : "Next"}</th></tr></thead><tbody>${a.rows.map(row).join("")}</tbody></table></div>
         <p class="msg">${gymLine}</p>
         ${a.checks.length ? `<ul class="msg" style="margin:4px 0 0;padding-left:18px">${a.checks.map(chk).join("")}</ul>` : ""}
@@ -4396,6 +4645,8 @@
           <label for="tah-gh">Highest gym unlocked<span class="h">Your active gym unless you set it</span></label><select id="tah-gh" data-f="gymHi" style="max-width:170px"><option value="">${a.act >= 1 && a.act <= 24 ? `Active: ${nm(String(a.act))}` : "Active gym"}</option>${Array.from({ length: 24 }, (_, i) => String(i + 1)).filter(id => G[id]).map(id => `<option value="${id}"${String(st.gymHi) === id ? " selected" : ""}>${id}. ${nm(id)}</option>`).join("")}</select>
           <label for="tah-gp">Progress to next gym %<span class="h">${a.prog ? `Gym page: ${Math.round(a.prog.pct)}% (${H.esc(a.prog.src)})` : "Read from Torn's gym page when you open it"}; type to override</span></label><input id="tah-gp" class="n" type="number" min="0" max="100" inputmode="decimal" data-f="gymPct" value="${H.esc(st.gymPct)}" placeholder="${a.prog ? Math.round(a.prog.pct) : "?"}">
           <label for="tah-gx">Xanax a day<span class="h">For the days to the next gym</span></label><input id="tah-gx" class="n" type="number" min="0" inputmode="numeric" data-f="gymXan" value="${st.gymXan || ""}" placeholder="0">
+          <label for="tah-ga">Look ahead (days)<span class="h">Plans your energy over this many days so each stat trains in the best gym it will have; 0 = off</span></label><input id="tah-ga" class="n" type="number" min="0" max="60" inputmode="numeric" data-f="gymAhead" value="${H.esc(st.gymAhead)}">
+          <label for="tah-gl">Most behind target (%)<span class="h">A stat waiting for a better gym trains anyway once it's this far behind its target</span></label><input id="tah-gl" class="n" type="number" min="0" max="50" inputmode="numeric" data-f="gymLag" value="${H.esc(st.gymLag)}">
         </div></details>
         <p class="msg">Targets keep each stat a little inside the specialist gyms' 25% rules. The energy to each gym is the Torn wiki's estimate. Gym EXP comes from energy whichever stat you train.</p></div>`;
     }
@@ -4654,7 +4905,6 @@
       } catch (e) { err = e.message; }
       busy = false; H.rerender("isle");
     }
-    const hm = m => m >= 60 ? `${Math.floor(m / 60)}h ${String(Math.round(m % 60)).padStart(2, "0")}m` : `${Math.round(m)}m`;
     // Your lease for comparing: what you typed wins, otherwise what Torn reported.
     function current() {
       const m = (data && data.mine) || {}, c = st.cur, pick = (k, v) => c[k] !== "" && c[k] != null ? Number(c[k]) : v;
@@ -4928,7 +5178,8 @@
   dock();
   if (!lastDock) { let tries = 0; const t = setInterval(() => { dock(); if (lastDock || ++tries > 15) clearInterval(t); }, 2000); }
   function badgeTotal() { return mods.filter(enabled).reduce((n, m) => { try { return n + (Number(m.badge && m.badge()) || 0); } catch (e) { return n; } }, 0); }
-  function updateHubBtn() { const n = badgeTotal(); hubBtn.innerHTML = ICON + (n ? `<i>${n > 99 ? "99+" : n}</i>` : ""); }
+  let hubBtnHTML = "";
+  function updateHubBtn() { const n = badgeTotal(), h = ICON + (n ? `<i>${n > 99 ? "99+" : n}</i>` : ""); if (h !== hubBtnHTML) hubBtn.innerHTML = hubBtnHTML = h; } // only when it changes
   HUB.updateBadge = updateHubBtn;
   setInterval(updateHubBtn, 3000);
 
@@ -4974,7 +5225,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.48.1";
+  const GM_VERSION = "1.50.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
