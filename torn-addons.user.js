@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.51.0
+// @version      1.52.1
 // @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2922,6 +2922,82 @@
           } catch (e) {}
         }
 
+        // #129 Restock alert: while you wait for a sold-out item, check its stock every minute (the shop page when you're on
+        // it, else YATA and Prombot) and ring when it's back: a banner, beeps and, in Torn PDA, a phone notification. A backup
+        // notification is booked for its predicted restock, since the checks stop while PDA is closed or the phone is locked.
+        const pdaCall = (name, args) => { try { const f = window.flutter_inappwebview; return f && f.callHandler ? Promise.resolve(f.callHandler(name, args)).catch(() => null) : Promise.resolve(null); } catch (e) { return Promise.resolve(null); } };
+        const W_HIT = 4129, W_DUE = 4130; // Torn PDA notification ids (0-9999)
+        let watch = LS.get("ttp_watch", null), watchBusy = false;
+        const watching = (code, id) => !!watch && !watch.hit && !watch.end && watch.code === code && watch.id === id;
+        const qtyNow = (code, id) => { const c = yata && yata.stocks[code], x = c && c.stocks && c.stocks.find(y => y.id === id); return x ? Number(x.quantity) || 0 : null; };
+        const redraw = () => { try { render(); } catch (e) {} try { drawBar(); } catch (e) {} };
+        const bookDue = (ts, toast) => pdaCall("scheduleNotification", { title: `${watch.name}: restock due`, subtitle: `${COUNTRIES[watch.code].name}. Open the shop to check (the hub can't look while Torn PDA is closed).`,
+          id: W_DUE, timestamp: Math.round(ts), overwriteID: true, launchNativeToast: !!toast, toastMessage: `Restock alert on for ${watch.name}`, toastColor: "green" });
+        // The button for the item a trip waits on (only while it's sold out, or while it's being watched).
+        const wBtn = l => {
+          const r = l && l.risk, it = r && ((r.wait && r.wait.it) || (r.top && r.top.it)); if (!it || !l.code) return "";
+          const on = watching(l.code, it.id); if (!on && qtyNow(l.code, it.id) !== 0) return "";
+          return `<div class="acts" style="margin-top:8px"><button type="button" data-a="watch" data-code="${l.code}" data-id="${it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "🔔 Alert on ✓ (tap to stop)" : `🔔 Alert me when ${esc(it.name)} is back`}</button></div>`;
+        };
+        function toggleWatch(code, id) {
+          if (watching(code, id)) return stopWatch();
+          const it = shop(code).find(x => x.id === id); if (!it) return;
+          if (watch && watch.due && !watch.hit && !watch.end) pdaCall("cancelNotification", { id: W_DUE }); // one item at a time
+          const r = nextRestock(code, it), now = Date.now(), ahead = r && !r.due && r.min > 0.5 ? r.min : null;
+          watch = { code, id, name: it.name, t0: now, due: ahead != null ? now + ahead * 60e3 : null, until: now + Math.max(90, (ahead || 0) + 45) * 60e3, checked: null };
+          LS.set("ttp_watch", watch);
+          HUB.beep(); // tapping lets the page make sound later on iPhone; this beep confirms it
+          if (watch.due) bookDue(watch.due + 60e3, true);
+          redraw(); watchTick(true);
+        }
+        function stopWatch() {
+          if (watch && watch.due && !watch.hit && !watch.end) pdaCall("cancelNotification", { id: W_DUE });
+          watch = null; LS.del("ttp_watch"); drawWatch(); redraw();
+        }
+        function hitWatch(q, how) {
+          Object.assign(watch, { hit: Date.now(), q, how }); LS.set("ttp_watch", watch);
+          pdaCall("cancelNotification", { id: W_DUE });
+          pdaCall("scheduleNotification", { title: `${watch.name} is back in stock`, subtitle: `${COUNTRIES[watch.code].name}: ${q.toLocaleString()} on the shelf`,
+            id: W_HIT, timestamp: Date.now() + 3000, overwriteID: true, launchNativeToast: false });
+          HUB.beep(); setTimeout(HUB.beep, 450); setTimeout(HUB.beep, 900);
+          const old = document.getElementById("tah-bn-ttp-watch"); if (old) old.remove(); // redrawn green
+          redraw();
+        }
+        async function watchTick(force) {
+          if (!watch) return drawWatch();
+          const now = Date.now();
+          if ((watch.hit || watch.end) && now - (watch.hit || watch.end) > 30 * 60e3) { watch = null; LS.del("ttp_watch"); return drawWatch(); }
+          if (!watch.hit && !watch.end && now > watch.until) { watch.end = now; LS.set("ttp_watch", watch); pdaCall("cancelNotification", { id: W_DUE }); redraw(); }
+          if (watch.hit || watch.end || watchBusy || (!force && document.visibilityState === "hidden")) return drawWatch();
+          watchBusy = true;
+          try {
+            const w0 = watch; let q = null, how = "";
+            const w = where();
+            if (w.state === "abroad" && w.code === w0.code) { const got = syncPageStock(w0.code); if (got && got.has(w0.id)) { q = got.get(w0.id); how = "seen on the shop page"; } }
+            if (!(q > 0)) {
+              await loadYata(true).catch(() => {});
+              const c = yata && yata.stocks[w0.code], up = c ? secs(c.update) : 0, y = qtyNow(w0.code, w0.id);
+              if (y > 0 && up * 1000 >= w0.t0 - 30e3) { q = y; how = `reported ${clock(up)}`; } // only a reading taken after you started watching
+            }
+            if (watch !== w0) return; // stopped or changed while checking
+            watch.checked = Date.now();
+            if (q > 0) hitWatch(q, how);
+            else if (watch.due && Date.now() > watch.due + 60e3) { // past the predicted restock and not back: move the backup to the next tick
+              const next = (Math.floor(Date.now() / 9e5) + 1) * 9e5 + 60e3;
+              if (next < watch.until) { watch.due = next - 60e3; bookDue(next, false); }
+            }
+            LS.set("ttp_watch", watch);
+          } finally { watchBusy = false; drawWatch(); }
+        }
+        function drawWatch() {
+          if (!watch || !COUNTRIES[watch.code]) return HUB.banner("ttp-watch", null);
+          const nm = esc(watch.name), cn = esc(COUNTRIES[watch.code].name);
+          const html = watch.hit ? `<span class="t"><b>🔔 ${nm} is back in ${cn}</b><small>${Number(watch.q).toLocaleString()} in stock, ${esc(watch.how || "")}.</small></span>`
+            : watch.end ? `<span class="t"><b>Stopped watching ${nm}</b><small>Not back in ${cn} after ${dur((watch.end - watch.t0) / 60e3)}.</small></span>`
+            : `<span class="t"><b>🔔 Watching ${nm} in ${cn}</b><small>${watch.due ? `Due about ${clock(watch.due / 1000)}. ` : ""}Checks every minute while Torn PDA is open${watch.checked ? ` (last ${clock(watch.checked / 1000)})` : ""}. ✕ stops it.</small></span>`;
+          HUB.banner("ttp-watch", html, { kind: watch.hit ? "loot" : "", onDismiss: () => { if (watch && watch.due && !watch.hit && !watch.end) pdaCall("cancelNotification", { id: W_DUE }); watch = null; LS.del("ttp_watch"); redraw(); } });
+        }
+
         // ---------- Model ----------
         function setup() {
           const p = (me && me.perks) || (meLast && meLast.perks);
@@ -2970,9 +3046,10 @@
           return 0;
         }
         // What a city shop in Torn pays for an item (fixed price, no fee, no waiting for a buyer).
-        // Torn's item list gives some items a sell price even though no shop takes them. Checked in game: none buys Xanax.
+        // Torn's item list gives some items a sell price even though no shop takes them: no city shop buys drugs (checked in
+        // game for Xanax; the wiki lists no shop or sell price for Opium and the other drugs).
         const NO_SHOP = new Set(["xanax"]);
-        const npcOf = id => (items && items.map[id] && !NO_SHOP.has(String(items.map[id][0]).toLowerCase()) && Number(items.map[id][3])) || 0;
+        const npcOf = id => { const m = items && items.map[id]; return m && m[1] !== "Drug" && !NO_SHOP.has(String(m[0]).toLowerCase()) ? Number(m[3]) || 0 : 0; };
         // How an item is valued: "best" = whichever pays more, the Item Market (after your fee) or a city shop;
         // "npc" = shop price only; "market" = market only.
         let saleMode = "best";
@@ -3125,7 +3202,7 @@
         // The best thing to buy on the market and sell at this destination on the way out (null if nothing pays).
         function bestExport(code, s) { return exportRows(s, [code]).find(r => r.each > 0 && !r.short && !r.est && !r.thin) || null; }
         // No export for the country you're already in or flying to: it's too late to buy anything for that flight.
-        const withOut = (l, s) => { l.out = etaMin(l.code) != null ? null : bestExport(l.code, s); return l; };
+        const withOut = (l, s) => { l.out = cfg.exports === false || etaMin(l.code) != null ? null : bestExport(l.code, s); return l; };
         const outLine = l => {
           if (cfg.exports === false || !l.out) return "";
           const o = l.out, ago = o.checked ? Math.max(0, Math.round((Date.now() - o.checked) / 60e3)) : null;
@@ -3142,9 +3219,19 @@
             if (!code) return { state: "returning", landAt: now + t.time_left };
             return { state: "outbound", code, landAt: now + t.time_left };
           }
-          if (code && (!st || /abroad/i.test(st.state || "") || !/okay|hospital|jail/i.test(st.state || ""))) return { state: "abroad", code };
+          const ss = String((st && st.state) || "");
+          const here = /abroad|hospital/i.test(ss) ? placeIn(st.description) : null; // "In Cayman Islands", "In a Caymanian hospital for 12 mins"
+          if (here) return { state: "abroad", code: here };
+          // Your destination stays the country until you fly home (then it says Torn), in hospital there too.
+          if (code && (!st || !/okay|jail|federal/i.test(ss))) return { state: "abroad", code };
+          // The API says home but Torn's page says abroad: the country you last flew to (seen in the last 12 h).
+          const la = document.body && document.body.dataset.abroad === "true" ? LS.get("ttp_lastabroad", null) : null;
+          if (la && COUNTRIES[la.code] && now - la.t < 12 * 3600) return { state: "abroad", code: la.code, guess: true };
           return { state: "home" };
         }
+        const PLACE = [["cayman", "cay"], ["mexic", "mex"], ["canad", "can"], ["hawaii", "haw"], ["british", "uni"], ["united kingdom", "uni"], ["argentin", "arg"],
+          ["swiss", "swi"], ["switzerland", "swi"], ["japan", "jap"], ["chinese", "chi"], ["china", "chi"], ["emirat", "uae"], ["uae", "uae"], ["south africa", "sou"]];
+        const placeIn = d => { d = String(d || "").toLowerCase(); const m = PLACE.find(([k]) => d.includes(k)); return m ? m[1] : null; };
 
         // Flying hours: from when you can next take off (now, your "From" time, or when you're back home) until
         // the "Fly until" time. Same rules as the plan below.
@@ -3623,7 +3710,7 @@
           const l = withRisk(loadout(w.code, s), s, 0); // you're there: judged on the stock as it is now
           // #65 Backup on landing: the item the plan came for isn't on the shelf, so the best load from what is there takes over.
           const gone = wanted && shelf && shelf.has(wanted.id) && shelf.get(wanted.id) < 1 ? wanted : null;
-          if (!l.picks.length) return { code: w.code, main: [], backup: [], l };
+          if (!l.picks.length) return { code: w.code, main: [], backup: [], l, gone };
           const cap = capLeft(), take = slotter(cap);
           const main = [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).map(p => ({ it: p.it, n: take(p) })).filter(p => p.n > 0);
           const b = l.risk && l.risk.backup, take2 = slotter(cap);
@@ -3661,10 +3748,12 @@
           const cost = xs => xs.reduce((t, x) => t + x.n * x.it.cost, 0);
           const missing = (p.mainFound || []).filter(x => !x.found);
           const noInput = (p.mainFound || []).some(x => x.found && !x.input);
-          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}</div><div class="a"><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
+          const wIt = p.gone || p.main.map(x => x.it).find(it => qtyNow(p.code, it.id) === 0) || null, wOn = wIt && watching(p.code, wIt.id);
+          const wB = wIt ? `<button type="button" data-b="watch" data-id="${wIt.id}"${wOn ? ' class="pri"' : ""}>${wOn ? "🔔 Alert on ✓" : "🔔 Alert when back"}</button>` : "";
+          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
             : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">Backup if sold out: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>
               ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
-              <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
+              <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
         }
         function onBar(e) {
           const b = e.target.closest("[data-b]"); if (!b) return;
@@ -3678,6 +3767,7 @@
           else if (b.dataset.b === "main") fillAll(p.main);
           else if (b.dataset.b === "backup") fillAll(p.backup);
           else if (b.dataset.b === "info") copyShopInfo(b);
+          else if (b.dataset.b === "watch") toggleWatch(p.code, +b.dataset.id);
         }
         // Page structure around the items (no personal data), so the matching can be fixed if Torn's markup differs.
         function copyShopInfo(btn) {
@@ -3798,6 +3888,7 @@
             "Checked just now: all stock is up to date.") : "";
           return `<div class="status">
             <div class="top"><span class="st"><b>${state}</b><span class="sub">· stock ${ageTxt}</span></span><a class="btn" href="${TRAVEL_URL}">Agency</a></div>
+            ${me && me.status && /hospital|jail/i.test(me.status.state || "") ? `<p class="msg">Torn says: ${esc(me.status.description || me.status.state)}.</p>` : ""}
             ${me && !p ? `<p class="msg">Your key can't read perks, so capacity and travel method use your settings.</p>` : ""}
             ${errMsg ? `<p class="msg err">${esc(errMsg)}</p>` : loading ? `<p class="msg">Updating…</p>` : checked ? `<p class="msg">${checked}</p>` : ""}
           </div>`;
@@ -4001,7 +4092,7 @@
           const WHY = { loss: "loses money", type: "type off", hidden: "hidden", noprice: "no price" };
           const run = liveRun && liveRun.code === code;
           // Two lines per item: its name (tap it for the Item Market), tags and full-load profit; then the numbers.
-          return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div><div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>Shop</th><th>/hr</th></tr></thead><tbody>
+          return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div><div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>City</th><th>/hr</th></tr></thead><tbody>
             ${rows.map(r => { const it = r.it, mkt = tornPrice(it.id), npc = npcOf(it.id), hid = cfg.blacklist.includes(it.id), dim = r.g ? " out" : "", rs = nextRestock(code, it), rg = regularity(code, it.id);
               const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
@@ -4011,14 +4102,14 @@
                 <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
                 ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
             </tbody></table></div>
-            <p class="msg">Blue = in your plan. Tap a Restock time for its stock chart. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings.</p>
+            <p class="msg">Blue = in your plan. Tap a Restock time for its stock chart. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings. City = what a shop back in Torn pays (no fee); — = no shop buys it.</p>
             ${extra || ""}
             <div class="acts"><button type="button" data-a="live" data-code="${code}" data-ids="${rows.map(r => r.it.id).join(",")}"${liveRun ? " disabled" : ""}>${run ? `Checking ${liveRun.done}/${liveRun.total}…` : "Refresh market prices"}</button><a href="${TRAVEL_URL}" class="btn pri">Fly to ${esc(COUNTRIES[code].name)}</a></div>`;
         }
         function shopHTML(code, s, l) {
           const main = l || loadout(code, s);
           return `<div class="det" data-stop="1">
-            ${main.risk ? `<div class="bk ${main.risk.p < 0.45 ? "warn" : ""}"><b>Stock outlook:</b> ${outlook(main, s)}</div>` : ""}
+            ${main.risk ? `<div class="bk ${main.risk.p < 0.45 ? "warn" : ""}"><b>Stock outlook:</b> ${outlook(main, s)}${wBtn(main)}</div>` : ""}
             ${main.picks.length ? skippedNote(code, s, main) : ""}
             ${itemTable(code, s, main, cfg.exports !== false ? exportTable(code, s) : "")}
           </div>`;
@@ -4147,7 +4238,7 @@
               <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), spanMin(x.l))}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}. ${backupWhy(x.code, b, x.abroad)}` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p >= 0.45 && (x.now || x.l).risk.p < 0.75 && (x.now || x.l).risk.why !== "prior" ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}</div>` : ""}
-              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.wait ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}</div>` : ""}
+              ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.wait ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}${wBtn(x.now || x.l)}</div>` : ""}
               ${laterWhy(x, s)}
               ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
               ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
@@ -4264,6 +4355,7 @@
             cfg.departs = isDepart(code, id) ? cfg.departs.filter(d => !(d.code === code && d.id === id)) : [...(cfg.departs || []), { code, id }];
             save(); render(); departTick();
           }
+          else if (act === "watch") toggleWatch(a.dataset.code, +a.dataset.id);
           else if (act === "tog") { cfg[a.dataset.o][a.dataset.k] = !cfg[a.dataset.o][a.dataset.k]; save(); render(); }
           else if (act === "hide") { const id = +a.dataset.id; if (!cfg.blacklist.includes(id)) cfg.blacklist.push(id); save(); render(); }
           else if (act === "unhide") { cfg.blacklist = cfg.blacklist.filter(x => x !== +a.dataset.id); save(); render(); }
@@ -4288,6 +4380,9 @@
         setInterval(departTick, 30e3);
         setTimeout(learnTick, 4000);
         setInterval(learnTick, 60e3);
+        setTimeout(() => watchTick(false), 3000);
+        setInterval(() => watchTick(false), 60e3);
+        document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") watchTick(false); }); // back in PDA: check now
         // For the daily plan.
         HUB.share.travel = {
           summary() { try { if (!yata || !items) return null; const s = setup(), p = plan(s); return { total: p.total, trips: p.steps.length, end: p.end, first: p.steps[0] ? COUNTRIES[p.steps[0].code].name : null, mode: cfg.mode }; } catch (e) { return null; } },
@@ -5241,7 +5336,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.51.0";
+  const GM_VERSION = "1.52.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
