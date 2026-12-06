@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.8.1
+// @version      1.8.2
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -51,7 +51,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.8.1"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.8.2"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -364,7 +364,6 @@
     let out = `<div class="m">Enemy activity by hour, your time · ${days} day${days === 1 ? "" : "s"} logged · ${A.polls + (A.rpolls || 0)} checks</div>
       <svg viewBox="0 0 ${W} ${H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${bars}${labels}</svg>
       <div>${quiet ? `Quietest 3 hours: <b>${quiet}</b>` : `<span class="m">Not enough data yet for quiet hours. It fills in as the radar checks them over a few days.</span>`}${busy ? `<br>Busiest: ${busy}` : ""}</div>
-      <div class="m">Grey = little data yet. It logs while Torn is open on your phone, but each check also shows when every enemy last did anything, so hours you're away fill in too.</div>
       ${remoteLine(A)}
       <button type="button" data-twr="hrsList" style="margin-top:6px">${hrsList ? "Hide members" : `Each member (${per.length})`}</button>`;
     if (hrsList) {
@@ -374,7 +373,7 @@
         const cells = p.loc.map(([a, o], h) => `<i style="background:${o ? `rgba(255,138,101,${(0.12 + 0.88 * a / o).toFixed(2)})` : "#2a2f37"}${h === nowH ? ";outline:1px solid #fff" : ""}"></i>`).join("");
         const q = quietRun(p.loc);
         return `<div class="mr"><span class="nm">${esc(p.name)}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
-      }).join("") + `</div><div class="m">Brighter = more often active in that hour. "off" = their usual offline hours.</div>`;
+      }).join("") + "</div>";
     }
     return out;
   }
@@ -618,7 +617,7 @@
         <label for="twr-as">Seconds of warning <span class="m">(hospital and landing)</span></label><input id="twr-as" type="number" inputmode="numeric" data-twr-f="alertSec" value="${esc(st.alertSec)}">
         <label for="twr-ev">Check every (seconds, 15+)</label><input id="twr-ev" type="number" inputmode="numeric" data-twr-f="every" value="${esc(st.every)}">
         ${isPda() ? "" : `<label for="twr-key">API key <span class="m">(Limited or Public)</span></label><input id="twr-key" type="password" maxlength="16" data-twr-f="key" placeholder="${getKey() ? "saved" : "16 characters"}">`}
-        <span class="m" style="grid-column:1/-1">Tap ☆ to watch someone (gold ★). Green ★ = starred because they're online; it goes when they go offline. Tap a green ★ to keep it, tap a gold ★ to remove it. With alerts on, a banner and sound appear on any Torn page: ${esc(st.alertSec)}s before someone leaves hospital or lands back in Torn (landing times are estimates), and as soon as the radar sees someone leave hospital early (meds or a revive; it checks every ${esc(st.every)}s). Alerts switch off after 3 hours. Your key is only sent to api.torn.com; data stays in this browser.</span>`;
+        <span class="m" style="grid-column:1/-1">ⓘ How it all works: Torn Addons menu → Settings → 📖 Guide → War Radar.</span>`;
     if (set._h !== html && !set.contains(document.activeElement)) { set._h = html; set.innerHTML = html; }
   }
   // Each row's ☆ sits in the empty strip at the left edge of the screen, level with the row. It lives in the

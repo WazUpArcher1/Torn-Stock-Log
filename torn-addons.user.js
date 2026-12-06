@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.53.0
-// @description  Torn tools in one: merit tracker, travel planner, happy jump coach and island lease finder. One button, one shared API budget.
+// @version      1.56.0
+// @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @match        https://www.torn.com/*
@@ -12,6 +12,7 @@
 // @connect      api.prombot.co.uk
 // @connect      raw.githubusercontent.com
 // @connect      api.torn.com
+// @connect      weav3r.dev
 // ==/UserScript==
 
 /*
@@ -98,7 +99,9 @@
   // ---------- Formatting ----------
   const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const fmt = n => Math.round(Number(n) || 0).toLocaleString();
-  const money = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e9 ? +(a / 1e9).toFixed(2) + "b" : a >= 1e6 ? +(a / 1e6).toFixed(2) + "m" : a >= 1e4 ? +(a / 1e3).toFixed(1) + "k" : Math.round(a).toLocaleString()); };
+  // 900.1k -> 900k, 52.6k -> 52.6k, 1.12m -> 1.1m: at most one decimal, none from 100 up (amounts under $10k stay exact).
+  const sig = a => { const [d, u] = a >= 9.995e8 ? [1e9, "b"] : a >= 9.995e5 ? [1e6, "m"] : [1e3, "k"], v = a / d; return (v >= 99.5 ? Math.round(v) : +v.toFixed(1)) + u; };
+  const money = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e4 ? sig(a) : Math.round(a).toLocaleString()); };
   const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${String(m).padStart(2, "0")}m` : m ? `${m}m ${String(x).padStart(2, "0")}s` : `${x}s`; };
   const clock = ts => { const d = new Date(ts * 1000); return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
   const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
@@ -152,10 +155,10 @@
   // panel({id, title, render(body), onAction(act, el, ev), onChange(field, el)}) opens a full-screen panel.
   let openPanel = null;
   function panel(def) {
-    closePanel();
+    closePanel(); const gd = document.getElementById("tah-guide"); if (gd) gd.remove();
     const back = !!HUB._fromMenu && def.id !== "menu"; HUB._fromMenu = false; // opened from the menu: "Back" returns there
     const root = document.createElement("div"); root.className = "tah";
-    root.innerHTML = `<div class="tah-hd"><h2>${def.title}</h2>${def.refresh ? '<button type="button" data-a="refresh">Refresh</button>' : ""}<button type="button" data-a="close">${back ? "‹ Back" : "Close"}</button></div><div class="tah-body"></div>`;
+    root.innerHTML = `<div class="tah-hd"><h2>${def.title}</h2>${def.guide ? '<button type="button" class="gi" data-a="guide" aria-label="Guide" title="Guide">ⓘ</button>' : ""}${def.refresh ? '<button type="button" data-a="refresh">Refresh</button>' : ""}<button type="button" data-a="close">${back ? "‹ Back" : "Close"}</button></div><div class="tah-body"></div>`;
     document.body.appendChild(root);
     document.documentElement.style.overflow = "hidden";
     const p = { def, root, back, body: root.querySelector(".tah-body") };
@@ -175,6 +178,7 @@
     root.addEventListener("click", e => {
       const a = e.target.closest("[data-a]"); if (!a || a.tagName === "A") return;
       if (a.dataset.a === "close") { closePanel(); if (p.back && HUB.openMenu) HUB.openMenu(); return; }
+      if (a.dataset.a === "guide" && def.guide) return HUB.openGuide(def.guide);
       if (a.dataset.a === "refresh" && def.refresh) return def.refresh();
       def.onAction && def.onAction(a.dataset.a, a, e);
     });
@@ -197,7 +201,7 @@
   const modOn = LS.get("tah_mods", {});
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
   const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, crossGet, esc, fmt, money, dur, clock, attackUrl,
-    itemList, byName, beep, stack, banner, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
+    itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
   HUB.add = m => mods.push(m);
   HUB.mods = mods;
 
@@ -239,7 +243,7 @@
         const toList = o => !o ? [] : Array.isArray(o) ? o : Object.entries(o).map(([id, v]) => Object.assign({ id: +id }, v));
         const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
         const fmt = n => Number(n).toLocaleString(undefined, { maximumFractionDigits: 1 });
-        const short = n => n >= 1e9 ? +(n / 1e9).toFixed(1) + "b" : n >= 1e6 ? +(n / 1e6).toFixed(1) + "m" : n >= 1e4 ? +(n / 1e3).toFixed(1) + "k" : fmt(n);
+        const short = n => n >= 1e4 ? HUB.sig(n) : fmt(n);
         const pctTxt = p => p == null ? "—" : (p < 0.1 ? p.toFixed(2) : p < 10 ? p.toFixed(1) : Math.round(p)) + "%";
         const daysTxt = d => { if (d < 1) return Math.max(1, Math.round(d * 24)) + " h"; const n = d < 100 ? Math.round(d * 10) / 10 : Math.round(d); return n + (n === 1 ? " day" : " days"); };
         // Sort key for "least nerve": known amounts first (smallest first), then nerve-based but unknown, then everything else.
@@ -770,11 +774,9 @@
           };
           return `<div class="plan">
             <div class="hero"><div class="hero-main"><span class="big">${done}</span><span class="unit">/ 13</span></div>
-              <div class="hero-sub">crime skill honors earned<br>Skill levels from your personal stats</div></div>
+              <div class="hero-sub">crime skill honors earned</div></div>
             <div class="pset"><div class="fld"><span>Sort</span>${segHTML("skillSort", [["merits", "Most merits"], ["nerve", "Least nerve"], ["skill", "Skill"]])}</div></div>
             <div class="sks">${rows.map(card).join("")}</div>
-            ${det("skills-how", "How these numbers work", `<p class="msg" style="margin-top:8px">Success rate and skill gain come from your own attempts: from the last ${MIN_ATTEMPTS_FOR_RATE}+ attempts since an earlier refresh when there are enough, otherwise all-time. Nerve per attempt is what you've actually spent, or the wiki's cheapest option until you've done 5 attempts.</p>
-              <p class="msg" style="margin-top:6px">Skill gains slow down as skill rises, so the skill-100 estimates are rough and usually low. Per-crime numbers refresh every 6 hours, or when you tap Refresh.</p>`)}
           </div>`;
         }
 
@@ -805,12 +807,10 @@
               <div class="fld"><span>Focus</span>${segHTML("meritFocus", Object.entries(FOCUS).map(([k, f]) => [k, f.label]))}</div>
               <label class="fld" for="tmt-mw"><span>Main weapon</span><select id="tmt-mw" data-f="mainWeapon"><option value="">Auto: ${esc(mainWeapon())}</option>${weapons.map(w => `<option value="${w}" ${state.mainWeapon === w ? "selected" : ""}>${w}</option>`).join("")}</select></label>
             </div>
-            ${info.src !== "torn" ? `<p class="msg">Torn's API didn't return your unspent merits, so this is an estimate: awards held + merits bought − merits used. If it's off, type the number from Torn's Merits page and it stays corrected.</p>` : ""}
+            ${info.src !== "torn" ? `<p class="msg">Estimate: Torn didn't return your unspent merits. If it's off, type the number from Torn's Merits page.</p>` : ""}
             <h3 class="sec">Suggested buys, in order${plan.buys.length ? ` · ${info.avail - plan.left} merits` : ""}</h3>
             <ol class="tl">${buys}</ol>
             ${table}
-            ${det("merits-how", "How the suggestion works", `<p class="msg" style="margin-top:8px">Each focus gives every upgrade a value. The suggestion keeps buying the level with the most value per merit (level n costs n), so cheap early levels of useful upgrades come first.</p>
-              <p class="msg" style="margin-top:6px">Balanced and Crimes put Nerve Bar first because nerve drives crime awards. Fighting favours the four battle stat upgrades. Crime Experience only affects Crimes 1.0, so it's never suggested. Your main weapon is the type you've landed the most finishing hits with, unless you pick one.</p>`)}
           </div>`;
         }
 
@@ -833,7 +833,7 @@
               ${tile(recent ? recent.perDay : null, "per day, " + recentLabel, recent ? "" : "builds up from your refreshes")}
               ${tile(NERVE_PER_DAY, "natural regen", "1 every 5 min")}
             </div>
-            <p class="msg">You use about <b>${pctRegen}%</b> of your natural regen${pctRegen < 90 ? "; regen is lost whenever your bar is full" : ""}. Spent so far: ${top}${u.byCrime.length > 4 ? ", and more" : ""}.${u.byCrime.some(c => c.approx) ? " Busts counted at 5 nerve each." : ""} Tap <b>Use</b> to plan with that number.</p>`;
+            <p class="msg">You use <b>${pctRegen}%</b> of your natural regen. Spent so far: ${top}${u.byCrime.length > 4 ? ", and more" : ""}.</p>`;
         }
 
         function planHTML() {
@@ -890,17 +890,13 @@
             ${useHTML(budget)}
 
             ${det("plan-split", `Where the nerve goes${skipped.length ? ` <span class="sk-n">${skipped.length} skipped</span>` : ""}`, `<div class="split">${split}</div>
-            <p class="msg">Turn a crime Off to plan without it.${plan.blocked ? ` ${plan.blocked} award${plan.blocked === 1 ? "" : "s"} left out: only a skipped crime counts toward ${plan.blocked === 1 ? "it" : "them"}.` : ""}</p>
-            ${anyUnknown ? `<p class="msg"><span class="q">?</span> Not enough attempts yet: assumes every attempt succeeds, and for crimes you've barely tried the nerve per attempt is a rough guess. Expect more nerve.</p>` : ""}`)}
+            ${plan.blocked ? `<p class="msg">${plan.blocked} award${plan.blocked === 1 ? "" : "s"} left out: only a skipped crime counts toward ${plan.blocked === 1 ? "it" : "them"}.</p>` : ""}
+`)}
 
             <h3 class="sec">${full ? "The path" : "Next 25 merits"}</h3>
             <div class="path">${path}</div>
             ${!full && steps.length < plan.steps.length ? `<button type="button" class="more" data-a="set" data-f="planScope" data-v="all">Show the full path (${plan.steps.length - steps.length} more steps)</button>` : ""}
 
-            ${det("plan-how", "How this plan works", `<p class="msg" style="margin-top:8px">Each step picks the crime that earns merits for the least nerve. One attempt counts toward its offense category, Total offenses and its own skill, so overlapping awards are earned together.</p>
-              <p class="msg" style="margin-top:6px">Nerve per attempt and success rates are your own: the cost you've actually paid, and your recent success rate once you've done ${MIN_ATTEMPTS_FOR_RATE}+ attempts since an earlier refresh. As your skill grows and a crime gets cheaper per success, the plan switches to it on the next refresh.</p>
-              <p class="msg" style="margin-top:6px">Crime skill honors (skill 100) use your measured skill gain per attempt. Gains slow at higher skill, so those steps are rough. A crime needs ${MIN_ATTEMPTS_FOR_RATE} attempts before its skill honor can be planned.</p>
-              <p class="msg" style="margin-top:6px">Natural regen is 1 nerve every 5 minutes (288/day). Raise "Nerve / day" if you use refills. Tap Go to open that crime in Torn.</p>`)}
           </div>`;
         }
 
@@ -1647,7 +1643,7 @@
         function makeView(mode) {
           const el = document.createElement("div");
           el.className = "tmt " + mode;
-          el.innerHTML = `<div class="hd"><h2>Merit <b>Tracker</b></h2>
+          el.innerHTML = `<div class="hd"><h2>Merit <b>Tracker</b></h2><button type="button" class="gi" data-a="guide" aria-label="Guide" title="Guide">ⓘ</button>
             <button type="button" class="cog" data-a="cog" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
             <button type="button" data-a="refresh">Refresh</button>
             ${mode === "overlay" ? '<button type="button" data-a="close">Close</button>' : '<button type="button" data-a="fold"></button>'}</div><div class="body"></div>`;
@@ -1715,7 +1711,7 @@
               <div class="fld"><span>Estimate</span>${segHTML("nerveMode", [["rate", "My success rate"], ["min", "All succeed"]])}</div>
               <div class="fld"><span>Show</span>${segHTML("planScope", [["all", "Full path"], ["next", "Next 25"]])}</div>
             </div>
-            <p class="msg" style="margin-top:8px">Crimes to plan with (Off = leave out):</p>
+            <p class="msg" style="margin-top:8px">Crimes to plan with:</p>
             <div class="crl">${crimes.map(([k, n]) => `<button type="button" class="sw-b${skip.has(k) ? "" : " on"}" data-a="skipcrime" data-k="${esc(k)}" aria-pressed="${!skip.has(k)}">${esc(n)}</button>`).join("")}</div>
             <h3 class="sec">Awards list</h3>
             <div class="pset">
@@ -1726,12 +1722,6 @@
             </div>
             <h3 class="sec">Pop-ups</h3>
             <div class="pset"><div class="fld"><span>Nerve-full banner</span>${segHTML("nerveBanner", [["true", "On"], ["false", "Off"]])}</div></div>
-            ${det("settings", "How the numbers work", `
-            <p class="msg" style="margin-top:10px"><b>Ease score</b> (0–100): ${clampN(state.wProg, 0, 100, 60)}% your progress + ${100 - clampN(state.wProg, 0, 100, 60)}% how common the award is. When your progress isn't known it's ${clampN(state.wUnk, 0, 100, 75)}% of the commonness score. Money awards −${clampN(state.moneyPen, 0, 100, 10)}, event awards 0. Goals (★) are always listed first.</p>
-            <p class="msg" style="margin-top:6px"><b>% of players</b> uses ${fmt(popInfo.n)} players (${esc(popInfo.src)}).</p>
-            <p class="msg" style="margin-top:6px"><b>Progress</b> is matched from each award's requirement to your personal stats. If a bar uses the wrong stat, open the award and pick the right one under "Wrong stat?". The ▲ chip shows progress since your first refresh today (or over the last few days).</p>
-            <p class="msg" style="margin-top:6px"><b>Nerve-full banner:</b> while you browse Torn, checks your nerve bar at most every 5 minutes and shows a reminder when it's full.</p>
-            <p class="msg" style="margin-top:6px"><b>Tags:</b> ${Object.values(TAGS).map(t => `${t.label}: ${t.tip}`).join(" ")}</p>`)}
             <div class="row"><button type="button" data-a="debug">Copy debug data</button><span class="msg">Award wording + your stat names, to fix progress matching. Your API key is not included.</span></div>
           </div>`;
         }
@@ -1878,6 +1868,7 @@
           if (a) {
             const act = a.dataset.a;
             if (act === "close") closeOverlay();
+            else if (act === "guide") HUB.openGuide("merits");
             else if (act === "fold") { LS.set("tmt_inline_open", !LS.get("tmt_inline_open", true)); renderAll(); if (LS.get("tmt_inline_open", true) && getKey() && !awards.length) loadAll(false); }
             else if (act === "refresh") loadAll(true);
             else if (act === "savekey") {
@@ -2877,7 +2868,7 @@
           if (!rows.length) return `${destHTML(s)}<p class="msg">Nothing profitable in your picked destinations.</p>`;
           return `${destHTML(s)}
             <div class="card"><div class="fg">
-              <label for="ttp-land">Land after restock (minutes)<span class="h">0 = right on it. Tap − below 0 to land early and wait there</span></label><span class="fx"><button type="button" class="stp" data-a="landstep" data-d="-1" aria-label="One minute earlier">−</button><input id="ttp-land" type="number" min="-30" max="60" step="1" data-f="landAfter" value="${esc(landAfter())}"><button type="button" class="stp" data-a="landstep" data-d="1" aria-label="One minute later">+</button></span>
+              <label for="ttp-land">Land after restock (minutes)<span class="h">Below 0 = land early and wait</span></label><span class="fx"><button type="button" class="stp" data-a="landstep" data-d="-1" aria-label="One minute earlier">−</button><input id="ttp-land" type="number" min="-30" max="60" step="1" data-f="landAfter" value="${esc(landAfter())}"><button type="button" class="stp" data-a="landstep" data-d="1" aria-label="One minute later">+</button></span>
             </div></div>
             <div class="list">${rows.map(r => {
               const on = isDepart(r.code, r.it.id), can = r.p.kind === "timed" && !r.p.after && r.p.leaveIn > 0.5;
@@ -2888,8 +2879,7 @@
                 <div class="r2">${timingText(r, s)}</div>
                 ${can || on ? `<div class="acts" style="margin-top:8px"><button type="button" data-a="depart" data-code="${r.code}" data-id="${r.it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "Alert set ✓" : "Alert me when it's time"}</button></div>` : ""}</div>`;
             }).join("")}</div>
-            <p class="msg">${timingHours() ? `Flying hours: ${(() => { const f = flyHours(s); return `${f.start - nowSec() < 60 ? "now" : clock(f.start)} to home by ${clock(f.end)}`; })()} (set on Plan; switch off in Settings to see all hours).` : "Showing take-offs at any hour (plan hours are off in Settings)."} Alerts are added to the Plan${timingHours() ? "" : " only if they fit its hours"}.</p>
-            <p class="msg">Best two items per country. Times are estimates from ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : h.hours < 48 ? Math.round(h.hours) + " h" : Math.round(h.hours / 24) + " days"} of stock history${cfg.outside ? " and outside sources" : ""}.</p>`;
+            <p class="msg">${timingHours() ? `Flying hours: ${(() => { const f = flyHours(s); return `${f.start - nowSec() < 60 ? "now" : clock(f.start)} to home by ${clock(f.end)}`; })()}.` : "Any hour (plan hours are off in ⚙)."}</p>`;
         }
         // Depart alerts: a banner on any Torn page when it's time to leave (only while you're in Torn).
         let depEl = null; const depFired = {};
@@ -3071,7 +3061,10 @@
         const sellOf = id => {
           if (saleMode === "npc") return npcOf(id);
           const base = live[id] ? live[id].price : (items && items.map[id] ? items.map[id][2] : 0);
-          const mkt = base * (1 - (Number(cfg.tax) || 0) / 100);
+          let mkt = base * (1 - (Number(cfg.tax) || 0) / 100);
+          // Your bazaar price, with no market fee, when you sell imports there (Bazaar helper's last read of your bazaar).
+          const bz = cfg.sellBaz && HUB.share.baz && HUB.share.baz.price ? Number(HUB.share.baz.price[id]) || 0 : 0;
+          if (bz > mkt) mkt = bz;
           return saleMode === "best" && cfg.shopSale !== false ? Math.max(mkt, npcUse(id)) : mkt;
         };
         const viaShop = id => saleMode !== "market" && cfg.shopSale !== false && npcUse(id) > 0 && npcUse(id) >= withMode("market", () => sellOf(id));
@@ -3445,7 +3438,7 @@
         // ---------- Formatting ----------
         const esc = s => String(s == null ? "" : s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
         const money = n => (n < 0 ? "-$" : "$") + Math.round(Math.abs(n)).toLocaleString();
-        const short = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e9 ? +(a / 1e9).toFixed(2) + "b" : a >= 1e6 ? +(a / 1e6).toFixed(2) + "m" : a >= 1e4 ? +(a / 1e3).toFixed(1) + "k" : Math.round(a).toLocaleString()); };
+        const short = n => { const a = Math.abs(n), sg = n < 0 ? "-" : ""; return sg + "$" + (a >= 1e4 ? HUB.sig(a) : Math.round(a).toLocaleString()); };
         const dur = m => { m = Math.round(m); const h = Math.floor(m / 60), r = m % 60; return h ? `${h}h ${String(r).padStart(2, "0")}m` : `${r}m`; };
         const clock = ts => { // local time as 7:26 PM; Torn time (TCT) stays 24-hour
           const d = new Date(ts * 1000);
@@ -3510,7 +3503,8 @@
         .ttp .det{margin-top:10px;padding-top:10px;border-top:1px solid var(--ln);display:flex;flex-direction:column;gap:8px}
         .ttp table{width:100%;border-collapse:collapse;font:12.5px/1.4 ${FONT};color:var(--ink);font-variant-numeric:tabular-nums}
         .ttp table th,.ttp table td{padding:7px 4px!important;border:0!important;border-bottom:1px solid var(--ln)!important;background:transparent!important;color:var(--ink)!important;
-          font:12.5px/1.4 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:right;vertical-align:top!important;white-space:nowrap;height:auto!important}
+          font:12.5px/1.4 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:left;vertical-align:top!important;white-space:nowrap;height:auto!important}
+        .ttp table th:nth-child(even),.ttp table td:nth-child(even){background:rgba(255,255,255,.045)!important}
         .ttp table th{font-size:10.5px!important;font-weight:700!important;color:var(--mu)!important;text-transform:uppercase;letter-spacing:.05em;vertical-align:bottom!important}
         .ttp table td:first-child,.ttp table th:first-child{text-align:left;white-space:normal}
         .ttp table.it td{padding:2px 3px 8px!important;font-size:12.5px} .ttp table.it tr.v td{color:var(--mu)!important}
@@ -3827,7 +3821,7 @@
         btn.addEventListener("click", () => {
           if (root) return;
           root = document.createElement("div"); root.className = "ttp";
-          root.innerHTML = `<div class="hd"><h2>Travel <b>Planner</b></h2><button type="button" class="cog" data-a="tab" data-v="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button><button type="button" data-a="refresh">Refresh</button><button type="button" data-a="close">Close</button></div><div class="body"></div>`;
+          root.innerHTML = `<div class="hd"><h2>Travel <b>Planner</b></h2><button type="button" class="gi" data-a="guide" aria-label="Guide" title="Guide">ⓘ</button><button type="button" class="cog" data-a="tab" data-v="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h0a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h0a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button><button type="button" data-a="refresh">Refresh</button><button type="button" data-a="close">Close</button></div><div class="body"></div>`;
           document.body.appendChild(root);
           document.documentElement.style.overflow = "hidden";
           root.addEventListener("click", onClick);
@@ -3884,11 +3878,12 @@
           const who = stale.length > 3 ? shown.map(([c]) => COUNTRIES[c].name).join(", ") + " and others" : shown.map(([c]) => COUNTRIES[c].name).join(", ").replace(/, ([^,]*)$/, " and $1");
           const span = !stale.length ? "" : stale.length < 2 ? mins(hi[1]) : hi[1] < 60 ? Math.round(lo[1]) + "–" + mins(hi[1]) : mins(lo[1]) + " to " + mins(hi[1]);
           const checked = Date.now() - checkedAt < 8000 ? (stale.length ?
-            `Checked just now. ${who} ${stale.length > 1 ? "haven't" : "hasn't"} been reported for ${span}: a country only updates when a player who shares stock is there, so Refresh can't make it newer. The planner allows for older stock.` :
+            `Checked just now. ${who} ${stale.length > 1 ? "haven't" : "hasn't"} been reported for ${span}.` :
             "Checked just now: all stock is up to date.") : "";
           return `<div class="status">
             <div class="top"><span class="st"><b>${state}</b><span class="sub">· stock ${ageTxt}</span></span><a class="btn" href="${TRAVEL_URL}">Agency</a></div>
             ${me && me.status && /hospital|jail/i.test(me.status.state || "") ? `<p class="msg">Torn says: ${esc(me.status.description || me.status.state)}.</p>` : ""}
+            ${(() => { const o = HUB.share.baz && HUB.share.baz.out ? Object.values(HUB.share.baz.out) : []; return o.length ? `<p class="msg">Bazaar sold out: ${o.slice(0, 4).map(x => esc(x.name)).join(", ")}${o.length > 4 ? ` +${o.length - 4}` : ""}.</p>` : ""; })()}
             ${me && !p ? `<p class="msg">Your key can't read perks, so capacity and travel method use your settings.</p>` : ""}
             ${errMsg ? `<p class="msg err">${esc(errMsg)}</p>` : loading ? `<p class="msg">Updating…</p>` : checked ? `<p class="msg">${checked}</p>` : ""}
           </div>`;
@@ -3909,7 +3904,7 @@
         const hm = m => { const t = Math.round(m); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`; }; // 180 → 3:00
         function destHTML(s) {
           const codes = Object.keys(COUNTRIES), n = codes.filter(c => cfg.countries[c]).length, all = n === codes.length;
-          return `<div class="dh"><b>Destinations · ${all ? "all" : `${n} of ${codes.length}`}</b><span class="msg">${all ? "Tap one to show only it" : "Tap to add or remove"}</span></div>
+          return `<div class="dh"><b>Destinations · ${all ? "all" : `${n} of ${codes.length}`}</b></div>
             <div class="dest" role="group" aria-label="Destinations">
               <button type="button" data-a="destall" class="${all ? "on" : ""}" aria-pressed="${all}"><span class="n"><span class="f">🌍</span>ALL</span><small>${codes.length}</small></button>
               ${codes.map(c => { const on = !!cfg.countries[c] && !all; return `<button type="button" data-a="dest" data-k="${c}" class="${on || all ? "on" : ""}" aria-pressed="${!!cfg.countries[c]}" aria-label="${esc(COUNTRIES[c].name)}"><span class="n"><span class="f">${COUNTRIES[c].flag}</span>${DEST_SHORT[c]}</span><small>${hm(oneWay(c, s))}</small></button>`; }).join("")}
@@ -3921,8 +3916,7 @@
           const list = trips(s), w = where();
           if (!list.length) return `${destHTML(s)}<p class="msg">No destinations picked. Tap ALL or a country above.</p>`;
           return `${modeHTML()}${destHTML(s)}
-            <div class="list">${list.map(l => tripRow(l, s, w)).join("")}</div>
-            <p class="msg">Profit after ${cfg.tax}% tax${s.method === "standard" ? " and ticket" : ""}. ${safe() ? "Ranked by expected profit" : "Assumes everything is in stock"}${cfg.exports !== false ? ", export and import" : ""}. Tap a country for details.</p>`;
+            <div class="list">${list.map(l => tripRow(l, s, w)).join("")}</div>`;
         }
 
         // Sold-out items in a country that would be worth flying for, best first.
@@ -4102,7 +4096,6 @@
                 <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
                 ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
             </tbody></table></div>
-            <p class="msg">Blue = in your plan. Tap a Restock time for its stock chart. Load, cash to bring → profit, profit each. /hr: that load per hour, comparable across countries. Bright = better place to sell. Market = avg of 5 cheapest listings. City = what a shop back in Torn pays (no fee); — = no shop buys it.</p>
             ${extra || ""}
             <div class="acts"><button type="button" data-a="live" data-code="${code}" data-ids="${rows.map(r => r.it.id).join(",")}"${liveRun ? " disabled" : ""}>${run ? `Checking ${liveRun.done}/${liveRun.total}…` : "Refresh market prices"}</button><a href="${TRAVEL_URL}" class="btn pri">Fly to ${esc(COUNTRIES[code].name)}</a></div>`;
         }
@@ -4127,8 +4120,7 @@
               return `<tr class="h${dim}"><td colspan="3"><span class="hl"><span class="n"><a href="${marketLink(r.it.id)}">${esc(r.it.name)}</a><span class="tag ${r.black ? "live" : "mu"}">${r.black ? "Black Market" : "75%"}</span>${ok && r.est ? '<span class="tag warn">unchecked</span>' : ok && !r.short && r.n < r.cap ? `<span class="tag mu">only ${r.n} cheap</span>` : ""}</span><span class="ld">${load}</span></span></td></tr>
                 <tr class="v${dim}${r.alt ? " na" : ""}"><td>${r.mkt > 0 ? short(r.mkt) : "—"}</td><td class="best">${short(r.pays)}</td><td class="${ok ? "pos" : "neg"}">${r.mkt > 0 ? short(r.each) : "—"}</td></tr>
                 ${r.alt ? `<tr class="a${dim}"><td colspan="3">${flagName(r.alt.from)} sells it for ${short(r.alt.price)}: +${short(altEach)} each if you bring it home first</td></tr>` : ""}`; }).join("")}
-            </tbody></table></div>
-            <p class="msg">Buy on the Item Market, sell here. Profit counts only the listings cheaper than the shop pays, so Market is your real average cost. "Unchecked" = a guess from market value until you tap Refresh market prices; it isn't counted in the trip. Neither is an export that only one cheap listing pays for (someone else can buy it first), and listings count for ${BOOK_MIN} minutes after they're checked.</p>`;
+            </tbody></table></div>`;
         }
 
         // What to buy instead if the planned item(s) are gone when you land.
@@ -4256,8 +4248,7 @@
               <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
             ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
             ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No ${safe() ? `trip with items at least ${Math.round(sureMin() * 100)}% likely to be there` : "profitable round trip"} fits before ${clock(p.end)}. Try ${safe() ? "more countries, a later end time, or a lower <b>Plan: how sure</b> in ⚙" : "a later end time"}.</p>`}
-            ${p.steps.length && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}
-            <p class="msg">${safe() ? `Each trip only buys items at least ${Math.round(sureMin() * 100)}% likely to be there when you land${maxWait() ? " or after a short wait at the shop" : ""}, timed to restocks where an item has a pattern` : "Assumes items are in stock when you land"}. Only the next trip uses live stock.</p>`;
+            ${p.steps.length && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}`;
         }
 
         // Which outside downloads worked last time (also the quickest way to check them on a new device).
@@ -4293,13 +4284,14 @@
               <label for="ttp-maxCash">Max cash per trip<span class="h">Blank = your cash on hand${me && me.cash != null ? " (" + short(me.cash) + ")" : ""}</span></label><input class="n" id="ttp-maxCash" type="number" min="0" placeholder="cash" data-f="maxCash" value="${esc(cfg.maxCash)}">
               <label for="ttp-tax">Market tax %<span class="h">Taken off sell prices</span></label><input class="n" id="ttp-tax" type="number" min="0" max="50" step="0.5" data-f="tax" value="${esc(cfg.tax)}">
               <label for="ttp-transfer">Minutes per trip to buy and sell</label><input class="n" id="ttp-transfer" type="number" min="0" max="60" data-f="transfer" value="${esc(cfg.transfer)}">
-              <label for="ttp-maxWait">Wait abroad for a restock (minutes)<span class="h">Up to this long, only for items whose restock timing your log predicts well. 0 = never wait</span></label><input class="n" id="ttp-maxWait" type="number" min="0" max="120" data-f="maxWait" value="${esc(cfg.maxWait)}">
-              <label for="ttp-sureMin">Plan: how sure (%)<span class="h">Each Plan trip only buys items at least this likely to be in stock when you land, or after your wait. Higher = steadier, sometimes less money</span></label><input class="n" id="ttp-sureMin" type="number" min="50" max="95" step="5" data-f="sureMin" value="${esc(cfg.sureMin)}">
-              <label for="ttp-safeRank">Safe ranking<span class="h">Rank trips by expected profit, counting the chance the main item is sold out when you land. Off = assume everything is in stock</span></label><input id="ttp-safeRank" type="checkbox" data-f="safeRank"${safe() ? " checked" : ""}>
-              <label for="ttp-exports">Count exports<span class="h">Show what to sell on the flight out, and add the best one to each trip</span></label><input id="ttp-exports" type="checkbox" data-f="exports"${cfg.exports !== false ? " checked" : ""}>
-              <label for="ttp-shopSale">Count shop sales<span class="h">Value an item at a Torn shop's price when that beats the market after your fee</span></label><input id="ttp-shopSale" type="checkbox" data-f="shopSale"${cfg.shopSale !== false ? " checked" : ""}>
-              <label for="ttp-nikeh">Nikeh shop unlocked<span class="h">Off = hide Nikeh Performance prices and value those items at market. Set from your education until you change it</span></label><input id="ttp-nikeh" type="checkbox" data-f="nikeh"${nikehOn() ? " checked" : ""}>
-              <label for="ttp-hideLoss">Hide imports that lose money<span class="h">Leaves them out of each country's item list</span></label><input id="ttp-hideLoss" type="checkbox" data-f="hideLoss"${cfg.hideLoss ? " checked" : ""}>
+              <label for="ttp-maxWait">Wait abroad for a restock (minutes)<span class="h">0 = never wait</span></label><input class="n" id="ttp-maxWait" type="number" min="0" max="120" data-f="maxWait" value="${esc(cfg.maxWait)}">
+              <label for="ttp-sureMin">Plan: how sure (%)<span class="h">Higher = steadier, sometimes less money</span></label><input class="n" id="ttp-sureMin" type="number" min="50" max="95" step="5" data-f="sureMin" value="${esc(cfg.sureMin)}">
+              <label for="ttp-safeRank">Safe ranking<span class="h">Off = assume everything is in stock</span></label><input id="ttp-safeRank" type="checkbox" data-f="safeRank"${safe() ? " checked" : ""}>
+              <label for="ttp-exports">Count exports<span class="h">Sell on the flight out</span></label><input id="ttp-exports" type="checkbox" data-f="exports"${cfg.exports !== false ? " checked" : ""}>
+              <label for="ttp-sellBaz">Sell through my bazaar<span class="h">Value imports at your bazaar price</span></label><input id="ttp-sellBaz" type="checkbox" data-f="sellBaz"${cfg.sellBaz ? " checked" : ""}>
+              <label for="ttp-shopSale">Count shop sales<span class="h">When a shop beats the market</span></label><input id="ttp-shopSale" type="checkbox" data-f="shopSale"${cfg.shopSale !== false ? " checked" : ""}>
+              <label for="ttp-nikeh">Nikeh shop unlocked<span class="h">Off = value its items at market</span></label><input id="ttp-nikeh" type="checkbox" data-f="nikeh"${nikehOn() ? " checked" : ""}>
+              <label for="ttp-hideLoss">Hide imports that lose money</label><input id="ttp-hideLoss" type="checkbox" data-f="hideLoss"${cfg.hideLoss ? " checked" : ""}>
               <label for="ttp-respectStock">Only buy what's in stock<span class="h">Off = assume a full load is always there</span></label><input id="ttp-respectStock" type="checkbox" data-f="respectStock"${cfg.respectStock ? " checked" : ""}>
               <label for="ttp-tct">Show Torn time (TCT)</label><input id="ttp-tct" type="checkbox" data-f="tct"${cfg.tct ? " checked" : ""}>
               <label for="ttp-shopHelper">Abroad shop helper<span class="h">Outlines the planned item in the foreign shop</span></label><input id="ttp-shopHelper" type="checkbox" data-f="shopHelper"${cfg.shopHelper ? " checked" : ""}>
@@ -4308,17 +4300,16 @@
             </div></div>
 
             <div class="card"><b>Stock trends</b><div class="fg">
-              <label for="ttp-learn">Learn stock trends<span class="h">Checks YATA every 10 min while a Torn page is open</span></label><input id="ttp-learn" type="checkbox" data-f="learn"${cfg.learn ? " checked" : ""}>
-              <label for="ttp-logRepo">Stock log (GitHub)<span class="h">Your logger's repository, e.g. alan/torn-stock-log. Blank = off</span></label><input id="ttp-logRepo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="user/torn-stock-log" data-f="logRepo" value="${esc(cfg.logRepo)}">
-              <label for="ttp-outside">Outside restock estimates<span class="h">Prombot and the community model, until your own log has learned an item</span></label><input id="ttp-outside" type="checkbox" data-f="outside"${cfg.outside ? " checked" : ""}>
-              <label for="ttp-timingHours">Timing follows plan hours<span class="h">Off = Timing also suggests take-offs outside your From and Fly until times</span></label><input id="ttp-timingHours" type="checkbox" data-f="timingHours"${timingHours() ? " checked" : ""}>
+              <label for="ttp-learn">Learn stock trends<span class="h">Every 10 min while Torn is open</span></label><input id="ttp-learn" type="checkbox" data-f="learn"${cfg.learn ? " checked" : ""}>
+              <label for="ttp-logRepo">Stock log (GitHub)<span class="h">user/repo. Blank = off</span></label><input id="ttp-logRepo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="user/torn-stock-log" data-f="logRepo" value="${esc(cfg.logRepo)}">
+              <label for="ttp-outside">Outside restock estimates<span class="h">Prombot and the community model</span></label><input id="ttp-outside" type="checkbox" data-f="outside"${cfg.outside ? " checked" : ""}>
+              <label for="ttp-timingHours">Timing follows plan hours<span class="h">Off = Timing shows any hour</span></label><input id="ttp-timingHours" type="checkbox" data-f="timingHours"${timingHours() ? " checked" : ""}>
               <label for="ttp-lead">Departure alert lead (minutes)<span class="h">How early the "time to leave" banner appears</span></label><input id="ttp-lead" type="number" min="0" max="30" inputmode="numeric" data-f="departLead" value="${esc(cfg.departLead)}">
             </div>${(() => { const h = histInfo(); return `<p class="msg">${h.items ? `Logged ${h.hours < 1 ? Math.round(h.hours * 60) + " min" : Math.round(h.hours * 10) / 10 + " h"} of stock for ${h.items} items (10 days kept).` : "No stock history yet. It builds up as you browse Torn."}</p><p class="msg">${srcInfo()}</p>${(() => { const t = scoreSummary(); return t ? `<p class="msg">${t}</p>` : ""; })()}${h.items ? `<div class="acts"><button type="button" data-a="clearhist">Clear stock history</button></div>` : ""}`; })()}</div>
 
             <div class="card"><b>Item types</b>${tog("types", TYPE_GROUPS.map(([k, l]) => [k, l]))}</div>
             <div class="card"><b>Destinations</b>${tog("countries", Object.entries(COUNTRIES).map(([k, c]) => [k, c.flag + " " + c.name]))}</div>
-            <div class="card"><b>Hidden items</b>${cfg.blacklist.length ? `<div class="tog">${cfg.blacklist.map(id => `<button type="button" data-a="unhide" data-id="${id}">${esc(items && items.map[id] ? items.map[id][0] : "Item " + id)} ✕</button>`).join("")}</div>` : `<p class="msg">None. Tap "hide" on an item in a country's shop to leave it out.</p>`}</div>
-            <p class="msg">Abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), shared by players' scripts. Restock model by RussianRob (github.com/russianrob/torn-foreign-restock). Flight times from torntravel.com. Torn Travel Planner ${VERSION}.</p>`;
+            <div class="card"><b>Hidden items</b>${cfg.blacklist.length ? `<div class="tog">${cfg.blacklist.map(id => `<button type="button" data-a="unhide" data-id="${id}">${esc(items && items.map[id] ? items.map[id][0] : "Item " + id)} ✕</button>`).join("")}</div>` : `<p class="msg">None.</p>`}</div>`;
         }
 
         function onClick(e) {
@@ -4330,6 +4321,7 @@
           if (act === "none") return;
           e.stopPropagation();
           if (act === "close") close();
+          else if (act === "guide") HUB.openGuide("travel");
           else if (act === "refresh") refresh(true);
           else if (act === "dest") {
             const codes = Object.keys(COUNTRIES), k = a.dataset.k;
@@ -4537,7 +4529,7 @@
     // Overdose odds per dose are community estimates (about 2–3% Xanax, 4–6% Ecstasy), cut by the faction
     // 'Overdosing' upgrade (up to 30%) and halved in a 7* Nightclub. A Xanax OD ends the jump: no more Xanax, no Ecstasy.
     const ECS_SIZES = [1, 2, 3, 5, 10, 20];
-    const info = (k, html) => `<details class="nfo" data-k="${k}"><summary>ⓘ How this works</summary><p class="msg">${html}</p></details>`;
+    const ord = k => k + (k % 100 > 10 && k % 100 < 14 ? "th" : ["th", "st", "nd", "rd"][k % 10] || "th");
     function cover(p) {
       const cut = (1 - Math.min(30, Number(st.odFac) || 0) / 100) * (st.odClub ? 0.5 : 1);
       const px = Math.min(1, (Number(st.odX) || 0) / 100 * cut), pe = Math.min(1, (Number(st.odE) || 0) / 100 * cut);
@@ -4545,7 +4537,11 @@
       const D = px > 0 ? pX / px : n; // Xanax you expect to take: a Xanax OD ends the stack
       const xp = price("Xanax"), cost = k => (p.costs.find(c => c[0] === k) || [0, 0])[1];
       // What an overdose wastes: a Xanax OD the energy stacked so far (at most the whole stack); an Ecstasy OD the happy built for it.
-      const lossX = cost("Xanax"), lossE = st.ecstasy ? cost("Candy") + cost("Erotic DVDs") + cost("Ecstasy") : 0;
+      // An Ecstasy OD empties energy and happy (Torn wiki), so it loses the whole jump: the stacked Xanax and drinks too.
+      const lossX = cost("Xanax"), lossE = st.ecstasy ? cost("Xanax") + cost("Energy drinks") + cost("Candy") + cost("Erotic DVDs") + cost("Ecstasy") : 0;
+      // A Xanax OD on the k-th Xanax (chance: no OD on the ones before, then one on this) loses the k Xanax taken so far.
+      const stage = Array.from({ length: n }, (_, i) => ({ k: i + 1, p: Math.pow(1 - px, i) * px, loss: (i + 1) * xp }));
+      const riskAvg = stage.reduce((a, x) => a + x.p * x.loss, 0) + pE * lossE; // average OD loss for the jump
       const en = Number(st.insEn1) || 0, e1 = Number(st.insE1) || 0, t6 = (st.insTab || {})[6] || {}, fx = Number(t6.x) || 0, fe = Number(t6.e) || 0;
       const wk = Number(st.insWk) || 0, wOther = Math.max(0, Number(st.insWkX) || 0), hours = n * (Number(st.cd) || 0);
       // Ecstasy cover that fits the jump: the size whose payout is closest to the happy items at risk.
@@ -4565,14 +4561,14 @@
       if (n && wk) rows.push(row("wk", "Week 16×", 16, 16, (pX + wOther * px) * wk, `${wk} Xan per Xanax OD for 7 days (${pX + wOther * px < 1 ? pct(pX + wOther * px) + " chance of one" : (Math.round((pX + wOther * px) * 10) / 10) + " expected"})`,
         `Send 16 Xanax with the message <b>OD WEEK</b> (covers every Xanax overdose for 7 days).`));
       const best = rows.slice().sort((a, b) => b.ev - a.ev)[0] || null;
-      return { px, pe, pX, pE, n, xp, rows, best, lossX, lossE, fit, m, auto, e1, hours, odds: pX + pE };
+      return { px, pe, pX, pE, n, xp, rows, best, lossX, lossE, fit, m, auto, e1, hours, odds: pX + pE, stage, riskAvg };
     }
     function coverCard(p) {
       const c = p.cover || cover(p), b = c.best, mine = p.ins;
-      const items = [Number(st.edvd) ? `${st.edvd} Erotic DVD${Number(st.edvd) > 1 ? "s" : ""}` : "", (p.costs.find(x => x[0] === "Candy") || [])[1] ? "candy" : "", st.ecstasy ? "the Ecstasy" : ""].filter(Boolean);
+      const items = [c.n ? `${c.n} Xanax` : "", (p.costs.find(x => x[0] === "Energy drinks") || [])[1] ? "energy drinks" : "", Number(st.edvd) ? `${st.edvd} Erotic DVD${Number(st.edvd) > 1 ? "s" : ""}` : "", (p.costs.find(x => x[0] === "Candy") || [])[1] ? "candy" : "", st.ecstasy ? "the Ecstasy" : ""].filter(Boolean);
       const list = items.length > 1 ? items.slice(0, -1).join(", ") + " and " + items[items.length - 1] : items.join("");
       const risk = [c.n ? `A Xanax OD ends the jump and wastes the energy stacked so far (at most ${c.n} Xanax).` : "",
-          st.ecstasy ? `An Ecstasy OD wastes the happy you built: ${list}${Number(st.hOther) ? " (your other happy isn't priced)" : ""}.` : ""].filter(Boolean).join(" ");
+          st.ecstasy ? `An Ecstasy OD empties your energy and happy, so it wastes the whole jump: ${list}${Number(st.hOther) ? " (your other happy isn't priced)" : ""}.` : ""].filter(Boolean).join(" ");
       const verdict = !c.n && !st.ecstasy ? "Nothing to cover: no Xanax or Ecstasy." : !c.xp ? "Loading the Xanax price…" : !b ? "Fill in the plan terms below." :
           mine ? `Using <b>${mine.name}</b>: ${H.money(mine.fee * c.xp)}, ${mine.ev >= 0 ? "+" : ""}${H.money(mine.ev)} on average.${b !== mine && b.ev > mine.ev ? ` Better: ${b.name} (${b.ev >= 0 ? "+" : ""}${H.money(b.ev)}).` : ""}`
           : (b.ev >= 0 ? `<b style="color:var(--ok)">Best: ${b.name}</b>, +${H.money(b.ev)} on average.`
@@ -4585,10 +4581,10 @@
         ${st.ins && !mine ? `<p class="msg err">Your cover doesn't fit this jump (no ${st.ins === "ecs" ? "Ecstasy" : st.ins === "both" ? "Xanax and Ecstasy" : "Xanax"}), so it isn't counted.</p>` : ""}
         ${c.rows.length && c.xp ? `<details${mine ? "" : " open"}><summary>Insurance${mine ? ` (${mine.name}, ${H.money(mine.fee * c.xp)})` : ": none"}</summary><div style="overflow-x:auto"><table><thead><tr><th>Cover</th><th>Fee</th><th style="text-align:left">Pays</th><th>Avg</th><th>Use</th></tr></thead><tbody>
             <tr><td><b>None</b></td><td>—</td><td style="text-align:left">—</td><td>—</td><td>${use("", "no cover")}</td></tr>${c.rows.map(tr).join("")}</tbody></table></div></details>` : ""}
-        ${c.n || st.ecstasy ? `<div class="chips">${c.n ? `<span class="chip">Xanax OD loses <b>${H.money(c.lossX)}</b></span>` : ""}${st.ecstasy ? `<span class="chip">Ecstasy OD loses <b>${H.money(c.lossE)}</b></span>` : ""}</div>` : ""}
+        ${c.n && c.xp ? `<p class="msg" style="margin-top:6px">Xanax OD loses: ${(c.n > 6 ? [c.stage[0], c.stage[1], null, c.stage[c.n - 1]] : c.stage).map(x => x ? `${ord(x.k)} <b>${H.money(x.loss)}</b>` : "…").join(" · ")}</p>` : ""}
+        ${c.n || st.ecstasy ? `<div class="chips">${st.ecstasy ? `<span class="chip">Ecstasy OD loses <b>${H.money(c.lossE)}</b></span>` : ""}${c.xp && c.riskAvg ? `<span class="chip">Average OD loss <b>${H.money(c.riskAvg)}</b></span>` : ""}</div>` : ""}
         ${st.ecstasy && c.e1 ? `<p class="msg" style="margin-top:6px">Ecstasy cover size${c.lossE && c.xp ? ` (✓ pays about what's at risk)${c.m > c.fit ? `: ${c.m}× pays more than you'd lose` : ""}` : ""}</p>
         ${H.seg("insFeeE", c.auto || c.m === c.fit ? "auto" : String(c.m), ECS_SIZES.map(k => [k === c.fit ? "auto" : String(k), k === c.fit ? `${k}× ✓` : `${k}×`]))}` : ""}
-        ${info("i-cover", `${risk ? risk + " " : ""}Avg = what you'd get back on average minus the fee, at the odds in Cover terms. Each plan's sizes scale: 2× costs and pays twice as much.`)}
         <details><summary>Cover terms and odds</summary><div class="fg">
           <label for="tah-in">Energy: pays per Xanax of fee<span class="h">weav3r Nov 30: 33</span></label><input id="tah-in" class="n" type="number" min="0" inputmode="numeric" data-f="insEn1" value="${H.esc(st.insEn1)}" placeholder="?">
           <label for="tah-i1">Ecstasy: pays per Xanax of fee<span class="h">weav3r Nov 30: 24</span></label><input id="tah-i1" class="n" type="number" min="0" inputmode="numeric" data-f="insE1" value="${H.esc(st.insE1)}" placeholder="?">
@@ -4723,7 +4719,7 @@
         items.push(`<b>${cap(d1(day(k ? cuts[k] : ss[0].from)))} to ${d1(day(end))}</b>: ${Object.entries(tot).map(([x, t]) => `${cap(x)} ${H.fmt(Math.round(t.e / 10) * 10)} energy (${t.d.toFixed(1)} dots)`).join(turns ? ", " : ", then ")}${turns ? ", taking turns" : ""}`);
       }
       return `<p class="msg">${gain}</p><details><summary>Next ${P.days} days, in order</summary><ol class="msg" style="margin:4px 0 0;padding-left:18px">${items.map(i => `<li>${i}</li>`).join("")}</ol>
-          <p class="msg">Same energy per stat, only the order changes. A waiting stat trains once it's ${P.lag}% behind.</p></details>`;
+</details>`;
     }
     function trainNextCard(p) {
       const a = advise(p); if (!a) return "";
@@ -4736,18 +4732,17 @@
       const row = r => `<tr><td><b>${cap(r.s)}</b>${x && r.s === x.s ? ` <span style="color:var(--ok)">next</span>` : ""}<br><span class="msg">${H.fmt(r.S)}</span></td><td class="${r.r < 0.95 ? "neg" : r.r > 1.02 ? "" : "pos"}">${pc(r.r)}</td><td>${r.now.d ? r.now.d.toFixed(1) : "—"}<br><span class="msg">${r.now.id ? nm(r.now.id) : ""}</span></td><td>${a.next ? (r.nx ? r.nx.toFixed(1) : "—") : "—"}</td></tr>`;
       const gymLine = !a.next ? `${nm(String(a.hi))}: the last standard gym.` :
           `Next gym: <b>${nm(a.next)}</b> (${H.money(Number(G[a.next] && G[a.next].cost) || 0)}) in <b>${H.fmt(Math.round(a.left / 10) * 10)}</b> energy${a.days != null ? `, ${a.days < 1 ? "under a day" : `~${Math.round(a.days * 10) / 10} days`}` : ""}${a.pct != null ? ` · ${Math.round(a.pct)}% done` : " · open the gym page for your progress"}.`;
-      const statsInfo = `Targets sit a little inside the specialist gyms' 25% rules. Energy to each gym is the Torn wiki's estimate${a.pct != null && (a.typed || a.prog) ? `; progress ${a.typed ? "typed in" : `from the gym page ${H.dur((Date.now() - a.prog.ts) / 1000)} ago`}` : ""}${a.days != null ? `; days at ${H.fmt(Math.round(a.perDay))} energy a day` : ""}${a.exp > 1 ? `; counts your +${Math.round((a.exp - 1) * 100)}% gym EXP` : ""}. Gym EXP comes from all energy, whatever you train.${a.checks.length ? ` Specialist gyms also need their standard gym: ${a.checks.map(c => `${H.esc(c.gym)} opens with ${c.atName}${a.hi >= c.at ? " (unlocked)" : ""}`).join(", ")}.` : ""}`;
       const chk = c => `<li>${c.val >= 1.25 ? "✓" : "✗"} <b>${H.esc(c.gym)}</b>: ${c.txt}. Now ${c.val.toFixed(2)}×${c.val >= 1.25 ? "" : `, +${H.fmt(Math.round(c.pts))} ${c.stat}${c.en ? ` (~${H.fmt(Math.round(c.en / 100) * 100)} energy)` : ""}`}.</li>`;
       return `<div class="card"><div class="r1"><b>Train next</b><span class="v">${x ? cap(x.s) : "—"}</span></div>
         <p class="msg" style="color:var(--ink)">${why}</p>
         ${P ? aheadHTML(P, nm) : ""}
         ${x ? `<button type="button" data-a="useStat" data-s="${x.s}">Plan a happy jump on ${cap(x.s)} ›</button>` : ""}
-        ${info("i-train", `Picks the stat furthest behind your build's target.${P ? ` Look-ahead plans your next ${P.days} days so each stat trains in the best gym it will have; the gain is against always training the stat furthest behind.` : ""}`)}</div>
+</div>
         <div class="card"><div class="r1"><b>Your stats</b><span class="v">${H.esc(a.b.name)}</span></div>
         <div style="overflow-x:auto"><table><thead><tr><th>Stat</th><th>Of target</th><th>Dots now</th><th>${a.next ? "Next gym" : "Next"}</th></tr></thead><tbody>${a.rows.map(row).join("")}</tbody></table></div>
         <p class="msg">${gymLine}</p>
         ${a.checks.length ? `<ul class="msg" style="margin:6px 0 0;padding-left:0;list-style:none">${a.checks.map(chk).join("")}</ul>` : ""}
-        ${info("i-stats", statsInfo)}</div>
+</div>
         <div class="card"><details data-k="gymset"><summary><b>Settings</b>: build, gym progress, look-ahead</summary><div class="fg">
           <label for="tah-gb">Build</label><select id="tah-gb" data-f="build"><option value="baldr"${st.build === "baldr" ? " selected" : ""}>Baldr's ratio</option><option value="hank"${st.build === "hank" ? " selected" : ""}>Hank's ratio</option><option value="balanced"${st.build === "balanced" ? " selected" : ""}>Balanced</option></select>
           <label for="tah-gm">Main stat</label><select id="tah-gm" data-f="main">${Object.keys(STATS).map(k => `<option value="${k}"${st.main === k ? " selected" : ""}>${cap(k)}</option>`).join("")}</select>
@@ -4759,7 +4754,7 @@
         </div></details></div>
         `;
     }
-    const countInput = (f, x) => `<input class="n" style="width:50px;padding:7px 5px;text-align:right" type="number" min="0" inputmode="numeric" data-f="${f}" data-id="${x.id}" value="${Number(st[f === "candyN" ? "candy" : "drinks"][x.id]) || ""}" placeholder="0" aria-label="${H.esc(x.name)} count">`;
+    const countInput = (f, x) => `<input class="n" style="width:50px;padding:7px 5px;text-align:left" type="number" min="0" inputmode="numeric" data-f="${f}" data-id="${x.id}" value="${Number(st[f === "candyN" ? "candy" : "drinks"][x.id]) || ""}" placeholder="0" aria-label="${H.esc(x.name)} count">`;
     // Best jump: for the Xanax and Ecstasy you choose, try every mix of Erotic DVDs, the cheapest candy (per happy) and the
     // cheapest energy drink (per energy) that fits your booster cooldown, and rank them by stat gain per $.
     // Booster items can be used while your booster cooldown is under its maximum, so the last one may go over it.
@@ -4816,7 +4811,7 @@
         <button type="button" class="pri" data-a="useBest">Use this mix above</button>
         <details><summary class="msg">Best mix for each number of eDVDs</summary><div style="overflow-x:auto"><table><thead><tr><th>Boosters</th><th>Gain</th><th>Cost</th><th>Per $1m</th></tr></thead><tbody>
           ${b.byE.map(r => row(r, r === top ? "best per $" : r === b.most ? "most gain" : "")).join("")}${b.byE.includes(b.most) ? "" : row(b.most, "most gain")}</tbody></table></div></details>
-        ${info("i-best", `Tries every number of eDVDs with the cheapest candy${b.candy ? ` (${H.esc(b.candy.name)})` : ""} and energy drink${b.drink ? ` (${H.esc(b.drink.name)})` : ""} that fit your booster cooldown, and ranks them by gain per $. Assumes your booster cooldown is empty when you start. Erotic DVD: +${H.fmt(b.eH)} happy, ${H.dur(b.eCd * 60)} cooldown${b.eKnown ? "" : " (assumed)"}.`)}`}</div>`;
+`}</div>`;
     }
     function render() {
       if (!me) return `<p class="msg">${busy ? "Loading your bars, cooldowns and stats…" : err ? H.esc(err) : "Tap Refresh."}</p>`;
@@ -4869,8 +4864,7 @@
 
         ${coverCard(p)}
         ${p.costs.length ? `<div class="card"><div class="r1"><b>Cost</b><span class="v">${H.money(p.cost)}</span></div><div class="chips">${p.costs.map(([n, c]) => `<span class="chip">${n} <b>${H.money(c)}</b></span>`).join("")}</div></div>` : ""}
-        <h3 class="sec">Steps</h3><ol class="msg" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;color:var(--ink)">${steps.map(s => `<li>${s}</li>`).join("")}</ol>
-        ${info("i-jump", "Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy: estimates. Candy and drink amounts come from Torn's item descriptions; prices are market value. Xanax or Ecstasy rules out the Sports Science Lab gym.")}`;
+        <h3 class="sec">Steps</h3><ol class="msg" style="margin:0;padding-left:20px;display:flex;flex-direction:column;gap:6px;color:var(--ink)">${steps.map(s => `<li>${s}</li>`).join("")}</ol>`;
     }
     // For the Island lease tool: the same jump on another property's base happy.
     HUB.share.jump = {
@@ -4885,7 +4879,7 @@
     return {
       id: "jump", name: "Gym", icon: "🏋️", desc: "Which stat to train next, and happy jump planning",
       open() {
-        H.panel({ id: "jump", title: "Gym <b>Training</b>", render, refresh: load,
+        H.panel({ id: "jump", title: "Gym <b>Training</b>", render, refresh: load, guide: "jump",
           onAction(act, el) {
             const top = () => { const body = document.querySelector(".tah .tah-body"); if (body) body.scrollTop = 0; };
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); if (el.dataset.f === "tab") top(); }
@@ -5034,8 +5028,7 @@
     }
     let loadingJump = false;
     function jumpCard(jReady, j0, cj, jDays, rows, jumpAt, daily, cur) {
-      if (!st.jumpOn) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" class="pri" data-a="jumpOn">Use my happy jump</button></div>
-        <p class="msg">See each island under your Happy jump settings: Ecstasy doubles everything, so 500 more base happy is 1,000 more on the jump.</p></div>`;
+      if (!st.jumpOn) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" class="pri" data-a="jumpOn">Use my happy jump</button></div></div>`;
       if (!H.share.jump) return `<div class="card"><b>Happy jump</b><p class="msg">Switch the Happy jump tool on in the menu first.</p></div>`;
       if (!jReady) return `<div class="card"><b>Happy jump</b><p class="msg">Loading your Happy jump settings…</p></div>`;
       if (!j0) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" data-a="jumpOn">Off</button></div><p class="msg">Open Happy jump and pick a gym first.</p></div>`;
@@ -5047,7 +5040,7 @@
         if (cj && !(j.gain > cj.gain)) return;
         if (!best || v < best.v) best = { r, j, v }; });
       return `<div class="card" style="border-color:var(--ac)"><div class="r1"><b>Happy jump</b><button type="button" data-a="jumpOn">Off</button></div>
-        <p class="msg">Each island's happy${sh ? ` plus your staff's ${H.fmt(sh)}` : ""} becomes the base, then your jump adds <b>${H.fmt(j0.boosts)}</b> happy${j0.ecstasy ? " and Ecstasy <b>doubles</b> it all" : ""}. ${H.fmt(j0.energy)} energy in ${H.esc(j0.gym || "your gym")} on ${H.esc(j0.stat)}.${j0.ecstasy ? " So 500 more base happy is 1,000 more on the jump." : " Ecstasy is off in Happy jump, so base happy isn't doubled."}</p>
+        <div class="chips"><span class="chip">Jump adds <b>+${H.fmt(j0.boosts)}</b> happy</span>${j0.ecstasy ? `<span class="chip">Ecstasy <b>×2</b></span>` : ""}<span class="chip"><b>${H.fmt(j0.energy)}</b> energy · ${H.esc(j0.stat)}</span></div>
         ${cj ? `<p class="msg">Your lease: <b>${H.fmt(cj.hap)}</b> jump happy → <b>+${H.fmt(cj.gain)}</b> ${H.esc(cj.stat)} a jump.</p>` : `<p class="msg">Fill in Your lease below to see the gain over it.</p>`}
         <div class="fg"><label for="tah-jd">Jump every (days)<span class="h">Spreads the lease's daily cost over each jump</span></label><input id="tah-jd" class="n" type="number" min="0.5" step="0.5" inputmode="decimal" data-f="jumpDays" value="${H.esc(st.jumpDays)}" placeholder="${jDays}"></div>
         ${best ? `<p class="msg" style="color:var(--ink)">Best value: the <b>${H.fmt(best.r.happy)}</b> happy island at <b>${H.money(daily(best.r))}</b>/day, ${cj ? `<b>+${H.fmt(best.j.gain - cj.gain)}</b> a jump over yours, ${best.v > 0 ? `<b>${H.money(best.v)}</b> per extra stat point` : "for less than your lease costs"}` : `<b>${H.money(best.v)}</b> per jump happy a day`}.</p>` : cj ? `<p class="msg">No island listed beats your jump gain.</p>` : ""}</div>`;
@@ -5057,26 +5050,27 @@
       const [sh, sc] = staffSum(), L = ladder();
       const sel = x => `<select id="tah-s-${x.k}" data-f="staff.${x.k}"><option value=""${st.staff[x.k] === "" || st.staff[x.k] == null ? " selected" : ""}>None</option>${x.lv.map((l, i) =>
         `<option value="${i}"${String(st.staff[x.k]) === String(i) ? " selected" : ""}>${l[0] ? l[0] + " · " : ""}+${l[1]} · ${H.money(l[2])}</option>`).join("")}</select>`;
-      return `<div class="card"><div class="r1"><b>Staff you can hire</b>${sh ? `<span class="v">+${H.fmt(sh)} happy</span>` : ""}</div>
-        <p class="msg">Tenants can hire staff on a leased island and pay for it daily.${sh || sc ? ` Your picks: <b>+${H.fmt(sh)}</b> happy for <b>${H.money(sc)}</b>/day, shown on each island below.` : " Pick some to see each island with them."}</p>
+      const tornStaff = data && data.mine && data.mine.staff && data.mine.staff.length ? data.mine.staff : null;
+      return `<div class="card"><div class="r1"><b>Your staff</b>${sh ? `<span class="v">+${H.fmt(sh)} · ${H.money(sc)}/day</span>` : ""}</div>
+        ${sh || sc ? "" : `<p class="msg">Pick your staff (butler, pilot…): they're added to every island.</p>`}${tornStaff ? `<p class="msg">Torn lists: ${H.esc(tornStaff.join(", "))}.</p>` : ""}
         <details${(staffOpen == null ? true : staffOpen) ? " open" : ""}><summary class="msg" data-a="staffEdit">Choose staff</summary>
         <div class="fg">${STAFF.map(x => `<label for="tah-s-${x.k}">${x.name}${x.note ? `<span class="h">${x.note}</span>` : ""}</label>${sel(x)}`).join("")}</div></details>
-        <details><summary class="msg">Cheapest happy first</summary><table><tr><th>Add</th><th>Happy</th><th>$/day</th><th>Per happy</th></tr>
-          ${L.map(z => `<tr><td>${z.x.name}${z.x.lv[z.j][0] ? " " + z.x.lv[z.j][0] : ""}</td><td>+${z.dh}<div class="msg">${H.fmt(z.hap)} total</div></td><td>+${H.money(z.dc)}<div class="msg">${H.money(z.cost)} total</div></td><td>${H.money(z.r)}</td></tr>`).join("")}</table>
-          <p class="msg">Each row is the cheapest next step per extra happy. Everything: +${H.fmt(L.length ? L[L.length - 1].hap : 0)} happy for ${H.money(L.length ? L[L.length - 1].cost : 0)}/day. From the Torn wiki; the Doctor and Pilot happy values are less certain.</p></details></div>`;
+        <details><summary class="msg">Cheapest happy first</summary><div style="overflow-x:auto"><table><thead><tr><th>Add</th><th>Happy</th><th>$/day</th><th>$/happy</th><th>Total</th><th>Total $</th></tr></thead><tbody>
+          ${L.map(z => `<tr><td>${z.x.name}${z.x.lv[z.j][0] ? " " + z.x.lv[z.j][0] : ""}</td><td>+${z.dh}</td><td>+${H.money(z.dc)}</td><td>${H.money(z.r)}</td><td>${H.fmt(z.hap)}</td><td>${H.money(z.cost)}</td></tr>`).join("")}</tbody></table></div>
+          <p class="msg">Everything: +${H.fmt(L.length ? L[L.length - 1].hap : 0)} happy for ${H.money(L.length ? L[L.length - 1].cost : 0)}/day.</p></details></div>`;
     }
     let curOpen = null; // Edit box open/closed, kept across redraws
     function curCard(cur) {
       const m = (data && data.mine) || {}, c = st.cur;
       const ph = (k, v, f) => v != null ? `placeholder="${H.esc(f ? f(v) : v)}"` : `placeholder="?"`;
-      const head = cur.ok ? `<div class="chips"><span class="chip"><b>${H.fmt(cur.happy)}</b> happy</span><span class="chip"><b>${H.money(cur.daily)}</b>/day</span>
-          <span class="chip"><b>${H.money(cur.daily / cur.happy)}</b> per happy/day</span>${cur.days ? `<span class="chip"><b>${H.fmt(cur.days)}</b> days left</span>` : ""}
-          <span class="chip" style="color:${cur.air ? "var(--ok)" : cur.air === false ? "var(--warn)" : "var(--mu)"}">${cur.air ? "✈ Airstrip" : cur.air === false ? "No airstrip" : "Airstrip ?"}</span></div>
-          ${cur.days ? `<p class="msg">You've already paid for ${H.fmt(cur.days)} more days; a new lease doesn't refund those.</p>` : ""}`
+      const [, sc] = staffSum(), all = cur.ok ? cur.daily + sc : null;
+      const head = cur.ok ? `<div class="chips"><span class="chip"><b>${H.fmt(cur.happy)}</b> happy</span><span class="chip"><b>${H.money(all)}</b>/day${sc ? " with staff" : ""}</span>
+          <span class="chip"><b>${H.money(all / cur.happy)}</b> per happy/day</span>${cur.days ? `<span class="chip"><b>${H.fmt(cur.days)}</b> days left</span>` : ""}
+          <span class="chip" title="Airstrip" style="color:${cur.air ? "var(--ok)" : cur.air === false ? "var(--bad)" : "var(--mu)"}">${cur.air ? "✈" : cur.air === false ? "No ✈" : "✈ ?"}</span></div>`
         : `<p class="msg">${m.err ? `Couldn't read your lease from Torn (${H.esc(m.err)}). ` : `Torn didn't give all of it. `}Type its happy and rent below to compare.</p>`;
-      return `<div class="card" style="border-color:var(--ac)"><div class="r1"><b>Your lease${cur.name ? ` · ${H.esc(cur.name)}` : ""}</b>${cur.ok ? `<span class="v">${H.money(cur.daily)}/day</span>` : ""}</div>${head}
-        <details${(curOpen == null ? !cur.ok : curOpen) ? " open" : ""}><summary class="msg" data-a="curEdit">Edit${cur.ok ? " (grey = read from Torn; type to change)" : ""}</summary>
-        <div class="fg"><label for="tah-ch">Happy${m.happyFrom === "bar" ? `<span class="h">From your happy bar's max</span>` : ""}</label><input id="tah-ch" class="n" type="number" min="0" inputmode="numeric" data-f="cur.happy" value="${H.esc(c.happy)}" ${ph("h", m.happy)}>
+      return `<div class="card" style="border-color:var(--ac)"><div class="r1"><b>Your lease${cur.name ? ` · ${H.esc(cur.name)}` : ""}</b>${cur.ok ? `<span class="v">${H.money(cur.daily + staffSum()[1])}/day</span>` : ""}</div>${head}
+        <details${(curOpen == null ? !cur.ok : curOpen) ? " open" : ""}><summary class="msg" data-a="curEdit">Edit</summary>
+        <div class="fg"><label for="tah-ch">Happy<span class="h">${m.happyFrom === "bar" ? "From your happy bar's max; " : ""}with your staff</span></label><input id="tah-ch" class="n" type="number" min="0" inputmode="numeric" data-f="cur.happy" value="${H.esc(c.happy)}" ${ph("h", m.happy)}>
           <label for="tah-cr">Rent per day</label><input id="tah-cr" class="n" type="number" min="0" inputmode="numeric" data-f="cur.rent" value="${H.esc(c.rent)}" ${ph("r", m.rent)}>
           <label for="tah-cu">Upkeep per day</label><input id="tah-cu" class="n" type="number" min="0" inputmode="numeric" data-f="cur.upkeep" value="${H.esc(c.upkeep)}" ${ph("u", m.upkeep)}>
           <label for="tah-cd">Days left</label><input id="tah-cd" class="n" type="number" min="0" inputmode="numeric" data-f="cur.days" value="${H.esc(c.days)}" ${ph("d", m.days)}>
@@ -5089,9 +5083,10 @@
       // Your happy jump on each island: same energy, candy, eDVDs and Ecstasy, with the island's happy (plus your staff) as the base.
       const J = st.jumpOn && H.share.jump, jReady = J && J.ready();
       if (J && !jReady && !loadingJump) { loadingJump = true; J.load().then(() => { loadingJump = false; H.rerender("isle"); }, () => { loadingJump = false; }); }
-      const [jsh] = staffSum(), jc = new Map();
-      const jumpAt = h => { if (!jReady) return null; if (!jc.has(h)) jc.set(h, J.at(h + jsh)); return jc.get(h); };
-      const cj = cur.ok ? jumpAt(cur.happy) : null, j0 = jumpAt(0);
+      const [jsh, jsc] = staffSum(), jc = new Map();
+      const jumpRaw = h => { if (!jReady) return null; if (!jc.has(h)) jc.set(h, J.at(h)); return jc.get(h); };
+      const jumpAt = h => jumpRaw(h + jsh); // a listed island with your staff on it
+      const cj = cur.ok ? jumpRaw(cur.happy) : null, j0 = jumpAt(0); // your lease's happy from Torn already has your staff
       const jDays = Number(st.jumpDays) > 0 ? Number(st.jumpDays) : j0 ? Math.max(1, Math.ceil(j0.xan * j0.cd / 24 * 2) / 2) : 1;
       const daily = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : (data.baseUpkeep || 0));
       let rows = data.list.filter(r => r.perDay != null && r.happy);
@@ -5101,21 +5096,20 @@
       if (Number(st.minDays) > 0) rows = rows.filter(r => r.days == null || r.days >= Number(st.minDays));
       if (Number(st.maxDay) > 0) rows = rows.filter(r => daily(r) <= Number(st.maxDay));
       const top = Math.max(0, ...rows.map(r => r.happy));
-      const per = r => daily(r) / r.happy;
+      const per = r => (daily(r) + jsc) / (r.happy + jsh); // with your staff on every island
       const jper = r => { const j = jumpAt(r.happy); return j && j.hap ? (daily(r) + staffSum()[1]) / j.hap : Infinity; };
       const sort = st.sort === "jump" && !jReady ? "per" : st.sort;
       rows.sort(sort === "day" ? (a, b) => daily(a) - daily(b) : sort === "per" ? (a, b) => per(a) - per(b) : sort === "jump" ? (a, b) => jper(a) - jper(b) : (a, b) => b.happy - a.happy || daily(a) - daily(b));
-      const unknownAir = rows.some(r => r.air == null);
-      const upNote = rows.some(r => r.upkeep == null);
       const market = `https://www.torn.com/properties.php?step=rentalmarket#/property=${data.pid}`;
       const card = r => {
         const d = daily(r);
         const other = r.mods.filter(m => !/airstrip/i.test(m));
         const [sh, sc] = staffSum();
-        const withStaff = sh || sc ? `<span class="chip">With your staff <b>${H.fmt(r.happy + sh)}</b> happy · <b>${H.money(d + sc)}</b>/day</span>` : "";
+        const withStaff = sh || sc ? `<span class="chip">Your staff <b>+${H.fmt(sh)}</b> · <b>${H.money(sc)}</b>/day</span>` : "";
         let vs = "";
         if (cur.ok) {
-          const dh = r.happy - cur.happy, dc = d - cur.daily;
+          // Same staff on both sides: the island gets yours added, your lease already has them (their cost cancels out).
+          const dh = r.happy + sh - cur.happy, dc = d - cur.daily;
           const sg = (n, f) => (n > 0 ? "+" : n < 0 ? "−" : "±") + f(Math.abs(n));
           const both = dh >= 0 && dc <= 0 && (dh > 0 || dc < 0);
           vs = `<p class="msg">vs yours: <b>${sg(dh, H.fmt)}</b> happy, <b>${sg(dc, H.money)}</b>/day${both ? ` <span class="chip" style="color:var(--ok)">better on both</span>`
@@ -5130,10 +5124,10 @@
             jl += `<p class="msg">Jump vs yours: <b>${dg >= 0 ? "+" : "−"}${H.fmt(Math.abs(dg))}</b> ${H.esc(j.stat)} a jump (${j.hap >= cj.hap ? "+" : "−"}${H.fmt(Math.abs(j.hap - cj.hap))} jump happy)${dg > 0 && dcost > 0 ? ` · <b>${H.money(dcost / dg)}</b> per extra stat point, jumping every ${jDays} day${jDays === 1 ? "" : "s"}` : dg >= 0 && dcost <= 0 ? ` <span class="chip" style="color:var(--ok)">more gain for less</span>` : ""}</p>`;
           }
         }
-        return `<div class="card"><div class="r1"><span class="nm">${H.fmt(r.happy)} happy${r.happy >= top * 0.99 ? ` <span class="chip" style="color:var(--ok)">top happy</span>` : ""}</span><span class="v">${H.money(d)}/day</span></div>
+        return `<div class="card"><div class="r1"><span class="nm">${H.fmt(r.happy + sh)} happy${r.happy >= top * 0.99 ? ` <span class="chip" style="color:var(--ok)">top happy</span>` : ""}</span><span class="v">${H.money(d + sc)}/day</span></div>
           <div class="chips"><span class="chip">Rent <b>${H.money(r.perDay)}</b>/day</span><span class="chip">Upkeep <b>${r.upkeep != null ? H.money(r.upkeep) : "~" + H.money(data.baseUpkeep || 0)}</b>/day</span>
-            <span class="chip"><b>${H.money(d / r.happy)}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
-            <span class="chip" style="color:${r.air ? "var(--ok)" : "var(--warn)"}">${r.air ? "✈ Airstrip" : "Airstrip ?"}</span>${withStaff}</div>
+            <span class="chip"><b>${H.money((d + sc) / (r.happy + sh))}</b> per happy/day</span>${r.days ? `<span class="chip"><b>${H.fmt(r.days)}</b> days · ${H.money(r.cost != null ? r.cost : r.perDay * r.days)}</span>` : ""}
+            <span class="chip" title="Airstrip" style="color:${r.air ? "var(--ok)" : r.air === false ? "var(--bad)" : "var(--warn)"}">${r.air ? "✈" : r.air === false ? "No ✈" : "✈ ?"}</span>${withStaff}</div>
           ${vs}${jl}
           ${other.length ? `<details><summary class="msg">${other.length} other upgrade${other.length === 1 ? "" : "s"}${r.staff.length ? ` · ${r.staff.length} staff` : ""}</summary><p class="msg">${H.esc(other.concat(r.staff).join(", "))}</p></details>` : ""}</div>`;
       };
@@ -5148,14 +5142,12 @@
         ${staffCard()}
         ${curCard(cur)}
         ${rows.length ? rows.slice(0, 40).map(card).join("") : `<p class="msg">No islands match. Try fewer filters.</p>`}
-        ${unknownAir ? `<p class="msg">"Airstrip ?" = Torn's data didn't list this island's upgrades; check it on the rental market.</p>` : ""}
-        <p class="msg">Cost per day is rent plus the island's upkeep, which the tenant pays, before staff${upNote ? ` (~ = the island's base upkeep; staff can add more)` : ""}. Find a lease on the rental market by its happy and price; nothing here leases for you.</p>
         <details><summary class="msg">Data check</summary><p class="msg">Response keys: ${H.esc(data.keys.join(", "))}</p><pre style="white-space:pre-wrap;font-size:11px;color:var(--mu)">${H.esc(JSON.stringify(data.sample, null, 1) || "no listings")}</pre></details>`;
     }
     return {
       id: "isle", name: "Island lease", icon: "🏝️", desc: "Private Islands for rent with an airstrip: cost per day and per happy",
       open() {
-        H.panel({ id: "isle", title: "Island <b>Lease</b>", render, refresh: load,
+        H.panel({ id: "isle", title: "Island <b>Lease</b>", render, refresh: load, guide: "isle",
           onAction(act, el) {
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); }
             if (act === "curEdit") curOpen = !el.closest("details").open;
@@ -5171,6 +5163,317 @@
         if (!data || Date.now() - data.ts > 15 * 60e3) load();
       },
       status() { return data ? `${data.list.filter(r => r.air).length} with an airstrip listed · checked ${H.dur((Date.now() - data.ts) / 1000)} ago` : "Private Islands for rent with an airstrip"; },
+    };
+  })());
+
+  // =====================================================================
+  // Bazaar helper: your bazaar against the market, a price fill and typo guard on Torn's bazaar pages,
+  // bazaar sales (from your events) with profit against the abroad price, and what has sold out.
+  // Prices: Torn's Item Market (API) and other players' bazaars from weav3r.dev (item ID only, no key).
+  // Nothing here saves a price or buys: Fill only types the price into Torn's box.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB;
+    const DEF = { base: "low", warn: 80, wv: true, watch: true };
+    const st = Object.assign({}, DEF, H.LS.get("tah_baz", {}));
+    const save = () => H.LS.set("tah_baz", st);
+    const MANAGE = "https://www.torn.com/bazaar.php#/manage";
+    const PLACE = { mex: "Mexico", cay: "Cayman", can: "Canada", haw: "Hawaii", uni: "UK", arg: "Argentina", swi: "Switzerland", jap: "Japan", chi: "China", uae: "UAE", sou: "S. Africa" };
+    let data = H.LS.get("tah_baz_data", null);   // { ts, me, items: [{ id, name, qty, price, mv }] }
+    let sales = H.LS.get("tah_baz_sales", []);    // [{ k, t, id, name, qty, total, buyer }]
+    let out = H.LS.get("tah_baz_out", {});        // sold out: { id: { name, t } }
+    let px = H.LS.get("tah_baz_px", {});          // lowest prices: { id: { ts, im, wv } }
+    let err = "", salesErr = "", busy = false, pxBusy = false, mvMap = null, pageRows = null;
+    const TTL = 10 * 60e3;
+    const num = v => Number(String(v == null ? "" : v).replace(/[^\d.]/g, "")) || 0;
+    const secs = v => { if (typeof v === "string" && !/^\d+$/.test(v)) return (Date.parse(v) || 0) / 1000; const n = Number(v) || 0; return n > 1e12 ? n / 1000 : n; };
+    const strip = v => String(v || "").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&#0?39;|&apos;/g, "'").replace(/\s+/g, " ").trim();
+    const share = () => { H.share.baz = data ? { ts: data.ts, price: Object.fromEntries(data.items.map(i => [i.id, i.price])), out } : { out }; };
+    share();
+    const itemsMap = async () => mvMap || (mvMap = await H.itemList());
+    const mvOf = id => { const i = data && data.items.find(x => x.id === id); return (i && i.mv) || (mvMap && mvMap[id] ? Number(mvMap[id][2]) || 0 : 0); };
+    const nameOf = id => { const i = data && data.items.find(x => x.id === id); return (i && i.name) || (mvMap && mvMap[id] ? mvMap[id][0] : "Item " + id); };
+    const lowOf = id => { const c = px[id] || {}, l = Math.min(c.im || Infinity, c.wv || Infinity); return isFinite(l) ? l : null; };
+    const under = (price, mv) => price > 0 && mv > 0 && price < mv * (Number(st.warn) || 80) / 100;
+    function suggest(id, mv) {
+      const low = lowOf(id);
+      if (st.base === "mv" || !low) return mv ? Math.round(mv) : null;
+      return Math.max(1, low - 1);
+    }
+    // The cheapest abroad price for each item, from the travel planner's stock data.
+    function costMap() {
+      const y = H.LS.get("ttp_yata", null), m = {};
+      Object.entries((y && y.stocks) || {}).forEach(([code, c]) => ((c && c.stocks) || []).forEach(x => { const cost = Number(x.cost) || 0; if (cost && (!m[x.id] || cost < m[x.id].cost)) m[x.id] = { cost, code }; }));
+      return m;
+    }
+
+    // ---------- Torn API: your bazaar and your events ----------
+    function bazOf(d) {
+      const raw = d && d.bazaar, arr = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+      return arr.map(x => ({ id: Number(x.ID != null ? x.ID : x.id), name: x.name || "", qty: Number(x.quantity) || 0, price: Number(x.price) || 0, mv: Number(x.market_price) || 0 })).filter(x => x.id);
+    }
+    // "Chedburn bought 2 x Lollipop from your bazaar for $500." or "You sold 3x Can of Goose Juice on your bazaar to jer at $299,243 each for a total of $897,729"
+    function saleOf(text) {
+      let m = text.match(/^(.*?) bought ([\d,]+) ?x (.+?) from your bazaar for \$([\d,]+)/i);
+      if (m) return { buyer: m[1], qty: num(m[2]), name: m[3], total: num(m[4]) };
+      m = text.match(/You sold ([\d,]+) ?x (.+?) on your bazaar to (.+?) at \$([\d,]+) each for a total of \$([\d,]+)/i);
+      if (m) return { buyer: m[3], qty: num(m[1]), name: m[2], total: num(m[5]) };
+      return null;
+    }
+    function eventsOf(d) {
+      const e = d && d.events, arr = Array.isArray(e) ? e : e && typeof e === "object" ? Object.entries(e).map(([id, v]) => Object.assign({ id }, v)) : [];
+      return arr.map(x => ({ id: String(x.id != null ? x.id : ""), t: secs(x.timestamp), text: strip(x.event) }));
+    }
+    async function loadSales() {
+      let d;
+      try { d = await H.api("v2/user/events?limit=100", "low"); } catch (e) { d = await H.api("user/?selections=events", "low"); }
+      const map = await itemsMap().catch(() => ({})), have = new Set(sales.map(x => x.k));
+      eventsOf(d).forEach(ev => {
+        const x = saleOf(ev.text); if (!x) return;
+        const k = ev.id || ev.t + ":" + ev.text; if (have.has(k)) return;
+        const it = H.byName(map, x.name);
+        sales.push(Object.assign(x, { k, t: ev.t, id: it ? it.id : null })); have.add(k);
+      });
+      const cut = Date.now() / 1000 - 30 * 86400;
+      sales = sales.filter(x => x.t >= cut).sort((a, b) => b.t - a.t).slice(0, 500);
+      H.LS.set("tah_baz_sales", sales); salesErr = "";
+    }
+    async function load(force) {
+      if (busy) return; busy = true; err = ""; H.rerender("baz");
+      try {
+        const d = await H.api("user/?selections=basic,bazaar", force ? "normal" : "low");
+        const items = bazOf(d), now = Date.now(), ids = new Set(items.map(i => i.id));
+        // Sold out: listed last time and gone now (kept 14 days, dropped once it's listed again).
+        if (data) data.items.forEach(i => { if (!ids.has(i.id) && !out[i.id]) out[i.id] = { name: i.name, t: now }; });
+        data = { ts: now, me: Number(d.player_id) || null, items };
+        try { await loadSales(); } catch (e) { salesErr = e.message; }
+        sales.forEach(x => { if (x.id && !ids.has(x.id) && !out[x.id] && Date.now() / 1000 - x.t < 7 * 86400) out[x.id] = { name: x.name, t: x.t * 1000 }; });
+        ids.forEach(id => delete out[id]);
+        Object.keys(out).forEach(k => { if (now - out[k].t > 14 * 864e5) delete out[k]; });
+        H.LS.set("tah_baz_data", data); H.LS.set("tah_baz_out", out); share();
+        guard();
+      } catch (e) { err = e.message; }
+      busy = false; H.rerender("baz");
+    }
+
+    // ---------- Lowest prices: Item Market (Torn API) and other bazaars (weav3r.dev) ----------
+    async function priceOf(id) {
+      const r = { ts: Date.now(), im: null, wv: null, il: [], wl: [] };
+      try {
+        const d = await H.api("v2/market/" + id + "/itemmarket?limit=5", "low");
+        r.il = ((d.itemmarket && d.itemmarket.listings) || d.listings || []).map(l => ({ p: Number(l.price) || 0, q: Number(l.amount != null ? l.amount : l.quantity) || 0 }))
+          .filter(l => l.p > 0).sort((a, b) => a.p - b.p).slice(0, 5);
+        if (r.il.length) r.im = r.il[0].p;
+      } catch (e) {}
+      if (st.wv) {
+        try {
+          const w = await H.crossGet("https://weav3r.dev/api/marketplace/" + id), fresh = Date.now() / 1000 - 3600;
+          const all = (w && Array.isArray(w.listings) ? w.listings : [])
+            .map(l => ({ p: Number(l.price) || 0, q: Number(l.quantity) || 0, t: l.last_checked ? secs(l.last_checked) : 0,
+              u: Number(l.player_id != null ? l.player_id : l.user_id) || 0, n: String(l.player_name || l.username || l.name || "") }))
+            .filter(l => l.p > 0 && !(data && data.me && l.u === data.me)).sort((a, b) => a.p - b.p);
+          r.wl = all.slice(0, 5);
+          const ls = all.filter(l => !l.t || l.t > fresh); // the lowest only counts listings seen in the last hour
+          if (ls.length) r.wv = ls[0].p;
+        } catch (e) {}
+      }
+      px[id] = r;
+      const keep = Date.now() - 24 * 36e5; Object.keys(px).forEach(k => { if (px[k].ts < keep) delete px[k]; });
+      H.LS.set("tah_baz_px", px);
+      return r;
+    }
+    // One item at a time, a moment apart: weav3r.dev is shared by every player at about 100 calls a minute.
+    async function priceAll(ids, force) {
+      if (pxBusy) return; pxBusy = true;
+      try {
+        for (const id of [...new Set(ids)].slice(0, 40)) {
+          const c = px[id]; if (!force && c && Date.now() - c.ts < TTL) continue;
+          await priceOf(id); H.rerender("baz"); decorate(); await H.sleep(700);
+        }
+      } finally { pxBusy = false; }
+      H.rerender("baz");
+    }
+
+    // ---------- Warnings ----------
+    // A listed item priced under the warning level, on any Torn page (once per set of prices until it changes).
+    function guard() {
+      if (!data) return;
+      if (onBazaar() && route() === "manage") return H.banner("baz-low", null); // the page's own warning covers it there
+      const bad = data.items.filter(i => under(i.price, i.mv));
+      const sig = bad.map(i => i.id + ":" + i.price).join(",");
+      if (!bad.length || H.LS.get("tah_baz_ok", "") === sig) return H.banner("baz-low", null);
+      const b = bad[0];
+      H.banner("baz-low", `<span class="t"><b>⚠ Bazaar: ${H.esc(b.name)} at ${H.money(b.price)}</b><small>${Math.round(b.price / b.mv * 100)}% of its market value (${H.money(b.mv)})${bad.length > 1 ? ` · ${bad.length - 1} more under ${st.warn}%` : ""}</small></span><a href="${MANAGE}">Fix</a>`,
+        { kind: "war", sound: true, onDismiss: () => H.LS.set("tah_baz_ok", sig) });
+    }
+
+    // ---------- Torn's bazaar pages (Add items, Manage) ----------
+    const route = () => (location.hash.replace(/^#\/?/, "").split(/[/?]/)[0] || "").toLowerCase();
+    const onBazaar = () => location.pathname === "/bazaar.php";
+    const vis = r => r.inputs.find(i => i.type !== "hidden") || r.inputs[0];
+    // Every row with an item picture and a price box (the class names change with Torn's updates, so match loosely).
+    function rowsOnPage() {
+      const root = document.querySelector("#bazaarRoot, .bazaar-main-wrap") || document.body, rows = [];
+      root.querySelectorAll('img[src*="/images/items/"]').forEach(img => {
+        const m = String(img.getAttribute("src") || "").match(/\/images\/items\/(\d+)\//); if (!m) return;
+        const row = img.closest('li, div[class*="item___"]'); if (!row || rows.some(r => r.row === row)) return;
+        const wrap = row.querySelector('div[class*="price"]'); if (!wrap) return;
+        const inputs = [...wrap.querySelectorAll("input")].filter(i => i.type !== "checkbox" && !i.closest(".tah-bz"));
+        if (inputs.length) rows.push({ row, id: Number(m[1]), wrap, inputs });
+      });
+      return rows;
+    }
+    function paint(r) {
+      let tag = r.wrap.querySelector(".tah-bz");
+      if (!tag) { tag = document.createElement("div"); tag.className = "tah-bz"; r.wrap.appendChild(tag); }
+      const mv = mvOf(r.id), cur = num(vis(r).value), low = lowOf(r.id), sg = suggest(r.id, mv), c = px[r.id];
+      const bad = under(cur, mv);
+      const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}<span>${low ? `Low ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : ""}</span>`
+        + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}${!c ? `<button type="button" data-tahlow="${r.id}">Low?</button>` : ""}`;
+      if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
+      const box = vis(r), want = bad ? "2px solid #ff7b6b" : "";
+      if (box.style.outline !== want) box.style.outline = want;
+    }
+    let lastPage = "";
+    function pageGuard(rs) {
+      const bad = rs.map(r => ({ r, cur: num(vis(r).value), mv: mvOf(r.id) })).filter(x => under(x.cur, x.mv));
+      const b = bad[0];
+      const html = b ? `<span class="t"><b>⚠ ${H.esc(nameOf(b.r.id))} at ${H.money(b.cur)}</b><small>${Math.round(b.cur / b.mv * 100)}% of its market value (${H.money(b.mv)})${bad.length > 1 ? ` · ${bad.length - 1} more under ${st.warn}%` : ""}. Check before you save.</small></span>` : "";
+      if (html === lastPage) return; lastPage = html;
+      H.banner("baz-page", html || null, { kind: "war" });
+    }
+    function decorate() {
+      if (!onBazaar()) return;
+      const rs = rowsOnPage(); pageRows = rs.length;
+      rs.forEach(r => { if (r.row.dataset.tahbz !== String(r.id)) r.row.dataset.tahbz = r.id; paint(r); });
+      pageGuard(rs);
+      // Your listed items (Manage) get their lowest prices looked up; on Add, tap "Low?" for the ones you want.
+      // (your bazaar is read first, so your own listing on weav3r.dev isn't taken for the lowest)
+      if (route() === "manage" && rs.length && !pxBusy && !busy) {
+        const need = rs.map(r => r.id).filter(id => !px[id] || Date.now() - px[id].ts > TTL);
+        if (need.length) (data ? Promise.resolve() : load(false)).then(() => priceAll(need));
+      }
+    }
+    const setVal = (inp, v) => {
+      try { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(inp, String(v)); } catch (e) { inp.value = String(v); }
+      ["input", "change", "keyup"].forEach(t => inp.dispatchEvent(new Event(t, { bubbles: true })));
+    };
+    function pageHelper() {
+      const run = () => { clearTimeout(run.t); run.t = setTimeout(decorate, 300); };
+      new MutationObserver(run).observe(document.body, { childList: true, subtree: true });
+      window.addEventListener("hashchange", run);
+      // Typing a price re-checks that row straight away.
+      document.addEventListener("input", e => { const row = e.target && e.target.closest && e.target.closest("[data-tahbz]"); if (row && !e.target.closest(".tah-bz")) run(); }, true);
+      // Only our own buttons under a price box; every other click on the page is left alone.
+      document.addEventListener("click", e => {
+        const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlow]"); if (!b) return;
+        e.preventDefault(); e.stopPropagation();
+        const row = b.closest("[data-tahbz]"), r = row && rowsOnPage().find(x => x.row === row); if (!r) return;
+        if (b.dataset.tahlow) { b.disabled = true; b.textContent = "…"; priceOf(r.id).then(() => paint(r), () => paint(r)); return; }
+        const v = Number(b.dataset.tahfill);
+        (route() === "add" ? r.inputs : [vis(r)]).forEach(inp => setVal(inp, v));
+        run();
+      }, true);
+      run();
+      itemsMap().then(run, () => {});
+    }
+
+    // ---------- Panel ----------
+    let openId = null, openBusy = false;
+    const ago = t => { if (!t) return "—"; const m = Math.max(0, (Date.now() / 1000 - t) / 60); return m < 60 ? Math.round(m) + "m" : m < 1440 ? Math.round(m / 60) + "h" : Math.round(m / 1440) + "d"; };
+    function listings(id) {
+      const c = px[id];
+      if (!c || !c.wl) return `<p class="msg">${openBusy ? "Looking up listings…" : "No listings read yet."}</p>`;
+      const seller = l => l.u ? `<a href="https://www.torn.com/bazaar.php?userId=${l.u}">${H.esc(l.n || "#" + l.u)}</a>` : H.esc(l.n || "—");
+      const wv = c.wl.length ? `<table><thead><tr><th>Price</th><th>Qty</th><th>Seller</th><th>Seen</th></tr></thead><tbody>${c.wl.map(l => `<tr${l.t && l.t < Date.now() / 1000 - 3600 ? ' style="opacity:.5"' : ""}><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td><td>${seller(l)}</td><td>${ago(l.t)}</td></tr>`).join("")}</tbody></table>`
+        : `<p class="msg">${st.wv ? "None seen." : "weav3r.dev is off in Settings."}</p>`;
+      const im = c.il && c.il.length ? `<table><thead><tr><th>Price</th><th>Qty</th></tr></thead><tbody>${c.il.map(l => `<tr><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td></tr>`).join("")}</tbody></table>` : `<p class="msg">None listed.</p>`;
+      return `<div class="bzl"><b>Bazaars</b> <span class="msg">(weav3r.dev)</span>${wv}<b>Item Market</b>${im}<p class="msg">Read ${ago(c.ts / 1000)} ago.</p></div>`;
+    }
+    const when = t => { const d = new Date(t * 1000), now = new Date(); return d.toDateString() === now.toDateString() ? H.clock(t) : d.toLocaleDateString([], { month: "short", day: "numeric" }); };
+    function render() {
+      const cm = costMap(), now = Date.now() / 1000;
+      const head = !data ? `<div class="card"><p class="msg${err ? " err" : ""}">${err ? H.esc(err) : busy ? "Reading your bazaar…" : "Tap Refresh to read your bazaar."}</p></div>` : "";
+      let mine = "";
+      if (data) {
+        const its = data.items, total = its.reduce((t, i) => t + i.price * i.qty, 0), bad = its.filter(i => under(i.price, i.mv)).length;
+        const high = its.filter(i => { const l = lowOf(i.id); return l && i.price > l * 1.05; }).length;
+        const tr = i => {
+          const low = lowOf(i.id), sg = suggest(i.id, i.mv), b = under(i.price, i.mv), hi = low && i.price > low * 1.05;
+          const op = openId === i.id;
+          return `<tr data-a="bzx" data-id="${i.id}" class="bzr"><td>${op ? "▾" : "▸"} ${H.esc(i.name)}</td><td>${H.fmt(i.qty)}</td><td class="${b ? "neg" : hi ? "warn" : ""}">${b ? "⚠ " : ""}${H.money(i.price)}</td><td>${low ? H.money(low) : px[i.id] ? "—" : "…"}</td><td>${sg ? "$" + H.fmt(sg) : "—"}</td></tr>` // Set = the exact price Fill types in
+            + (op ? `<tr class="bzx"><td colspan="5">${listings(i.id)}</td></tr>` : "");
+        };
+        mine = `<div class="card"><div class="r1"><b>Your bazaar</b><span class="v">${H.money(total)}</span></div>
+          ${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
+          ${its.length ? `<div class="chips"><span class="chip"><b>${its.length}</b> listed</span>${bad ? `<span class="chip" style="color:var(--bad)"><b>${bad}</b> under ${st.warn}% of market</span>` : ""}${high ? `<span class="chip" style="color:var(--warn)"><b>${high}</b> above the lowest</span>` : ""}<span class="chip">checked ${H.dur((Date.now() - data.ts) / 1000)} ago</span></div>
+          <div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Qty</th><th>Yours</th><th>Lowest</th><th>Set</th></tr></thead><tbody>${its.map(tr).join("")}</tbody></table></div>`
+          : `<p class="msg">Nothing listed in your bazaar.</p>`}
+          <div class="acts"><a class="go" href="${MANAGE}">Manage bazaar ›</a>${pxBusy ? `<span class="msg">Looking up prices…</span>` : ""}</div></div>`;
+      }
+      // Sales
+      const prof = x => x.id && cm[x.id] ? x.total - x.qty * cm[x.id].cost : null;
+      const inT = (x, h) => now - x.t < h * 3600;
+      const sum = (arr, f) => arr.reduce((t, x) => t + (f(x) || 0), 0);
+      const day = sales.filter(x => inT(x, 24)), wk = sales.filter(x => inT(x, 168));
+      const salesCard = `<div class="card"><div class="r1"><b>Sales</b><span class="v">${H.money(sum(wk, x => x.total))} <span class="msg">7 days</span></span></div>
+        ${salesErr ? `<p class="msg err">Sales: ${H.esc(salesErr)}</p>` : ""}
+        ${sales.length ? `<div class="chips"><span class="chip">Today <b>${H.money(sum(day, x => x.total))}</b></span><span class="chip">Profit, 7 days <b>${H.money(sum(wk, prof))}</b></span></div>
+        <div style="overflow-x:auto"><table><thead><tr><th>When</th><th>Item</th><th>Qty</th><th>Each</th><th>Profit</th></tr></thead><tbody>
+        ${sales.slice(0, 25).map(x => { const p = prof(x); return `<tr><td>${when(x.t)}</td><td>${H.esc(x.name)}</td><td>${H.fmt(x.qty)}</td><td>${H.money(x.total / Math.max(1, x.qty))}</td><td class="${p == null ? "" : p >= 0 ? "pos" : "neg"}">${p == null ? "—" : H.money(p)}</td></tr>`; }).join("")}</tbody></table></div>`
+        : `<p class="msg">${data ? "No bazaar sales in your recent events yet." : "Read when your bazaar is."}</p>`}</div>`;
+      // Restock
+      const outs = Object.entries(out).sort((a, b) => b[1].t - a[1].t);
+      const restock = outs.length ? `<div class="card"><div class="r1"><b>Sold out</b><span class="v">${outs.length}</span></div>
+        <div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Since</th><th>Abroad</th></tr></thead><tbody>
+        ${outs.map(([id, o]) => { const c = cm[id]; return `<tr><td>${H.esc(o.name)}</td><td>${when(o.t / 1000)}</td><td>${c ? `${PLACE[c.code] || c.code} ${H.money(c.cost)}` : "—"}</td></tr>`; }).join("")}</tbody></table></div></div>` : "";
+      const set = `<div class="card"><details data-k="bazset"><summary><b>Settings</b></summary>
+        <div class="fg" style="margin-top:8px"><label>Set price to</label><span></span></div>${H.seg("base", st.base, [["low", "Lowest − $1"], ["mv", "Market value"]])}
+        <div class="fg" style="margin-top:8px">
+          <label for="tah-bw">Warn under (% of market)<span class="h">Red box and a banner</span></label><input id="tah-bw" class="n" type="number" min="1" max="100" inputmode="numeric" data-f="warn" value="${H.esc(st.warn)}">
+          <label for="tah-bv">Other bazaars (weav3r.dev)<span class="h">Sends item IDs only, no key</span></label><input id="tah-bv" type="checkbox" data-f="wv"${st.wv ? " checked" : ""}>
+          <label for="tah-bc">Check every 10 minutes<span class="h">Warns on any page if a listed item is underpriced, keeps sales up to date</span></label><input id="tah-bc" type="checkbox" data-f="watch"${st.watch ? " checked" : ""}>
+        </div>${onBazaar() && pageRows != null ? `<p class="msg" style="margin-top:6px">This page: ${pageRows} price box${pageRows === 1 ? "" : "es"} found.</p>` : ""}</details></div>`;
+      return head + mine + salesCard + restock + set;
+    }
+
+    return {
+      id: "baz", name: "Bazaar", icon: "🏪", desc: "Your bazaar against the market, price fill and typo guard, sales and what's sold out",
+      init() {
+        if (onBazaar()) pageHelper();
+        const tick = () => {
+          if (!st.watch || document.visibilityState === "hidden" || busy) return;
+          const d0 = H.LS.get("tah_baz_data", null); // another tab may have checked
+          if (d0 && Date.now() - d0.ts < 10 * 60e3) { data = d0; out = H.LS.get("tah_baz_out", out); sales = H.LS.get("tah_baz_sales", sales); share(); return; }
+          load(false);
+        };
+        setTimeout(() => { guard(); tick(); }, 6000);
+        setInterval(tick, 60e3);
+      },
+      open() {
+        H.panel({ id: "baz", title: "Bazaar <b>Helper</b>", render, guide: "baz",
+          refresh: () => load(true).then(() => data && priceAll(data.items.map(i => i.id), true)),
+          onAction(act, el) {
+            if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("baz"); decorate(); }
+            if (act === "bzx") {
+              const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("baz");
+              const c = px[id];
+              if (openId && (!c || !c.wl || Date.now() - c.ts > TTL) && !openBusy) { openBusy = true; H.rerender("baz"); priceOf(id).finally(() => { openBusy = false; H.rerender("baz"); }); }
+            }
+          },
+          onChange(f, el) {
+            st[f] = el.type === "checkbox" ? el.checked : Math.max(1, Math.min(100, Number(el.value) || DEF.warn));
+            save(); H.rerender("baz"); guard(); decorate();
+          } });
+        itemsMap().then(() => H.rerender("baz"), () => {});
+        if (!data || Date.now() - data.ts > 5 * 60e3) load(true).then(() => data && priceAll(data.items.map(i => i.id)));
+        else priceAll(data.items.map(i => i.id));
+      },
+      status() {
+        if (!data) return "Your bazaar against the market, sales and restock";
+        const day = sales.filter(x => Date.now() / 1000 - x.t < 86400).reduce((t, x) => t + x.total, 0), bad = data.items.filter(i => under(i.price, i.mv)).length;
+        return `${data.items.length} listed${bad ? ` · ⚠ ${bad} underpriced` : ""} · ${H.money(day)} sold today`;
+      },
     };
   })());
 
@@ -5197,6 +5500,9 @@
   .tah-bn .t{flex:1;min-width:0;color:#eceae6!important} .tah-bn .t small{display:block;color:#a7adb4!important;font-weight:500}
   .tah-bn a{white-space:nowrap;background:#e2b04a!important;color:#141516!important;border-radius:999px;padding:5px 11px;text-decoration:none!important;font-weight:700;font-size:12px}
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
+  .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%}
+  .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
+  .tah-bz button[data-tahlow]{background:#32373c!important;color:#eceae6!important}
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
 
   .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
@@ -5239,13 +5545,21 @@
   .tah a.lnk{color:var(--bl)!important;font-size:12.5px}
   .tah table{width:100%;border-collapse:collapse}
   .tah table td,.tah table th{padding:6px 4px!important;border:0!important;border-bottom:1px solid var(--ln)!important;background:transparent!important;color:var(--ink)!important;
-    font:12.5px/1.35 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:right;vertical-align:top!important;height:auto!important}
+    font:12.5px/1.35 ${FONT}!important;font-variant-numeric:tabular-nums!important;text-align:left;vertical-align:top!important;height:auto!important}
+  .tah table th:nth-child(even),.tah table td:nth-child(even){background:rgba(255,255,255,.045)!important}
   .tah table th{font-size:10.5px!important;font-weight:700!important;color:var(--mu)!important;text-transform:uppercase;letter-spacing:.05em}
   .tah table td:first-child,.tah table th:first-child{text-align:left}
-  .tah table td.pos{color:var(--ok)!important} .tah table td.neg{color:var(--bad)!important} .tah table td .msg{font-size:11.5px;color:var(--mu)!important}
+  .tah table td.pos{color:var(--ok)!important} .tah table td.neg{color:var(--bad)!important} .tah table td.warn{color:var(--warn)!important}
+  .tah tr.bzr{cursor:pointer} .tah tr.bzx>td{background:rgba(0,0,0,.18)!important;white-space:normal!important;padding:8px 6px!important}
+  .tah .bzl>b{display:inline-block;margin:2px 0 4px;font-size:12px} .tah .bzl table{margin-bottom:8px} .tah .bzl a{color:#e2b04a!important;text-decoration:none!important} .tah table td .msg{font-size:11.5px;color:var(--mu)!important}
   .tah details summary{cursor:pointer;color:var(--mu);font-size:13px}
   .tah table.bt td,.tah table.bt th{padding:6px 3px!important} .tah table.bt td{vertical-align:middle!important} .tah table.bt td:first-child{min-width:96px}
-  .tah details.nfo{margin-top:8px} .tah details.nfo summary{font-size:12px} .tah details.nfo .msg{margin-top:4px;font-size:12px}
+  .tah details.gd{border-top:1px solid var(--ln);padding-top:9px} .tah details.gd>summary{font-size:14px;font-weight:700;color:var(--ink)}
+  .tah details.gd>.msg{margin:8px 0 2px} .tah details.gd>details.gs{margin-left:10px}
+  .tah details.gs{margin-top:8px} .tah details.gs>summary{font-size:13.5px;font-weight:600;color:var(--ac)}
+  .tah .gb{display:flex;flex-direction:column;gap:8px;margin:8px 0 4px} .tah .gb .msg{color:var(--ink);line-height:1.5}
+  .tah table.gl td{white-space:normal!important;font-size:12.5px!important} .tah table.gl td:first-child{width:34%;font-weight:600!important;color:var(--ac)!important}
+  .tah .tah-hd .gi,.tmt .hd .gi,.ttp .hd .gi{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;font-size:17px;color:var(--mu)}
   .tah .pips{display:flex;gap:4px} .tah .pips i{flex:1;height:6px;border-radius:3px;background:var(--sf2)} .tah .pips i.on{background:var(--ok)} .tah .pips i.goal{box-shadow:inset 0 0 0 1px var(--ac)}
   .tah button.tool{display:flex;align-items:center;gap:12px;width:100%;text-align:left;padding:12px 14px;border-radius:12px;background:var(--sf);border:1px solid var(--ln);min-width:0}
   .tah .tool .ic{font-size:24px;line-height:1;flex:none;width:30px;text-align:center}
@@ -5304,10 +5618,218 @@
   setInterval(updateHubBtn, 3000);
 
   const TOS = [["Data Storage", "No / Only locally (this browser)"], ["Data Sharing", "Nobody"],
-    ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, gym planning)"],
+    ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, gym planning, bazaar pricing)"],
     ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (some tools work with Public)"]];
   const tosHTML = () => `<details class="tos"><summary>API key terms (ToS)</summary><table><tbody>${TOS.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>
     <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
+
+  // ---------- Guide: how each tool works and what its numbers mean, in one place ----------
+  // Menu → Settings → 📖 Guide (a drop-down per tool), or ⓘ in a tool's header for just that tool.
+  const gP = t => `<p class="msg">${t}</p>`;
+  const gT = rows => `<table class="gl"><tbody>${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>`;
+  const GUIDE = [
+    { id: "start", icon: "👋", name: "Getting started",
+      intro: "Tap the round button on the right edge of any Torn page to open this menu. Each row is a tool: the grey line under its name is its live status, and a red number means something needs you.",
+      s: [
+        ["Your API key", gP("Torn PDA hands the tools its own key. In a browser, paste a 16-character key from Torn → Settings → API Keys. A <b>Limited</b> key unlocks every tool; <b>Public</b> works for some parts.")
+          + gP("The key is kept only in this browser and only sent to api.torn.com. YATA, Prombot, weav3r.dev and GitHub never see it.")],
+        ["What the tools never do", gP("No tool clicks, buys, attacks, travels, leases or lists anything for you. The shop and bazaar helpers only type a number into Torn's box; you press Torn's button.")],
+        ["Reading the numbers", gT([["$900k", "$900,000. Money is rounded to keep it short; amounts under $10k are exact"], ["$1.1m", "$1,100,000"], ["Times", "Your phone's time, unless a tool says TCT (Torn time)"], ["—", "Not known, or doesn't apply"]])],
+        ["API calls", gP("All tools share one queue and stay under 75 calls a minute. Torn allows 100 a minute per player, shared with Torn PDA. Settings → API use shows the last minute.")],
+        ["Settings", gT([["Tools", "Switch a tool off. It stops completely after the page reloads"], ["Pop-ups", "⚡ Nerve full reminder: a banner when your nerve bar is full, checked at most every 5 minutes. Never in hospital, jail, flying or abroad"], ["ⓘ", "In a tool's header: opens that tool's part of this guide"]])],
+      ] },
+    { id: "merits", icon: "🏅", name: "Merit tracker",
+      intro: "Finds the honors and medals you can still earn for merits, plans your nerve around them, tracks crime skills and suggests what to spend merits on. It also shows up on Torn's Awards page.",
+      s: [
+        ["Awards tab", gP("The tiles count the honors and medals you have, awards still to earn, ones at 75%+ and your goals; tap one to list them. The list next to Filters picks which awards show. Filters sorts them (ease, progress, least nerve, recent progress, most holders, name), hides event and legacy awards, and copies the list as CSV.")
+          + gP("Tap an award for how to get it. ☆ makes it a goal: goals are listed first.")],
+        ["Numbers on an award", gT([
+          ["Big number", "Ease score, 0–100: 60% your progress plus 40% how common the award is. With no progress known it's 75% of the commonness score. Money awards lose 10 points; event awards score 0. Change the mix in ⚙"],
+          ["% have", "Share of players who hold it"],
+          ["120 / 500", "Your count from your personal stats against the requirement. If it reads the wrong stat, open the award and pick the right one under Wrong stat?"],
+          ["▲ 12", "Progress since your first refresh today, or over the last few days"],
+          ["⚡ 1.2k nerve", "Nerve still needed at your success rate (min = if every attempt succeeds), and the days of natural regen that is"],
+          ["HAVE", "Earned, with the date"],
+        ])],
+        ["Tags", gT([["Passive", "Comes with time. Just keep playing"], ["Grind", "Repeat an action until you hit the number"], ["Money", "Mostly spending, buying or holding money"], ["Event", "Only during a yearly event or competition, or no longer available"], ["Legacy", "Old Crimes 1.0 award. Crimes 2.0 doesn't count toward it"]])],
+        ["Nerve plan tab", gP("The big number is the days to earn every merit that nerve can buy, at your Nerve / day. Under it: merits by week 1, month 1 and so on.")
+          + gT([
+            ["Your nerve use", "Nerve a day all time, lately, and natural regen (1 every 5 minutes, 288 a day). Use plans with that number. Busts count as 5 nerve each"],
+            ["Where the nerve goes", "Each crime's share of the plan. Off leaves a crime out; awards only that crime counts toward drop out too"],
+            ["?", "Under 20 attempts at that crime: assumes every attempt succeeds and guesses its nerve cost, so expect more nerve"],
+            ["The path", "Steps in order, grouped by week and month: the day you get there, attempts, nerve and running total. Go opens the crime"],
+          ])
+          + gP("Each step picks the crime that earns merits for the least nerve. One attempt counts toward its offense category, Total offenses and its own skill, so overlapping awards come together. Nerve cost and success rate are your own once you've done 20+ attempts since an earlier refresh. Skill honors use your measured skill gain, which slows as skill rises, so those steps are rough.")],
+        ["Crime skills tab", gP("Each crime's skill out of 100 from your personal stats, with attempts, success rate, nerve per attempt (the wiki's cheapest option until you've done 5) and skill gained per attempt. The honor line estimates attempts, nerve and days to skill 100: rough and usually low, since gains slow down. The last line says which missing medals the crime feeds; Go opens it. Numbers refresh every 6 hours or on Refresh.")],
+        ["Merits tab", gP("Unspent merits come from Torn. When Torn doesn't give them, it's an estimate (awards held + merits bought − merits used): type the real number from Torn's Merits page and it stays corrected.")
+          + gT([
+            ["Focus", "Balanced, Fight, Crimes or Money: what each upgrade is worth to you. Balanced and Crimes put Nerve Bar first; Fight favours the four battle stat upgrades. Crime Experience only helps Crimes 1.0, so it's never suggested"],
+            ["Main weapon", "Auto = the type you've landed the most finishing hits with"],
+            ["Suggested buys", "Keeps buying the level with the most value per merit (level n costs n), so cheap early levels come first"],
+            ["Pips", "Levels bought, out of 10"],
+          ])],
+        ["Settings (⚙)", gT([
+          ["Nerve / day", "What the plan spends each day. Raise it if you use refills"],
+          ["Estimate", "My success rate, or All succeed (the minimum)"],
+          ["Crimes to plan with", "Same as Off in Where the nerve goes"],
+          ["Awards list", "Progress weight, the score with no progress known, the money penalty, and the player count behind % have"],
+          ["Copy debug data", "Award wording and your stat names, to fix progress matching. No API key in it"],
+        ])],
+      ] },
+    { id: "travel", icon: "✈️", name: "Travel planner",
+      intro: "Finds the most profitable trips abroad, plans your day of flying, and learns when each foreign shop restocks. Abroad stock comes from YATA and Prombot, shared by other players' scripts; flight times from torntravel.com.",
+      s: [
+        ["Top line", gT([["In Torn, ✈ 32m to 🇲🇽", "Where you are, from Torn"], ["stock 4m", "Age of the abroad stock. A country only updates when a player who shares stock is there, so Refresh can't make it newer. Countries not seen for 20+ minutes are named; the planner allows for older stock"], ["Agency", "Opens Torn's travel agency"]])],
+        ["Destinations", gP("The flag buttons pick countries on every tab; the time under each is the one-way flight. From ALL, tapping a country shows only it; tap more to add them, ALL to reset.")],
+        ["Overview tab", gP("One row per country, best first. Tap a row for its shop.")
+          + gT([
+            ["$/hr", "Profit per hour of the round trip, comparable across countries"],
+            ["$ a trip", "A full load's profit after market tax (and the ticket on a standard flight). With exports on: export + import"],
+            ["costs", "Cash to bring"],
+            ["Expect", "Profit counting the chance the main item is sold out when you land (Safe ranking)"],
+            ["Tags", "Likely there, May sell out, Likely gone (at landing); Learning = not enough stock history yet; Wait ~Xm = wait at the shop for a restock; Low stock"],
+          ])],
+        ["A country's shop", gP("Stock outlook says whether the main item should still be there. 🔔 Alert when back on a sold-out item rings when fresh stock shows up (and sends a phone notification in Torn PDA).")
+          + gT([
+            ["Blue name", "In your plan. Tap a name for the Item Market"],
+            ["2× $1.2m → +$300k", "Load, cash to bring and profit; then profit each"],
+            ["Stock", "In stock now; out = sold out"],
+            ["Restock", "Next expected restock (~ = irregular). Tap it for the stock chart: the last 36 hours, and how often it's in stock by hour"],
+            ["Buy", "The abroad price"],
+            ["Market", "Item Market: average of the 5 cheapest listings"],
+            ["City", "What a shop back in Torn pays (no fee); — = no shop buys it. Bright = the better place to sell"],
+            ["/hr", "That load's profit per hour"],
+            ["hide", "Leaves the item out (unhide in ⚙)"],
+          ])
+          + gP("<b>Export</b> (Count exports on): buy on the Item Market, sell to this country's shop on the way out. Only listings cheaper than the shop pays count, so Market is your real average cost. Unchecked = a guess until you tap Refresh market prices, and isn't counted; neither is an export only one cheap listing pays for. Checked listings count for 5 minutes.")],
+        ["Timing tab", gP("When to leave to land just after a restock, for the best two items per country: Leave now, Leave 3:40, In stock, You're here or Can't time yet. Land after restock sets how many minutes after it you land; below 0 lands early and waits. Alert me when it's time puts a banner on any Torn page (Departure alert lead in ⚙ sets how early) and adds the trip to the Plan. Times are estimates from your stock history.")],
+        ["Plan tab", gP("Your trips from From until Fly until, back to back: the total, profit per hour of flying, time in the air and the most cash a trip needs.")
+          + gT([
+            ["Each trip", "Leave → home, what to buy, profit (expected, with Safe ranking), $/hr and cost. Tap it for every item there"],
+            ["Heads up", "The main item may be gone when you land, and the backup to buy instead"],
+            ["Safer option", "A trip more likely to have stock: Switch plans the day around it, Undo goes back"],
+            ["Alert set", "Timed to a Timing alert's restock; the rest of the day fits around it"],
+            ["Left out", "Better items skipped because they're unlikely to be there"],
+          ])
+          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock.")],
+        ["In the foreign shop", gP("The shop helper outlines the planned item (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
+        ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
+        ["Settings (⚙)", gT([
+          ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
+          ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it"],
+          ["Max cash per trip", "Blank = your cash on hand"],
+          ["Market tax %", "Taken off Item Market sell prices"],
+          ["Wait abroad", "How long a trip may wait at the shop for a restock, only for items your log predicts well. 0 = never"],
+          ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there"],
+          ["Safe ranking", "Rank trips by expected profit, counting the chance the main item is gone. Off = assume everything is in stock"],
+          ["Count exports", "Add the best export to each trip"],
+          ["Sell through my bazaar", "Value an import at your bazaar price (no market fee) when it's listed there"],
+          ["Count shop sales", "Value an item at a Torn shop's price when that beats the market after tax"],
+          ["Nikeh shop unlocked", "Off = value Nikeh items at market. Set from your education until you change it"],
+          ["Only buy what's in stock", "Off = assume a full load is always there"],
+          ["Timing follows plan hours", "Off = Timing also suggests take-offs outside your flying hours"],
+          ["Item types, Hidden items", "Leave whole types or single items out"],
+        ])],
+      ] },
+    { id: "jump", icon: "🏋️", name: "Gym",
+      intro: "Train says which stat to train next for your build. Happy jump plans a jump (stack energy, raise happy, train it all at once) and prices it.",
+      s: [
+        ["Train tab", gP("Train next is the stat furthest behind your build's target. With Look ahead on, it plans the next days so each stat trains in the best gym it will have: a stat whose gym gets better soon waits for it, unless it falls too far behind (Most behind target). The gain shown is against always training the stat furthest behind; each stat gets the same energy, only the order changes.")
+          + gT([
+            ["Of target", "Your stat against where your build wants it. Red = under 95%, green = on target"],
+            ["Dots now", "That stat's gym gains in the best gym you have"],
+            ["Next gym", "Its dots there. Under the table: energy and days until it opens (Torn wiki estimate; gym EXP comes from all energy, whatever you train)"],
+            ["✓ / ✗", "Specialist gym rules: a stat (or pair) 25% above others. ✗ shows how much more it needs; they also need their standard gym unlocked"],
+          ])],
+        ["Builds", gT([["Baldr's ratio", "Main 100, its partner 78, the other two 70"], ["Hank's ratio", "Main 100, the other pair 78 each, the partner 22"], ["Balanced", "All four equal; no specialist gyms"]])
+          + gP("Targets sit a little inside the specialist gyms' 25% rules, so a day's training never breaks them.")],
+        ["Happy jump tab", gP("The top number is the jump's stat gain, against the same energy at your base happy, and the cost per extra point.")
+          + gT([
+            ["Best jump", "For the Xanax and Ecstasy you pick, tries every number of Erotic DVDs with the cheapest candy and energy drink that fit your booster cooldown, ranked by gain per $1m. Use this mix fills it in below. Assumes your booster cooldown starts empty"],
+            ["Now", "Energy, the stat, drug and booster cooldowns and gym perks, from Torn"],
+            ["Energy", "Full bar or current, +250 per Xanax, drinks and other energy (capped at 1,000)"],
+            ["Happy", "Base (your property's max) + candy + Erotic DVDs (+2,500 each) + other, ×2 with Ecstasy taken last"],
+            ["$/happy, $/energy, Cd", "Price per point and booster cooldown of each candy and drink"],
+            ["Cost", "Market value of everything used"],
+            ["Steps", "What to take and when, with the OD insurance messages if you picked a cover"],
+          ])
+          + gP("Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy: estimates. Candy and drink amounts come from Torn's item text. Xanax or Ecstasy rules out the Sports Science Lab gym.")],
+        ["OD insurance", gP("Prices weav3r's overdose cover for the jump you set up. A Xanax OD ends the jump and wastes the Xanax taken so far. An Ecstasy OD empties your energy and happy, so it wastes the whole jump.")
+          + gT([
+            ["OD chance", "Chance of any overdose in this jump"],
+            ["Xanax OD loses", "What an OD on the 1st, 2nd… Xanax wastes"],
+            ["Average OD loss", "Each overdose's loss times its chance, added up"],
+            ["Fee, Pays, Avg", "What a cover costs, what it pays, and what you get back on average minus the fee, at your odds"],
+            ["Ecstasy cover size", "✓ = the size that pays about what's at risk"],
+          ])
+          + gP("Covers pay in Xanax and every size scales: 2× costs and pays twice as much. The odds are community estimates (2–3% a Xanax, 4–6% Ecstasy), cut by the faction Overdosing upgrade and halved in a 7* Nightclub; change them under Cover terms and odds.")],
+        ["Settings", gT([["Build, Main stat", "What Train next aims for"], ["Highest gym unlocked", "Default: your active gym"], ["Progress to next gym", "Read from Torn's gym page when you open it; type to override"], ["Xanax a day", "For days to the next gym"], ["Look ahead", "Days to plan the order for. 0 = off"], ["Most behind target", "A waiting stat trains anyway past this"]])],
+      ] },
+    { id: "isle", icon: "🏝️", name: "Island lease",
+      intro: "Lists Private Islands for rent from Torn's rental market and compares them with your lease: cost per day, per happy, and on your happy jump. You lease on Torn yourself.",
+      s: [
+        ["An island's card", gT([
+          ["4,525 happy", "The island's happy plus your staff"],
+          ["$/day", "Rent + upkeep (the tenant pays it) + your staff. ~ = the island's base upkeep when Torn doesn't list it"],
+          ["per happy/day", "Daily cost for each point of happy"],
+          ["12 days · $2.8m", "Lease length and its total rent"],
+          ["✈", "Has an airstrip. No ✈ = doesn't; ✈ ? = Torn's data didn't list its upgrades, so check it on the rental market"],
+          ["vs yours", "Happy and $/day against your lease: better or worse on both, or what each extra happy costs a day"],
+          ["Jump", "With Use my happy jump on: jump happy and stat gain on that island; vs yours = the extra gain and $ per extra stat point"],
+        ])],
+        ["Your staff", gP("Staff (butler, maid, guard, doctor, pilot) belong to you, not the island, so the staff you pick are added to every island to compare like for like. Your lease's happy from Torn already includes them; their daily cost is added. Upgrades like the airstrip or a pool come with each island and are in its listed happy.")
+          + gP("Cheapest happy first lists staff steps by cost per extra happy, with running totals. From the Torn wiki; the Doctor and Pilot happy values are less certain. A pilot is needed to fly from an airstrip.")],
+        ["Your lease", gP("Read from Torn. Under Edit, grey numbers are Torn's; type to change them. Days left are already paid for: a new lease doesn't refund them.")],
+        ["Happy jump", gP("Each island's happy becomes your jump's base; your Gym jump adds its candy, Erotic DVDs and other happy, and Ecstasy doubles it all, so 500 more base happy is 1,000 more on the jump. Jump every (days) spreads the lease's daily cost over each jump. Best value = the cheapest island per extra stat point over yours.")],
+        ["Sort and filters", gT([["Sort", "Most happy, $ per day, $ per happy, or $ per jump happy"], ["Airstrip only", "Hides islands known to have none"], ["Lease at least", "Days"], ["Most per day", "Rent + upkeep"]])],
+      ] },
+    { id: "baz", icon: "🏪", name: "Bazaar",
+      intro: "Checks your bazaar against the market, guards your prices on Torn's bazaar pages, and logs your sales and what has sold out.",
+      s: [
+        ["Your bazaar", gT([
+          ["Yours", "Your price. Red ⚠ = under the warn % of market value (a typo?). Amber = 5%+ above the lowest listing, so it may not sell"],
+          ["Lowest", "The cheapest Item Market listing (Torn's data can be up to an hour old) or another player's bazaar seen by weav3r.dev in the last hour"],
+          ["Set", "The exact price Fill types in: lowest − $1, or market value (Settings)"],
+          ["▸ item", "Tap for its 5 cheapest bazaar and Item Market listings, with sellers. Faded = not seen in the last hour, so not used for Lowest"],
+        ])],
+        ["On Torn's bazaar pages", gP("On Manage and Add, each price box gets a Fill button with the Set price and turns red when a price is under the warn %. Fill only types the price; you press Torn's button. A banner warns if a listed item is underpriced.")],
+        ["Sales", gP("Read from your last 100 events (Torn's log has no entry for bazaar sales) and kept here for 30 days. Profit = sale price minus the cheapest abroad price the travel planner knows; — = not sold abroad.")],
+        ["Sold out", gP("Items that sold out of your bazaar, since when, and where they're cheapest abroad. The travel planner shows them too, and with Sell through my bazaar on it values imports at your bazaar price.")],
+        ["Settings and key", gT([["Set price to", "Lowest − $1, or market value"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
+          + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
+      ] },
+    { id: "radar", icon: "🎯", name: "War Radar",
+      intro: "A separate script for wars. On the war page, faction pages and profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
+      s: [
+        ["Mode", gT([["Wars only", "Asleep until your faction has a war or one is coming: one check every 30 minutes. It wakes by itself and sleeps again after the war"], ["Always", "On all the time"], ["Off", "No calls at all"]])
+          + gP("Switch it on the 🎯 row in this menu, or in the radar's ⚙.")],
+        ["Status column", gT([["4:32", "In hospital, live countdown (red in the last minute)"], ["🇲🇽 18:02", "Flying to Mexico, lands in 18:02"], ["↩ 1h12", "Flying home, lands in 1h12"], ["🇯🇵", "In Japan"], ["J 3:10", "In jail"], ["ready", "Out and attackable"], ["~ or ?", "Landing time estimated from their last action, or not known"]])
+          + gP("Landing times are estimates: the radar has to see them take off, then adds the flight time (airstrip time if they live on a Private Island). Profiles also show may leave early and revivable.")],
+        ["Top bar", gP("Counts each side: ready, in hospital, away, jail and online, plus the war score and when it last checked.")],
+        ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
+          + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")],
+        ["Hours", gP("Enemy activity by hour, your time, logged every 10 minutes while there's a war. Each check also shows when every enemy last did anything, so hours you're away fill in too. Grey bars = little data yet. Each member: brighter = more often active; off = their usual offline hours.")
+          + gP("Always-on log (optional): a GitHub job checks the enemy every 10 minutes around the clock with its own Public Only key, and the radar adds those hours.")],
+        ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
+      ] },
+  ];
+  const guideBody = g => (g.intro ? gP(g.intro) : "") + g.s.map(([h, t], i) => `<details class="gs" data-k="gs-${g.id}-${i}"><summary>${h}</summary><div class="gb">${t}</div></details>`).join("");
+  const guideList = () => GUIDE.filter(g => g.id !== "radar" || document.documentElement.dataset.twr);
+  const guideCard = () => `<div class="card"><b>📖 Guide</b>${guideList().map(g => `<details class="gd" data-k="gd-${g.id}"><summary>${g.icon} ${esc(g.name)}</summary>${guideBody(g)}</details>`).join("")}</div>`;
+  // One tool's guide over whatever is open; Back returns to it.
+  function openGuide(id) {
+    const g = GUIDE.find(x => x.id === id); if (!g) return;
+    const old = document.getElementById("tah-guide"); if (old) old.remove();
+    const el = document.createElement("div"); el.id = "tah-guide"; el.className = "tah";
+    el.innerHTML = `<div class="tah-hd"><h2>${g.icon} ${esc(g.name)} <b>guide</b></h2><button type="button" data-a="gback">‹ Back</button></div><div class="tah-body">${guideBody(g)}</div>`;
+    el.addEventListener("click", e => {
+      if (!e.target.closest('[data-a="gback"]')) return;
+      el.remove();
+      if (!document.querySelector(".tah, .tmt.overlay, .ttp")) document.documentElement.style.overflow = "";
+    });
+    document.body.appendChild(el); document.documentElement.style.overflow = "hidden";
+  }
+  HUB.openGuide = openGuide;
 
   let showSettings = false;
   // War Radar is its own script; it keeps its settings in localStorage. This row shows whether your faction is at
@@ -5322,7 +5844,7 @@
     const warTxt = live ? `${kind} vs ${esc(w.enemy.name || "faction " + w.enemy.id)}${w.start > t ? ` starts in ${hm(w.start - t)}` : ""}` : "";
     const msg = md === "off" ? "Off: no checks at all"
       : md === "always" ? (warTxt ? warTxt + " · on" : "On all the time")
-      : live ? warTxt + " · on" : "Asleep: no war right now. Checks every 30 min and wakes up when one starts";
+      : live ? warTxt + " · on" : "Asleep: no war right now";
     return `<div class="tool radar"><span class="ic">🎯</span><span class="tx"><b>War Radar</b><small>${msg}</small>
       <span class="seg" role="radiogroup" aria-label="War Radar">${[["war", "Wars only"], ["always", "Always"], ["off", "Off"]].map(([k, l]) => `<button type="button" data-a="twr" data-v="${k}" class="${md === k ? "on" : ""}" role="radio" aria-checked="${md === k}">${l}</button>`).join("")}</span></span></div>`;
   }
@@ -5338,14 +5860,13 @@
         <p class="msg">Create one under Settings → API Keys in Torn. A Limited key unlocks every tool. Stored in this browser only, sent only to api.torn.com.</p>${tosHTML()}</div>`}
       <div class="list">${mods.map(row).join("")}${radarRow()}</div>
       <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
-      ${showSettings ? `<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div>
-        <p class="msg">A tool you switch off stops completely after the page reloads.</p></div>
-      ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">Banner at the top when your nerve bar is full. Never shown in hospital, jail, flying or abroad</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
-      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute from these tools. Torn allows 100 a minute per player, shared with Torn PDA; these tools stay under 75.</p>
+      ${showSettings ? `${guideCard()}<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div></div>
+      ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">A banner when your nerve bar is full</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
+      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.53.0";
+  const GM_VERSION = "1.56.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
