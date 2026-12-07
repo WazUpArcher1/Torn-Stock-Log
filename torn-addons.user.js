@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.60.1
+// @version      1.60.3
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3653,7 +3653,7 @@
           const want = it.name.trim().toLowerCase();
           if (!vis(el)) {
             const c = [...document.querySelectorAll("button, span, div, p, a, td, h4, h5, strong, b, label")]
-              .filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:) \d+$/, "").trim().toLowerCase() === want && !e.closest(".ttp, #ttp-shopbar, .ttp-badge"));
+              .filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:|After restock:) \d+$/, "").trim().toLowerCase() === want && !e.closest(".ttp, #ttp-shopbar, .ttp-badge"));
             el = c.find(vis) || el || c[0];
           }
           if (!el) return null;
@@ -3710,17 +3710,22 @@
         function shopPlan() {
           const w = where(); if (w.state !== "abroad" || !yata || !items) return null;
           const s = setup();
-          const before = loadout(w.code, s), wanted = before.picks.length ? before.picks.slice().sort((a, b) => b.n * b.it.unit - a.n * a.it.unit)[0].it : null;
-          const shelf = syncPageStock(w.code);
-          const l = withRisk(loadout(w.code, s), s, 0); // you're there: judged on the stock as it is now
-          // #65 Backup on landing: the item the plan came for isn't on the shelf, so the best load from what is there takes over.
-          const gone = wanted && shelf && shelf.has(wanted.id) && shelf.get(wanted.id) < 1 ? wanted : null;
+          // The Plan tab's own "Buy here" step for this country, so the shop and the planner always agree.
+          const here = () => { try { const x = plan(s).steps.find(y => y.first === "abroad" && y.code === w.code); if (x) return x.l; } catch (e) {} return withRisk(loadout(w.code, s), s, 0); };
+          const top = l => l.picks.length ? l.picks.slice().sort((a, b) => b.n * b.it.unit - a.n * a.it.unit)[0].it : null;
+          const before = here(), wanted = top(before);
+          const shelf = syncPageStock(w.code);            // the shelf is the truest stock: plan again with it
+          const l = shelf ? here() : before;
+          // #65 The item the plan came for isn't on the shelf, so the best load from what is there takes over.
+          const gone = wanted && shelf && shelf.has(wanted.id) && shelf.get(wanted.id) < 1 && !l.picks.some(p => p.it.id === wanted.id) ? wanted : null;
           if (!l.picks.length) return { code: w.code, main: [], backup: [], l, gone };
           const cap = capLeft(), take = slotter(cap);
           const main = [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).map(p => ({ it: p.it, n: take(p) })).filter(p => p.n > 0);
-          const b = l.risk && l.risk.backup, take2 = slotter(cap);
-          const backup = b ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
-          return { code: w.code, main, backup, l, cap: capTotal(cap), capKey: JSON.stringify(cap), gone, shelf: !!shelf };
+          // Waiting here for a restock (the Plan's "Wait ~Xm"): the backup is the best load from what's on the shelf now.
+          const wt = l.wait > 0 && l.risk ? { it: (l.risk.wait && l.risk.wait.it) || (l.risk.top && l.risk.top.it), wait: l.wait } : null;
+          const b = wt && wt.it ? withRisk(loadout(w.code, s, null, new Set([wt.it.id])), s, 0) : l.risk && l.risk.backup, take2 = slotter(cap);
+          const backup = b && b.picks ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
+          return { code: w.code, main, backup, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), capKey: JSON.stringify(cap), gone, shelf: !!shelf };
         }
         function annotate() {
           const p = shopUI.plan; if (!p) return;
@@ -3728,7 +3733,7 @@
           const mark = (list, cls, label, fill) => list.map(x => {
             const f = findRow(x.it, names); if (!f) return Object.assign(x, { found: false });
             f.row.classList.add(cls);
-            if (!f.row.querySelector(".ttp-badge")) f.nameEl.insertAdjacentHTML("beforeend", `<span class="ttp-badge${cls === "ttp-hl2" ? " b2" : ""}">${label} ${x.n}</span>`);
+            if (!f.row.querySelector(".ttp-badge")) f.nameEl.insertAdjacentHTML("beforeend", `<span class="ttp-badge${cls === "ttp-hl2" ? " b2" : ""}">${fill && p.wt && p.wt.it.id === x.it.id ? "After restock:" : label} ${x.n}</span>`);
             // Fill once per amount: after you buy some, the smaller amount still to buy is filled in next time.
             if (fill && cfg.autoFill && f.input && shopUI.filled.get(x.it.id) !== x.n && document.activeElement !== f.input && (!f.input.value || f.input.value === "0")) {
               fillInput(f.input, x.n); shopUI.filled.set(x.it.id, x.n);
@@ -3756,7 +3761,7 @@
           const wIt = p.gone || p.main.map(x => x.it).find(it => qtyNow(p.code, it.id) === 0) || null, wOn = wIt && watching(p.code, wIt.id);
           const wB = wIt ? `<button type="button" data-b="watch" data-id="${wIt.id}"${wOn ? ' class="pri"' : ""}>${wOn ? "🔔 Alert on ✓" : "🔔 Alert when back"}</button>` : "";
           shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
-            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">Backup if sold out: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>
+            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>
               ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
               <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
         }
@@ -3780,7 +3785,7 @@
           const chain = el => { const out = []; for (let i = 0; el && el !== document.body && i < 9; i++, el = el.parentElement) out.push(el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (el.className && typeof el.className === "string" ? "." + el.className.trim().split(/\s+/).slice(0, 3).join(".") : "")); return out.join(" < "); };
           const cut = (el, n) => el ? el.outerHTML.replace(/\s+/g, " ").slice(0, n) : null;
           const hits = names.map(n => {
-            const els = [...document.querySelectorAll("body *")].filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:) \d+$/, "").trim().toLowerCase() === n.toLowerCase() && !e.closest(".ttp, #ttp-shopbar"));
+            const els = [...document.querySelectorAll("body *")].filter(e => e.childElementCount <= 2 && (e.textContent || "").replace(/(Plan: buy|Backup:|After restock:) \d+$/, "").trim().toLowerCase() === n.toLowerCase() && !e.closest(".ttp, #ttp-shopbar"));
             const planned = p.main.concat(p.backup).some(x => x.it.name === n);
             return { name: n, matches: els.length, seen: els.slice(0, 3).map(el => { const row = el.closest("li, tr, [role='row']") || el.parentElement;
               return { visible: vis(el), chain: chain(el), row: planned ? cut(row, 1800) : undefined, next: planned ? cut(row && row.nextElementSibling, 900) : undefined }; }) };
@@ -3802,10 +3807,18 @@
           if (!cfg.shopHelper || !getKey()) return;
           const ds = document.body.dataset || {}, last = LS.get("ttp_where", null);
           if (ds.traveling === "true") return;                                        // in the air: no shop
-          const maybeAbroad = ds.abroad === "true" || /sid=travel/.test(location.href) ||
-            (ds.abroad == null && /index\.php|^\/?$/.test(location.pathname) && last && Date.now() - last.t < 12 * 36e5 &&
+          // Only on the shop page: the travel page, or Torn's home page when it shows the shop (not every page abroad).
+          const travelPage = /sid=travel/.test(location.href), homePage = /^\/(index\.php)?$/.test(location.pathname);
+          if (!travelPage && !homePage) return;
+          const maybeAbroad = ds.abroad === "true" || travelPage ||
+            (ds.abroad == null && last && Date.now() - last.t < 12 * 36e5 &&
               (last.state === "abroad" || (last.state === "outbound" && Date.now() / 1000 >= last.landAt)));
-          if (!maybeAbroad) return;                                                   // only abroad / on the travel page
+          if (!maybeAbroad) return;                                                   // only abroad
+          if (!travelPage) {                                                          // the home page: only if the shop is on it
+            const shopOn = () => document.querySelector("#travel-root, form[id^='item-'][id$='-form']");
+            for (let i = 0; i < 16 && !shopOn(); i++) await new Promise(r => setTimeout(r, 500));
+            if (!shopOn()) return;
+          }
           try { await Promise.all([loadMe(), loadYata(false), loadItems(false)]); } catch (e) { return; }
           shopUI.plan = shopPlan();
           if (!shopUI.plan) return;
@@ -5827,7 +5840,7 @@
             ["Left out", "Better items skipped because they're unlikely to be there"],
           ])
           + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock.")],
-        ["In the foreign shop", gP("The shop helper outlines the planned item (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
+        ["In the foreign shop", gP("Only on the shop page. The shop helper follows the Plan tab's Buy here step: it outlines the planned items (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. It reads the stock off the shelf first. When the plan waits for a restock, the box says how long and the item reads After restock: N. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
         ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
         ["Settings (⚙)", gT([
           ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
@@ -5986,7 +5999,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.60.1";
+  const GM_VERSION = "1.60.3";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
