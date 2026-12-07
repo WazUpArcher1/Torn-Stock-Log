@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.56.2
+// @version      1.57.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5174,7 +5174,7 @@
   // =====================================================================
   HUB.add((function () {
     const H = HUB;
-    const DEF = { base: "low", warn: 80, wv: true, watch: true };
+    const DEF = { base: "low", warn: 80, wv: true, watch: true, cut: 1 };
     const st = Object.assign({}, DEF, H.LS.get("tah_baz", {}));
     const save = () => H.LS.set("tah_baz", st);
     const MANAGE = "https://www.torn.com/bazaar.php#/manage";
@@ -5199,10 +5199,12 @@
     const nameOf = id => { const i = data && data.items.find(x => x.id === id); return (i && i.name) || (mvMap && mvMap[id] ? mvMap[id][0] : "Item " + id); };
     const lowOf = id => { const c = px[id] || {}, l = Math.min(c.im || Infinity, c.wv || Infinity); return isFinite(l) ? l : null; };
     const under = (price, mv) => price > 0 && mv > 0 && price < mv * (Number(st.warn) || 80) / 100;
+    const cutAmt = () => { const n = Number(st.cut); return st.cut === "" || st.cut == null || !isFinite(n) || n < 0 ? 1 : Math.round(n); };
+    const under1 = p => Math.max(1, p - cutAmt());
     function suggest(id, mv) {
       const low = lowOf(id);
       if (st.base === "mv" || !low) return mv ? Math.round(mv) : null;
-      return Math.max(1, low - 1);
+      return under1(low);
     }
     // The cheapest abroad price for each item, from the travel planner's stock data.
     function costMap() {
@@ -5377,7 +5379,10 @@
         const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlist]"); if (!b) return;
         e.preventDefault(); e.stopPropagation();
         const row = b.closest("[data-tahbz]"), r = row && rowsOnPage().find(x => x.row === row); if (!r) return;
-        if (b.dataset.tahlist) { showList(r.id, () => paint(r)); return; }
+        if (b.dataset.tahlist) {
+          const put = v => { const x = r.row.isConnected ? r : rowsOnPage().find(y => y.id === r.id); if (!x) return; (route() === "add" ? x.inputs : [vis(x)]).forEach(inp => setVal(inp, v)); run(); };
+          showList(r.id, () => paint(r), put); return;
+        }
         const v = Number(b.dataset.tahfill);
         (route() === "add" ? r.inputs : [vis(r)]).forEach(inp => setVal(inp, v));
         run();
@@ -5389,23 +5394,28 @@
     // ---------- Panel ----------
     let openId = null, openBusy = false;
     const ago = t => { if (!t) return "—"; const m = Math.max(0, (Date.now() / 1000 - t) / 60); return m < 60 ? Math.round(m) + "m" : m < 1440 ? Math.round(m / 60) + "h" : Math.round(m / 1440) + "d"; };
-    function listings(id) {
-      const c = px[id];
+    function listings(id, fill) {
+      const c = px[id], mv = mvOf(id);
+      // With fill (the sheet on Torn's page): each listing's price minus your undercut, as a button that types it in.
+      const cutTh = fill ? `<th>−$${H.fmt(cutAmt())}</th>` : "";
+      const cutTd = p => fill ? `<td><button type="button" class="bzput${under(under1(p), mv) ? " bad" : ""}" data-a="bzput" data-v="${under1(p)}">$${H.fmt(under1(p))}</button></td>` : "";
       if (!c || !c.wl) return `<p class="msg">${openBusy ? "Looking up listings…" : "No listings read yet."}</p>`;
       const seller = l => l.u ? `<a href="https://www.torn.com/bazaar.php?userId=${l.u}">${H.esc(l.n || "#" + l.u)}</a>` : H.esc(l.n || "—");
-      const wv = c.wl.length ? `<table><thead><tr><th>Price</th><th>Qty</th><th>Seller</th><th>Seen</th></tr></thead><tbody>${c.wl.map(l => `<tr${l.t && l.t < Date.now() / 1000 - 3600 ? ' style="opacity:.5"' : ""}><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td><td>${seller(l)}</td><td>${ago(l.t)}</td></tr>`).join("")}</tbody></table>`
+      const wv = c.wl.length ? `<table><thead><tr><th>Price</th><th>Qty</th><th>Seller</th><th>Seen</th>${cutTh}</tr></thead><tbody>${c.wl.map(l => `<tr${l.t && l.t < Date.now() / 1000 - 3600 ? ' style="opacity:.5"' : ""}><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td><td>${seller(l)}</td><td>${ago(l.t)}</td>${cutTd(l.p)}</tr>`).join("")}</tbody></table>`
         : `<p class="msg${c.we ? " err" : ""}">${!st.wv ? "weav3r.dev is off in Settings." : c.we ? "Couldn't read weav3r.dev: " + H.esc(c.we) : "None seen."}</p>`;
-      const im = c.il && c.il.length ? `<table><thead><tr><th>Price</th><th>Qty</th></tr></thead><tbody>${c.il.map(l => `<tr><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td></tr>`).join("")}</tbody></table>` : `<p class="msg${c.ie ? " err" : ""}">${c.ie ? "Couldn't read the Item Market: " + H.esc(c.ie) : "None listed."}</p>`;
+      const im = c.il && c.il.length ? `<table><thead><tr><th>Price</th><th>Qty</th>${cutTh}</tr></thead><tbody>${c.il.map(l => `<tr><td>$${H.fmt(l.p)}</td><td>${H.fmt(l.q)}</td>${cutTd(l.p)}</tr>`).join("")}</tbody></table>` : `<p class="msg${c.ie ? " err" : ""}">${c.ie ? "Couldn't read the Item Market: " + H.esc(c.ie) : "None listed."}</p>`;
       return `<div class="bzl"><b>Bazaars</b> <span class="msg">(weav3r.dev)</span>${wv}<b>Item Market</b>${im}<p class="msg">Read ${ago(c.ts / 1000)} ago.</p></div>`;
     }
     // "5 lowest" on Torn's bazaar pages: the item's cheapest listings in a sheet over the page (looked up first if needed).
-    function showList(id, after) {
+    function showList(id, after, put) {
       const old = document.getElementById("tah-bzl"); if (old) old.remove();
       const el = document.createElement("div"); el.id = "tah-bzl"; el.className = "tah";
-      const draw = wait => { el.innerHTML = `<div class="tah-hd"><h2>${H.esc(nameOf(id))} <b>lowest</b></h2><button type="button" data-a="bzlx">Close</button></div><div class="tah-body"><div class="card">${wait ? `<p class="msg">Looking up listings…</p>` : listings(id)}</div></div>`; };
+      const draw = wait => { el.innerHTML = `<div class="tah-hd"><h2>${H.esc(nameOf(id))} <b>lowest</b></h2><button type="button" data-a="bzlx">Close</button></div><div class="tah-body"><div class="card">${wait ? `<p class="msg">Looking up listings…</p>` : listings(id, !!put)}</div></div>`; };
       el.addEventListener("click", e => {
-        if (!e.target.closest('[data-a="bzlx"]')) return;
+        const f = e.target.closest('[data-a="bzput"]');
+        if (!f && !e.target.closest('[data-a="bzlx"]')) return;
         el.remove(); if (!document.querySelector(".tah, .tmt.overlay, .ttp")) document.documentElement.style.overflow = "";
+        if (f && put) put(Number(f.dataset.v));
       });
       const c = px[id], need = !c || Date.now() - c.ts > TTL;
       draw(need); document.body.appendChild(el); document.documentElement.style.overflow = "hidden";
@@ -5449,8 +5459,9 @@
         <div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Since</th><th>Abroad</th></tr></thead><tbody>
         ${outs.map(([id, o]) => { const c = cm[id]; return `<tr><td>${H.esc(o.name)}</td><td>${when(o.t / 1000)}</td><td>${c ? `${PLACE[c.code] || c.code} ${H.money(c.cost)}` : "—"}</td></tr>`; }).join("")}</tbody></table></div></div>` : "";
       const set = `<div class="card"><details data-k="bazset"><summary><b>Settings</b></summary>
-        <div class="fg" style="margin-top:8px"><label>Set price to</label><span></span></div>${H.seg("base", st.base, [["low", "Lowest − $1"], ["mv", "Market value"]])}
+        <div class="fg" style="margin-top:8px"><label>Set price to</label><span></span></div>${H.seg("base", st.base, [["low", `Lowest − $${H.fmt(cutAmt())}`], ["mv", "Market value"]])}
         <div class="fg" style="margin-top:8px">
+          <label for="tah-bu">Undercut by ($)<span class="h">For Set and the 5 lowest</span></label><input id="tah-bu" class="n" type="number" min="0" step="1" inputmode="numeric" data-f="cut" value="${H.esc(cutAmt())}">
           <label for="tah-bw">Warn under (% of market)<span class="h">Red box and a banner</span></label><input id="tah-bw" class="n" type="number" min="1" max="100" inputmode="numeric" data-f="warn" value="${H.esc(st.warn)}">
           <label for="tah-bv">Other bazaars (weav3r.dev)<span class="h">Sends item IDs only, no key</span></label><input id="tah-bv" type="checkbox" data-f="wv"${st.wv ? " checked" : ""}>
           <label for="tah-bc">Check every 10 minutes<span class="h">Warns on any page if a listed item is underpriced, keeps sales up to date</span></label><input id="tah-bc" type="checkbox" data-f="watch"${st.watch ? " checked" : ""}>
@@ -5483,7 +5494,7 @@
             }
           },
           onChange(f, el) {
-            st[f] = el.type === "checkbox" ? el.checked : Math.max(1, Math.min(100, Number(el.value) || DEF.warn));
+            st[f] = el.type === "checkbox" ? el.checked : f === "cut" ? (el.value === "" ? DEF.cut : Math.max(0, Math.round(Number(el.value) || 0))) : Math.max(1, Math.min(100, Number(el.value) || DEF.warn));
             save(); H.rerender("baz"); guard(); decorate();
           } });
         itemsMap().then(() => H.rerender("baz"), () => {});
@@ -5523,6 +5534,7 @@
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
   .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
+  .tah button.bzput{padding:4px 8px;border-radius:999px;border:0;background:var(--ac);color:#141516;font-weight:700;font-size:12px;white-space:nowrap} .tah button.bzput.bad{background:var(--bad);color:#fff}
   .tah-bz button[data-tahlist]{background:#32373c!important;color:#eceae6!important}
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
 
@@ -5810,15 +5822,15 @@
         ["Your bazaar", gT([
           ["Yours", "Your price. Red ⚠ = under the warn % of market value (a typo?). Amber = 5%+ above the lowest listing, so it may not sell"],
           ["Lowest", "The cheapest Item Market listing (Torn's data can be up to an hour old) or another player's bazaar seen by weav3r.dev in the last hour"],
-          ["Set", "The exact price Fill types in: lowest − $1, or market value (Settings)"],
+          ["Set", "The exact price Fill types in: lowest − your undercut, or market value (Settings)"],
           ["▸ item", "Tap for its 5 cheapest bazaar and Item Market listings, with sellers. Faded = not seen in the last hour, so not used for Lowest"],
         ])],
         ["On Torn's bazaar pages", gP("On Manage and Add, each price box gets a Fill button with the Set price and turns red when a price is under the warn %. Fill only types the price; you press Torn's button. A banner warns if a listed item is underpriced.")
-          + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"]])],
+          + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"], ["−$1 buttons", "In 5 lowest: that listing's price minus your Undercut by. Tap one to type it into the price box. Red = under your warn %"]])],
         ["Sales", gP("Read from your last 100 events (Torn's log has no entry for bazaar sales) and kept here for 30 days. Profit = sale price minus the cheapest abroad price the travel planner knows; — = not sold abroad.")
           + gT([["Fee saved", "What the Item Market's fee (Market tax % in the travel planner, 5%) would have taken from your bazaar sales, added up since your first logged sale. Bazaar sales pay no fee"]])],
         ["Sold out", gP("Items that sold out of your bazaar, since when, and where they're cheapest abroad. The travel planner shows them too, and with Sell through my bazaar on it values imports at your bazaar price.")],
-        ["Settings and key", gT([["Set price to", "Lowest − $1, or market value"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
+        ["Settings and key", gT([["Set price to", "Lowest − your undercut, or market value"], ["Undercut by", "Dollars under a listing for Set, Fill and the 5 lowest buttons. Default $1"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
@@ -5889,7 +5901,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.56.2";
+  const GM_VERSION = "1.57.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
