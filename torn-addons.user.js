@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.57.0
+// @version      1.59.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4409,7 +4409,7 @@
     const STATS = { strength: [1600, 1700], speed: [1600, 2000], defense: [2100, -600], dexterity: [1800, 1500] }; // [A, B]
     const DEF = { v: 2, stat: "strength", gym: "", eStart: "max", xanax: 0, drinks: {}, eOther: 0, baseHappy: "", candy: {}, edvd: 0, ecstasy: false, hOther: 0, cd: 7,
       insFee: 6, insTab: { 6: { x: 33, e: 24 }, 10: { x: "", e: "" }, 12: { x: "", e: "" } }, ins: "", insFeeE: "auto", insE1: 24, insEn1: 33, insWk: 26, insWkX: 0, odX: 2.5, odE: 5, odFac: 0, odClub: false, bX: 4, bE: true, bMaxE: 5, bCd: 24,
-      build: "baldr", main: "dexterity", gymHi: "", gymPct: "", gymXan: 0, gymAhead: 14, gymLag: 10, tab: "train" };
+      build: "baldr", main: "dexterity", gymHi: "", gymPct: "", gymXan: 0, gymAhead: 14, gymLag: 10, tab: "train", refill: false, ptsPx: "" };
     let saved = H.LS.get("tah_jump", {});
     if (saved.v !== 2) saved = { stat: saved.stat, hOther: Number(saved.extra) || 0, cd: saved.cd }; // older settings: keep the stat, other happy and cooldown
     const st = Object.assign({}, DEF, Object.fromEntries(Object.entries(saved).filter(([, v]) => v !== undefined)));
@@ -4418,6 +4418,12 @@
     if (saved.insV !== 3) { st.insFeeE = "auto"; st.insV = 3; } // 1.41.0: the Ecstasy cover size follows your jump unless you pick one
     const save = () => H.LS.set("tah_jump", st);
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
+    let pts = H.LS.get("tah_pts", null); // points market: { ts, px } (cheapest listing)
+    let cmp = H.LS.get("tah_jump_cmp", []); // saved setups: [{ k: "A", cfg }]
+    const SC = ["stat", "gym", "eStart", "xanax", "drinks", "eOther", "baseHappy", "candy", "edvd", "ecstasy", "hOther", "refill", "ins", "insFeeE"];
+    const snap = () => JSON.parse(JSON.stringify(Object.fromEntries(SC.map(k => [k, st[k]]))));
+    function calc(cfg) { const old = snap(); Object.assign(st, JSON.parse(JSON.stringify(cfg))); try { return plan(); } finally { Object.assign(st, old); } }
+    const ptsPx = () => Number(st.ptsPx) > 0 ? Number(st.ptsPx) : (pts && pts.px) || 0;
 
     // #120 Progress to the next gym: Torn shows it only on its gym page (the API has no figure), so read it there and keep it.
     // Untested on the real page: looks for a progress bar, then a "N% … gym/unlock" line, inside the gym's own area only.
@@ -4463,6 +4469,13 @@
           H.LS.set("tah_jump_items", cat);
         }
         map = await H.itemList(false);
+        // Today's refill used? And the points price, for the refill after the stack.
+        try { const r = await H.api("user/?selections=refills", "low", "JumpCoach"); me.refills = r.refills || null; } catch (x) {}
+        if (!pts || Date.now() - pts.ts > 36e5) try {
+          const d = await H.api("market/?selections=pointsmarket", "low", "JumpCoach");
+          const c = Object.values(d.pointsmarket || {}).map(x => Number(x.cost) || 0).filter(x => x > 0);
+          if (c.length) { pts = { ts: Date.now(), px: Math.min(...c) }; H.LS.set("tah_pts", pts); }
+        } catch (x) {}
       } catch (e) { err = e.message; }
       busy = false; H.rerender("jump");
     }
@@ -4498,7 +4511,7 @@
       const stat = st.stat, S = Number((me.battlestats && me.battlestats[stat]) || me[stat]) || 0;
       const G = g ? (Number(g[stat]) || 0) / 10 : 0, E = g ? Number(g.energy) || 10 : 10;
       const eNow = Number(energy.current) || 0, eMax = Number(energy.maximum) || 100;
-      const start = st.eStart === "current" ? eNow : Math.max(eNow, eMax);
+      const start = st.eStart === "current" ? eNow : st.eStart === "zero" ? 0 : Math.max(eNow, eMax);
       const xan = Math.max(0, Number(st.xanax) || 0);
       const drinkE = sumOf(cat && cat.drinks, st.drinks, x => x.amt);
       const total = Math.min(1000, start + 250 * xan + drinkE + (Number(st.eOther) || 0));
@@ -4507,14 +4520,22 @@
       const before = base + candyH + edvdH + otherH;
       const hJump = Math.min(99999, before * (st.ecstasy ? 2 : 1));
       const perks = perkMult(stat);
-      const jump = G ? train(stat, S, hJump, G, E, perks, total) : 0, plain = G ? train(stat, S, base, G, E, perks, total) : 0;
+      // Refill after the stack: + your max energy, trained straight after the stack (happy keeps dropping as you train).
+      const refillE = eMax, useR = !!st.refill, rCost = ptsPx() * 30;
+      const jStack = G ? train(stat, S, hJump, G, E, perks, total) : 0, pStack = G ? train(stat, S, base, G, E, perks, total) : 0;
+      const jAll = G ? train(stat, S, hJump, G, E, perks, total + refillE) : 0, pAll = G ? train(stat, S, base, G, E, perks, total + refillE) : 0;
+      const rGain = jAll - jStack, rPlain = pAll - pStack;
+      const x250 = G ? train(stat, S, base, G, E, perks, 250) : 0, xPer = x250 && price("Xanax") ? price("Xanax") / x250 : 0; // a Xanax trained at base happy, to compare
+      const jump = useR ? jAll : jStack, plain = useR ? pAll : pStack;
       const costs = [["Xanax", xan * price("Xanax")], ["Energy drinks", sumOf(cat && cat.drinks, st.drinks, x => x.mv)], ["Candy", sumOf(cat && cat.candy, st.candy, x => x.mv)],
-        ["Erotic DVDs", (Number(st.edvd) || 0) * price("Erotic DVD")], ["Ecstasy", st.ecstasy ? price("Ecstasy") : 0]].filter(c => c[1] > 0);
+        ["Erotic DVDs", (Number(st.edvd) || 0) * price("Erotic DVD")], ["Ecstasy", st.ecstasy ? price("Ecstasy") : 0], ["Refill", useR ? rCost : 0]].filter(c => c[1] > 0);
       const cost = costs.reduce((t, c) => t + c[1], 0);
       const boost = sumOf(cat && cat.candy, st.candy, x => x.boost || 0) + sumOf(cat && cat.drinks, st.drinks, x => x.boost || 0);
       const cds = me.cooldowns || {};
       const o = { stat, S, G, E, gym: g, mine: String(gid) === String(myGym), eNow, eMax, start, xan, drinkE, total, capped: start + 250 * xan + drinkE + (Number(st.eOther) || 0) > 1000,
-        base, candyH, edvdH, otherH, hJump, perks, jump, plain, cost, costs, boost, drugCd: Number(cds.drug) || 0, boosterCd: Number(cds.booster) || 0, extra: jump - plain };
+        base, candyH, edvdH, otherH, hJump, perks, jump, plain, cost, costs, boost, drugCd: Number(cds.drug) || 0, boosterCd: Number(cds.booster) || 0, extra: jump - plain,
+        refillE, useR, rCost, rGain, rPlain, xPer, rUsed: !!(me.refills && me.refills.energy_refill_used),
+        pre: st.eStart === "zero" && G ? train(stat, S, base, G, E, perks, Math.max(eNow, eMax)) : 0 }; // From 0: the bar you train first, at base happy
       // The OD insurance you picked: its fee (the most Xanax you'd send for it) is part of what the jump costs.
       const c = cover(o); o.cover = c; o.ins = st.ins ? c.rows.find(r => r.id === st.ins) || null : null;
       if (o.ins && c.xp) { o.costs = costs.concat([["OD insurance", o.ins.fee * c.xp]]); o.cost += o.ins.fee * c.xp; }
@@ -4767,7 +4788,7 @@
       const candy = cheap(cat.candy), drink = cheap(cat.drinks);
       const cCd = candy ? candy.boost || 30 : 0, dCd = drink ? drink.boost || 120 : 0;
       const xP = price("Xanax"), ecP = ecs ? price("Ecstasy") : 0;
-      const base = p.base + p.otherH, start = st.eStart === "current" ? p.eNow : Math.max(p.eNow, p.eMax);
+      const base = p.base + p.otherH, start = p.start;
       const fixed = X * xP + ecP;
       const fits = (nE, nC, nD) => { const t = nE * eCd + nC * cCd + nD * dCd, big = Math.max(nE ? eCd : 0, nC ? cCd : 0, nD ? dCd : 0); return t === 0 || t - big < maxMin; };
       const maxE = Math.max(0, Math.floor(Number(st.bMaxE) || 0));
@@ -4779,8 +4800,8 @@
           if (!fits(nE, nC, nD)) break;
           const energy = Math.min(1000, start + 250 * X + nD * (drink ? drink.amt : 0));
           const hap = Math.min(99999, (base + nE * eH + nC * (candy ? candy.amt : 0)) * (ecs ? 2 : 1));
-          const gain = train(p.stat, p.S, hap, p.G, p.E, p.perks, energy);
-          const cost = fixed + nE * eP + nC * (candy ? candy.mv : 0) + nD * (drink ? drink.mv : 0);
+          const gain = train(p.stat, p.S, hap, p.G, p.E, p.perks, energy + (p.useR ? p.refillE : 0));
+          const cost = fixed + nE * eP + nC * (candy ? candy.mv : 0) + nD * (drink ? drink.mv : 0) + (p.useR ? p.rCost : 0);
           const r = { nE, nC, nD, energy, hap, gain, cost, per: cost ? gain / cost : 0 };
           if (!bestC || r.per > bestC.per) bestC = r;
           if (!out.most || gain > out.most.gain) out.most = r;
@@ -4798,7 +4819,7 @@
       const top = b ? b.rows[0] : null;
       lastBest = b && top ? { r: top, b } : null;
       const row = (r, tag) => `<tr><td>${mix(r)}${tag ? ` <span style="color:var(--ok)">${tag}</span>` : ""}</td><td>+${H.fmt(r.gain)}</td><td>${H.money(r.cost)}</td><td><b>${H.fmt(r.per * 1e6)}</b></td></tr>`;
-      const what = r => [r.nE || r.nC || r.nD ? mix(r) : "", b.X ? `${b.X} Xanax` : "", b.ecs ? "Ecstasy" : ""].filter(Boolean).join(" + ") || "No boosters";
+      const what = r => [r.nE || r.nC || r.nD ? mix(r) : "", b.X ? `${b.X} Xanax` : "", b.ecs ? "Ecstasy" : "", p.useR ? "refill" : ""].filter(Boolean).join(" + ") || "No boosters";
       return `<div class="card"><div class="r1"><b>Best jump</b>${top ? `<span class="v">${H.fmt(top.per * 1e6)} per $1m</span>` : ""}</div>
         <div class="fg"><label for="tah-bx">Xanax</label><input id="tah-bx" class="n" type="number" min="0" max="4" inputmode="numeric" data-f="bX" value="${H.esc(st.bX)}">
           <label for="tah-be">Ecstasy</label><input id="tah-be" type="checkbox" data-f="bE"${st.bE ? " checked" : ""}>
@@ -4806,12 +4827,31 @@
           <label for="tah-bc">Booster cooldown max (hours)<span class="h">48 with faction Voracity</span></label><input id="tah-bc" class="n" type="number" min="1" max="48" inputmode="numeric" data-f="bCd" value="${H.esc(st.bCd)}"></div>
         ${!b ? `<p class="msg">${!p.G ? "Pick a gym above first." : "Loading items…"}</p>` : !top ? `<p class="msg">Nothing fits.</p>` : `
         <p class="msg" style="color:var(--ink)"><b>${what(top)}</b></p>
-        <div class="chips"><span class="chip"><b>+${H.fmt(top.gain)}</b> ${p.stat}</span><span class="chip"><b>${H.money(top.cost)}</b></span><span class="chip">${H.fmt(top.energy)} energy</span><span class="chip">${H.fmt(top.hap)} happy</span></div>
+        <div class="chips"><span class="chip"><b>+${H.fmt(top.gain)}</b> ${p.stat}</span><span class="chip"><b>${H.money(top.cost)}</b></span><span class="chip">${H.fmt(top.energy)}${p.useR ? ` + ${H.fmt(p.refillE)}` : ""} energy</span><span class="chip">${H.fmt(top.hap)} happy</span></div>
         
         <button type="button" class="pri" data-a="useBest">Use this mix above</button>
         <details><summary class="msg">Best mix for each number of eDVDs</summary><div style="overflow-x:auto"><table><thead><tr><th>Boosters</th><th>Gain</th><th>Cost</th><th>Per $1m</th></tr></thead><tbody>
           ${b.byE.map(r => row(r, r === top ? "best per $" : r === b.most ? "most gain" : "")).join("")}${b.byE.includes(b.most) ? "" : row(b.most, "most gain")}</tbody></table></div></details>
 `}</div>`;
+    }
+    function scDesc(p, c) {
+      const n = (list, counts) => (list || []).filter(x => Number((counts || {})[x.id]) > 0).map(x => `${counts[x.id]} ${x.name}`);
+      return [c.xanax ? `${c.xanax} Xanax` : "", c.eStart === "zero" ? "from 0" : c.eStart === "current" ? "from now" : "full bar", ...n(cat && cat.drinks, c.drinks), ...n(cat && cat.candy, c.candy),
+        Number(c.edvd) ? `${c.edvd} eDVD` : "", c.ecstasy ? "Ecstasy" : "", c.refill ? "refill" : "", p.ins ? `${p.ins.name} cover` : "", c.stat !== st.stat ? cap(c.stat) : ""].filter(Boolean).join(" · ");
+    }
+    function cmpCard() {
+      const now = snap(), rows = [{ k: "Now", cfg: now, now: true }].concat(cmp).map(r => Object.assign({}, r, { p: calc(r.cfg) })).filter(r => r.p);
+      const gain = r => r.p.jump + (r.p.pre || 0), per = r => r.p.cost ? gain(r) / r.p.cost * 1e6 : 0;
+      const best = rows.length > 1 ? rows.reduce((a, r) => per(r) > per(a) ? r : a, rows[0]) : null;
+      const same = r => !r.now && JSON.stringify(r.cfg) === JSON.stringify(now);
+      const tr = r => `<tr><td style="white-space:normal;min-width:130px"><b>${r.k}</b>${r === best ? ` <span style="color:var(--ok)">best</span>` : ""}${same(r) ? ` <span style="color:var(--mu)">= Now</span>` : ""}
+          <div style="font-size:11.5px;color:var(--mu)">${H.esc(scDesc(r.p, r.cfg))}</div>
+          <div style="font-size:11.5px;color:var(--mu)">${r.p.pre ? `${H.fmt(Math.max(r.p.eNow, r.p.eMax))} first + ` : ""}${H.fmt(r.p.total + (r.p.useR ? r.p.refillE : 0))} energy · ${H.fmt(r.p.hJump)} happy · OD ${Math.round(r.p.cover.odds * 1000) / 10}%</div></td>
+        <td>+${H.fmt(gain(r))}</td><td>${H.money(r.p.cost)}</td><td><b>${H.fmt(per(r))}</b></td>
+        <td style="white-space:nowrap">${r.now ? "" : `<button type="button" class="cmpb" data-a="cmpLoad" data-k="${r.k}">Load</button><button type="button" class="cmpb" data-a="cmpDel" data-k="${r.k}" aria-label="Remove ${r.k}">✕</button>`}</td></tr>`;
+      return `<div style="display:flex;gap:8px;align-items:center"><button type="button" data-a="cmpAdd">+ Save to compare</button></div>
+        ${cmp.length ? `<div class="card"><div class="r1"><b>Compare</b><span class="v">${cmp.length} saved</span></div>
+        <div style="overflow-x:auto"><table class="cmp"><thead><tr><th>Setup</th><th>Gain</th><th>Cost</th><th>Per $1m</th><th></th></tr></thead><tbody>${rows.map(tr).join("")}</tbody></table></div></div>` : ""}`;
     }
     function render() {
       if (!me) return `<p class="msg">${busy ? "Loading your bars, cooldowns and stats…" : err ? H.esc(err) : "Tap Refresh."}</p>`;
@@ -4822,6 +4862,7 @@
       if (has("full")) steps.push(`Before the first Xanax, send 6 Xanax with the message <b>OD FULL</b> on weav3r (covers 3 days).`);
       if (has("wk")) steps.push(`Send 16 Xanax with the message <b>OD WEEK</b> on weav3r (covers every Xanax overdose for 7 days).`);
       if (p.xan) {
+        if (st.eStart === "zero") steps.push(`Train your energy down to 0 first (normal training), so no Xanax energy is lost to the 1,000 cap.`);
         for (let i = 1; i <= p.xan; i++) { steps.push(`${has("en") ? "Send 1 Xanax with the message <b>OD ENERGY</b> on weav3r, then t" : "T"}ake Xanax ${i} of ${p.xan}${i === 1 ? (p.drugCd ? ` when your drug cooldown ends (${H.clock(t)})` : " now") : ` around ${H.clock(t)}`}.${i === 1 ? " Don't train; let energy stack." : ""}`); t += st.cd * 3600; }
       } else steps.push(st.eStart === "current" ? `Start from your current ${H.fmt(p.eNow)} energy.` : `Let your energy fill to ${H.fmt(p.eMax)} without training.`);
       const cnt = (list, counts) => (list || []).filter(x => Number(counts[x.id]) > 0).map(x => `${counts[x.id]}× ${H.esc(x.name)}`).join(", ");
@@ -4831,6 +4872,7 @@
       if (st.ecstasy && has("ecs")) steps.push(`Send ${p.cover.m} Xanax with the message <b>OD ECSTASY</b> on weav3r.`);
       if (st.ecstasy) steps.push(`Take Ecstasy last${p.xan ? ` (after the drug cooldown, ~${H.clock(t)})` : p.drugCd ? ` (after your drug cooldown, ${H.clock(t0 + p.drugCd)})` : ""}: it doubles your happy.`);
       steps.push(`Train all ${H.fmt(p.total)} energy in ${H.esc(p.gym ? p.gym.name : "your gym")} on ${p.stat} straight away.`);
+      if (p.useR) steps.push(`Use your energy refill (30 points) and train the ${H.fmt(p.refillE)} energy too, before happy resets at the next :00, :15, :30 or :45.`);
       const gymOpts = gyms && gyms.gyms ? Object.entries(gyms.gyms).filter(([, g]) => Number(g[p.stat]) > 0).sort((a, b) => (a[1].stage || 0) - (b[1].stage || 0) || (Number(a[1][p.stat]) - Number(b[1][p.stat]))) : [];
       const cdTxt = m => m >= 60 ? (m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m / 60}h`) : `${m}m`;
       const tbl = (list, f, unit, none) => list && list.length ? `<div style="overflow-x:auto"><table class="bt"><thead><tr><th>Item</th><th>${unit}</th><th>Price</th><th>$/${unit === "Happy" ? "happy" : "energy"}</th><th>Cd</th><th>Use</th></tr></thead><tbody>
@@ -4840,18 +4882,23 @@
       if (st.tab !== "jump") return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}${tabs}${trainNextCard(p) || `<p class="msg">Loading your gyms…</p>`}`;
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}${tabs}
         <div class="hero"><div><div class="big">+${H.fmt(p.jump)}</div><div class="sub">${p.stat}</div></div><div class="sub">vs <b>+${H.fmt(p.plain)}</b> at base happy (<b>${p.plain ? (p.jump / p.plain).toFixed(2) : "—"}×</b>)${p.extra > 0 && p.cost ? `<br>${H.money(p.cost / p.extra)} per extra point` : ""}</div></div>
+        ${cmpCard()}
         ${H.seg("stat", st.stat, Object.keys(STATS).map(k => [k, k.slice(0, 3).toUpperCase()]))}
         ${bestCard(p)}
         <div class="card"><b>Now</b><div class="chips"><span class="chip">Energy <b>${H.fmt(p.eNow)}</b>/${H.fmt(p.eMax)}</span><span class="chip">${p.stat} <b>${H.fmt(p.S)}</b></span><span class="chip">Drug cd <b>${p.drugCd ? H.dur(p.drugCd) : "none"}</b></span><span class="chip">Booster cd <b>${p.boosterCd ? H.dur(p.boosterCd) : "none"}</b></span>${p.perks > 1 ? `<span class="chip">Gym perks <b>+${Math.round((p.perks - 1) * 1000) / 10}%</b></span>` : ""}</div>
           <div class="fg"><label for="tah-jg">Gym<span class="h">${p.G ? `${p.G.toFixed(1)} ${p.stat} · ${p.E} energy a train` : "Gym gains unknown"}</span></label><select id="tah-jg" data-f="gym" style="max-width:170px"><option value="">Your gym${p.mine && p.gym ? ` (${H.esc(p.gym.name)})` : ""}</option>${gymOpts.map(([id, g]) => `<option value="${id}"${String(st.gym) === id ? " selected" : ""}>${H.esc(g.name)} (${(Number(g[p.stat]) / 10).toFixed(1)})</option>`).join("")}</select></div></div>
 
-        <div class="card"><div class="r1"><b>Energy</b><span class="v">${H.fmt(p.total)}</span></div>
-          ${H.seg("eStart", st.eStart, [["max", `Full bar (${H.fmt(p.eMax)})`], ["current", `Current (${H.fmt(p.eNow)})`]])}
+        <div class="card"><div class="r1"><b>Energy</b><span class="v">${H.fmt(p.total)}${p.useR ? ` + ${H.fmt(p.refillE)}` : ""}</span></div>
+          ${H.seg("eStart", st.eStart, [["max", `Full bar (${H.fmt(p.eMax)})`], ["zero", "From 0"], ["current", `Current (${H.fmt(p.eNow)})`]])}
           <div class="fg"><label for="tah-jx">Xanax<span class="h">+250 energy each</span></label><input id="tah-jx" class="n" type="number" min="0" inputmode="numeric" data-f="xanax" value="${st.xanax || ""}" placeholder="0">
           ${p.xan ? `<label for="tah-jc">Xanax cooldown (hours)<span class="h">For the timeline</span></label><input id="tah-jc" class="n" type="number" inputmode="decimal" data-f="cd" value="${H.esc(st.cd)}">` : ""}
-          <label for="tah-jeo">Other energy<span class="h">e.g. a refill</span></label><input id="tah-jeo" class="n" type="number" min="0" inputmode="numeric" data-f="eOther" value="${st.eOther || ""}" placeholder="0"></div>
+          <label for="tah-jeo">Other energy<span class="h">Counts toward 1,000</span></label><input id="tah-jeo" class="n" type="number" min="0" inputmode="numeric" data-f="eOther" value="${st.eOther || ""}" placeholder="0">
+          <label for="tah-jr">Refill after the stack<span class="h">+${H.fmt(p.refillE)} energy for 30 points</span></label><input id="tah-jr" type="checkbox" data-f="refill"${st.refill ? " checked" : ""}>
+          <label for="tah-jp">Points price<span class="h">${pts && pts.px ? `Market: $${H.fmt(pts.px)}` : "Couldn't read the points market"}</span></label><input id="tah-jp" class="n" type="number" min="0" inputmode="numeric" data-f="ptsPx" value="${H.esc(st.ptsPx)}" placeholder="${pts && pts.px ? H.fmt(pts.px) : "?"}"></div>
+          ${p.G && p.rGain > 0 ? `<div class="chips"><span class="chip">Refill <b>+${H.fmt(p.rGain)}</b> ${p.stat}</span>${p.rCost ? `<span class="chip"><b>${H.money(p.rCost / p.rGain)}</b> a point</span>` : ""}${p.xPer ? `<span class="chip">Xanax <b>${H.money(p.xPer)}</b> a point</span>` : ""}<span class="chip">Normal day <b>+${H.fmt(p.rPlain)}</b></span></div>` : ""}
+          ${p.useR && p.rUsed ? `<p class="msg err">Today's refill is used; it comes back at 00:00 TCT.</p>` : ""}
           <details${p.drinkE ? " open" : ""}><summary>Energy drinks${p.drinkE ? ` (+${H.fmt(p.drinkE)})` : ""}</summary>${tbl(cat && cat.drinks, "drinkN", "Energy", "Couldn't read energy drinks from Torn's item list. Add their energy under Other energy.")}</details>
-          ${p.capped ? `<p class="msg">Capped at 1,000 energy.</p>` : ""}</div>
+          ${p.capped ? `<p class="msg err">Capped at 1,000: ${H.fmt(p.start + 250 * p.xan + p.drinkE + (Number(st.eOther) || 0) - 1000)} energy lost.${st.eStart !== "zero" && p.xan ? " Start from 0 or take one Xanax less." : ""}</p>` : ""}</div>
 
         <div class="card"><div class="r1"><b>Happy</b><span class="v">${H.fmt(p.hJump)}</span></div>
           <div class="fg"><label for="tah-jb">Base happy<span class="h">${st.baseHappy === "" ? "Your property's max" : `Yours: ${H.fmt(Number(me.happy && me.happy.maximum) || 0)}`}</span></label><input id="tah-jb" class="n" type="number" min="0" inputmode="numeric" data-f="baseHappy" value="${H.esc(st.baseHappy)}" placeholder="${H.fmt(Number(me.happy && me.happy.maximum) || 0)}">
@@ -4872,7 +4919,7 @@
       load: () => busy ? Promise.resolve() : load(),
       at(base) {
         const p = plan(base);
-        return p && p.G ? { hap: p.hJump, gain: p.jump, energy: p.total, stat: p.stat, boosts: p.candyH + p.edvdH + p.otherH, ecstasy: !!st.ecstasy,
+        return p && p.G ? { hap: p.hJump, gain: p.jump, energy: p.total + (p.useR ? p.refillE : 0), stat: p.stat, boosts: p.candyH + p.edvdH + p.otherH, ecstasy: !!st.ecstasy,
           xan: p.xan, cd: Number(st.cd) || 0, gym: p.gym && p.gym.name } : null;
       },
     };
@@ -4883,6 +4930,16 @@
           onAction(act, el) {
             const top = () => { const body = document.querySelector(".tah .tah-body"); if (body) body.scrollTop = 0; };
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("jump"); if (el.dataset.f === "tab") top(); }
+            if (act === "cmpAdd") {
+              const c = snap();
+              if (!cmp.some(x => JSON.stringify(x.cfg) === JSON.stringify(c))) {
+                const k = "ABCDEFGHIJ".split("").find(l => !cmp.some(x => x.k === l)) || "Z";
+                cmp.push({ k, cfg: c }); while (cmp.length > 6) cmp.shift(); H.LS.set("tah_jump_cmp", cmp);
+              }
+              H.rerender("jump");
+            }
+            if (act === "cmpDel") { cmp = cmp.filter(x => x.k !== el.dataset.k); H.LS.set("tah_jump_cmp", cmp); H.rerender("jump"); }
+            if (act === "cmpLoad") { const x = cmp.find(y => y.k === el.dataset.k); if (x) { Object.assign(st, JSON.parse(JSON.stringify(x.cfg))); save(); H.rerender("jump"); } }
             if (act === "useStat" && STATS[el.dataset.s]) { st.stat = el.dataset.s; st.tab = "jump"; save(); H.rerender("jump"); top(); }
             if (act === "useBest" && lastBest) {
               const { r, b } = lastBest;
@@ -4894,7 +4951,8 @@
           },
           onChange(f, el) {
             if (f === "candyN" || f === "drinkN") { const o = st[f === "candyN" ? "candy" : "drinks"], n = Math.max(0, Math.floor(Number(el.value) || 0)); if (n) o[el.dataset.id] = n; else delete o[el.dataset.id]; }
-            else if (f === "ecstasy" || f === "odClub" || f === "bE") st[f] = el.checked;
+            else if (f === "ecstasy" || f === "odClub" || f === "bE" || f === "refill") st[f] = el.checked;
+            else if (f === "ptsPx") st.ptsPx = el.value.trim() === "" ? "" : Math.max(0, Number(el.value) || 0);
             else if (f.startsWith("ins.")) { const [, n, k] = f.split("."); (st.insTab[n] = st.insTab[n] || {})[k] = el.value.trim() === "" ? "" : Math.max(0, Number(el.value) || 0); }
             else if (f === "ins") st.ins = el.value;
             else if (f === "build" || f === "main" || f === "gymHi") st[f] = el.value;
@@ -5534,6 +5592,7 @@
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
   .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
+  .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
   .tah button.bzput{padding:4px 8px;border-radius:999px;border:0;background:var(--ac);color:#141516;font-weight:700;font-size:12px;white-space:nowrap} .tah button.bzput.bad{background:var(--bad);color:#fff}
   .tah-bz button[data-tahlist]{background:#32373c!important;color:#eceae6!important}
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
@@ -5780,10 +5839,12 @@
           + gT([
             ["Best jump", "For the Xanax and Ecstasy you pick, tries every number of Erotic DVDs with the cheapest candy and energy drink that fit your booster cooldown, ranked by gain per $1m. Use this mix fills it in below. Assumes your booster cooldown starts empty"],
             ["Now", "Energy, the stat, drug and booster cooldowns and gym perks, from Torn"],
-            ["Energy", "Full bar or current, +250 per Xanax, drinks and other energy (capped at 1,000)"],
+            ["Energy", "Full bar, From 0 or current, +250 per Xanax, drinks and other energy (capped at 1,000). A full bar + 4 Xanax is 1,150, so the 4th Xanax adds only 100: start from 0 (train your bar down first) or take 3"],
+            ["Refill after the stack", "A points refill (30 points, once a day) fills your bar to its max, so it can't go on top of the stack. It's used right after training the stack, in the same 15-minute happy window. Refill = what it adds to the jump; a point = its cost per stat point; Xanax = a Xanax's cost per stat point trained at base happy, to compare; Normal day = the same refill at base happy"],
             ["Happy", "Base (your property's max) + candy + Erotic DVDs (+2,500 each) + other, ×2 with Ecstasy taken last"],
             ["$/happy, $/energy, Cd", "Price per point and booster cooldown of each candy and drink"],
             ["Cost", "Market value of everything used"],
+            ["Save to compare", "Keeps the setup above. Compare lists your saved setups with the current one (Now), worked out with today's prices: gain, cost and gain per $1m, best marked. A From 0 setup counts the bar you train first (at base happy). Load puts a setup back; ✕ removes it. Up to 6"],
             ["Steps", "What to take and when, with the OD insurance messages if you picked a cover"],
           ])
           + gP("Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy: estimates. Candy and drink amounts come from Torn's item text. Xanax or Ecstasy rules out the Sports Science Lab gym.")],
@@ -5901,7 +5962,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.57.0";
+  const GM_VERSION = "1.59.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
