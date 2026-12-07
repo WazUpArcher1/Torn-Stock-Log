@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.60.0
+// @version      1.60.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4872,8 +4872,8 @@
         <td>+${H.fmt(gain(r))}</td><td>${H.money(r.p.cost)}</td><td><b>${H.fmt(per(r))}</b></td>
         <td style="white-space:nowrap">${r.now ? "" : `<button type="button" class="cmpb" data-a="cmpLoad" data-k="${r.k}">Load</button><button type="button" class="cmpb" data-a="cmpDel" data-k="${r.k}" aria-label="Remove ${r.k}">✕</button>`}</td></tr>`;
       return `<div style="display:flex;gap:8px;align-items:center"><button type="button" data-a="cmpAdd">+ Save to compare</button></div>
-        ${cmp.length ? `<div class="card"><div class="r1"><b>Compare</b><span class="v">${cmp.length} saved</span></div>
-        <div style="overflow-x:auto"><table class="cmp"><thead><tr><th>Setup</th><th>Gain</th><th>Cost</th><th>Per $1m</th><th></th></tr></thead><tbody>${rows.map(tr).join("")}</tbody></table></div></div>` : ""}`;
+        ${cmp.length ? `<details class="card cmpd" data-k="cmp"${st.cmpOpen === false ? "" : " open"}><summary data-a="cmpTog"><b>Compare</b><span class="cv">${cmp.length} saved${best ? ` · best ${best.k}` : ""}</span></summary>
+        <div style="overflow-x:auto;margin-top:8px"><table class="cmp"><thead><tr><th>Setup</th><th>Gain</th><th>Cost</th><th>Per $1m</th><th></th></tr></thead><tbody>${rows.map(tr).join("")}</tbody></table></div></details>` : ""}`;
     }
     function render() {
       if (!me) return `<p class="msg">${busy ? "Loading your bars, cooldowns and stats…" : err ? H.esc(err) : "Tap Refresh."}</p>`;
@@ -4959,6 +4959,7 @@
               }
               H.rerender("jump");
             }
+            if (act === "cmpTog") { const d = el.closest("details"); if (d) { st.cmpOpen = !d.open; save(); } } // the click opens or closes it after this
             if (act === "cmpDel") { cmp = cmp.filter(x => x.k !== el.dataset.k); H.LS.set("tah_jump_cmp", cmp); H.rerender("jump"); }
             if (act === "cmpLoad") { const x = cmp.find(y => y.k === el.dataset.k); if (x) { Object.assign(st, JSON.parse(JSON.stringify(x.cfg))); save(); H.rerender("jump"); } }
             if (act === "useStat" && STATS[el.dataset.s]) { st.stat = el.dataset.s; st.tab = "jump"; save(); H.rerender("jump"); top(); }
@@ -5613,6 +5614,7 @@
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
   .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
+  .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
   .tah button.bzput{padding:4px 8px;border-radius:999px;border:0;background:var(--ac);color:#141516;font-weight:700;font-size:12px;white-space:nowrap} .tah button.bzput.bad{background:var(--bad);color:#fff}
   .tah-bz button[data-tahlist]{background:#32373c!important;color:#eceae6!important}
@@ -5866,7 +5868,7 @@
             ["Happy boosts", "Every item whose Torn text adds happy: candy, Erotic DVDs (+2,500) and other boosters. Drugs are left out: they share the drug cooldown with Ecstasy. The booster cooldown line turns red past your limit (Booster cooldown max in Best jump): boosters only go in while your cooldown is under it"],
             ["$/happy, $/energy, Cd", "Price per point and booster cooldown of each candy and drink"],
             ["Cost", "Market value of everything used"],
-            ["Save to compare", "Keeps the setup above. Compare lists your saved setups with the current one (Now), worked out with today's prices: gain, cost and gain per $1m, best marked. A From 0 setup counts the bar you train first (at base happy). Load puts a setup back; ✕ removes it. Up to 6"],
+            ["Save to compare", "Keeps the setup above. Compare lists your saved setups with the current one (Now), worked out with today's prices: gain, cost and gain per $1m, best marked. A From 0 setup counts the bar you train first (at base happy). Load puts a setup back; ✕ removes it. Up to 6. Tap Compare to fold it away"],
             ["Steps", "What to take and when, with the OD insurance messages if you picked a cover"],
           ])
           + gP("Gains use Vladar's gym formula from the Torn community, with about half of each train's energy lost as happy: estimates. Candy and drink amounts come from Torn's item text. Xanax or Ecstasy rules out the Sports Science Lab gym.")],
@@ -5984,7 +5986,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.60.0";
+  const GM_VERSION = "1.60.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
