@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.60.4
+// @version      1.61.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2314,7 +2314,10 @@
         if (!hist || hist.v !== 1) hist = newHist();
         const trendCache = new Map();
         const minNow = () => Date.now() / 60000 - hist.base;
-        const rise = (a, b) => b > a + Math.max(25, a * 0.25); // a restock, not players selling a few back
+        // A restock, not a reading that wobbles up a little: a rise of 40% of the most this item has been stocked (cap, from the
+        // log; at least 2, at most 25), or 25% of what was there. Weapons and armor restock 25 or fewer at a time.
+        const rise = (a, b, cap) => b - a >= Math.max(cap > 0 ? Math.min(25, Math.max(2, cap * 0.4)) : 25, a * 0.25);
+        const capOf = a => { let m = 0; for (let i = 1; i < a.length; i += 2) if (a[i] > m) m = a[i]; return m; };
         function pruneHist(keep, full) {
           const cut = minNow() - keep, fullCut = minNow() - (full == null ? FULL_MIN : full);
           Object.keys(hist.s).forEach(k => {
@@ -2325,7 +2328,8 @@
             // Thin readings older than the full-detail window.
             let n = 0; while (n < a.length && a[n] < fullCut) n += 2;
             if (n < 6) return;
-            const ev = j => j >= 2 && j < n && ((a[j + 1] === 0) !== (a[j - 1] === 0) || rise(a[j - 1], a[j + 1]));
+            const cap = capOf(a);
+            const ev = j => j >= 2 && j < n && ((a[j + 1] === 0) !== (a[j - 1] === 0) || rise(a[j - 1], a[j + 1], cap));
             const out = []; let lastT = -1e9;
             for (let j = 0; j < n; j += 2) {
               if (j === 0 || j === n - 2 || ev(j) || ev(j + 2) || a[j] - lastT >= 360) { out.push(a[j], a[j + 1]); lastT = a[j]; }
@@ -2355,10 +2359,10 @@
               const k = code + ":" + it.id, q = Math.max(0, Math.round(Number(it.quantity) || 0));
               const a = hist.s[k] || (hist.s[k] = []), n = a.length;
               if (!n) { a.push(t, q); return; }
-              const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null;
-              const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq); // sold out / back / restock
+              const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
+              const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap); // sold out / back / restock
               if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 30) a[n - 2] = t;     // extend a flat run
-              else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q) && !lastSig) { a[n - 2] = t; a[n - 1] = q; } // too soon: replace
+              else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; } // too soon: replace
               else a.push(t, q);
             });
           });
@@ -2380,7 +2384,7 @@
           let r = null;
           if (a && a.length >= 4) {
             const P = []; for (let i = 0; i < a.length; i += 2) P.push([a[i], a[i + 1]]);
-            const now = minNow(), last = P[P.length - 1];
+            const now = minNow(), last = P[P.length - 1], cap = capOf(a);
             let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
             P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(45, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
             // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
@@ -2388,7 +2392,7 @@
             let peak = null, zeroAt = null;
             for (let i = 1; i < P.length; i++) {
               const [t0, q0] = P[i - 1], [t1, q1] = P[i];
-              if (rise(q0, q1)) {
+              if (rise(q0, q1, cap)) {
                 if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, nextTick(t0) - zeroAt));
                 if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
                 zeroAt = null;
@@ -2402,7 +2406,7 @@
             }
             // The current decline since the last restock, up to the first empty reading.
             let j = P.length - 1;
-            while (j > 0 && !rise(P[j - 1][1], P[j][1])) j--;
+            while (j > 0 && !rise(P[j - 1][1], P[j][1], cap)) j--;
             let run = P.slice(j);
             const z = run.findIndex(p => p[1] === 0);
             if (z > 0) run = run.slice(0, z + 1);
@@ -3990,12 +3994,12 @@
         }
         // Restocks the log has seen (absolute minutes), with when it sold out before each one if that's known.
         function restocksOf(k) {
-          const a = hist.s[k] || [], out = []; let zero = null;
+          const a = hist.s[k] || [], out = [], cap = capOf(a); let zero = null;
           for (let i = 2; i + 1 < a.length; i += 2) {
             const t0 = a[i - 2], q0 = a[i - 1], t1 = a[i], q1 = a[i + 1], close = t1 - t0 <= 90;
             if (q0 > 0 && q1 === 0) zero = close ? hist.base + (t0 + t1) / 2 : null;
             else if (q0 === 0 && q1 === 0 && !sameSpell(t0, t1)) zero = null;
-            else if (q0 === 0 && rise(q0, q1)) { if (close) out.push({ at: hist.base + Math.min(nextTick(t0), t1), zero }); zero = null; }
+            else if (q0 === 0 && rise(q0, q1, cap)) { if (close) out.push({ at: hist.base + Math.min(nextTick(t0), t1), zero }); zero = null; }
           }
           return out;
         }
@@ -4057,7 +4061,7 @@
         // #95 A small chart of one item's logged stock (last 36 h), opened by tapping its Restock time.
         function stockChart(code, it) {
           const k = code + ":" + it.id, a = hist.s[k] || [], nowM = minNow(), from = nowM - 36 * 60;
-          const pts = []; for (let i = 0; i + 1 < a.length; i += 2) if (a[i] >= from - 90) pts.push([Math.max(from, a[i]), a[i + 1]]);
+          const pts = [], cap = capOf(a); for (let i = 0; i + 1 < a.length; i += 2) if (a[i] >= from - 90) pts.push([Math.max(from, a[i]), a[i + 1]]);
           const tr = trend(code, it.id), x = outside(code, it.id);
           // One plain line about the pattern.
           let cyc = null, src = "";
@@ -4092,7 +4096,7 @@
             const prev = pts[i - 1];
             if (prev && p[0] - prev[0] > 90) { gaps += `<line x1="${X(prev[0]).toFixed(1)}" y1="${H}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--mu)" stroke-dasharray="2 3"/>`; path += ` M${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`; }
             else path += `${i ? " L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`;
-            if (prev && p[0] - prev[0] <= 90 && rise(prev[1], p[1])) marks += `<line x1="${X(p[0]).toFixed(1)}" y1="${top}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--ok)" stroke-dasharray="3 3" opacity=".7"/>`;
+            if (prev && p[0] - prev[0] <= 90 && rise(prev[1], p[1], cap)) marks += `<line x1="${X(p[0]).toFixed(1)}" y1="${top}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--ok)" stroke-dasharray="3 3" opacity=".7"/>`;
           });
           const last = pts[pts.length - 1];
           if (nowM - last[0] <= 90) path += ` L${W},${Y(last[1]).toFixed(1)}`;
@@ -6000,7 +6004,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.60.4";
+  const GM_VERSION = "1.61.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

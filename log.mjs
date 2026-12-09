@@ -7,7 +7,10 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 const FEEDS = { yata: "https://yata.yt/api/v1/travel/export/", prom: "https://api.prombot.co.uk/api/travel" };
 const COUNTRIES = ["mex", "cay", "can", "haw", "uni", "arg", "swi", "jap", "chi", "uae", "sou"];
 const KEEP_MIN = 10 * 24 * 60, RECENT_MIN = 36 * 60;
-const rise = (a, b) => b > a + Math.max(25, a * 0.25); // a restock, not players selling a few back
+// A restock, not a reading that wobbles up a little: a rise of 40% of the most this item has been stocked (cap; at least 2,
+// at most 25), or 25% of what was there. Weapons and armor restock 25 or fewer at a time.
+const rise = (a, b, cap) => b - a >= Math.max(cap > 0 ? Math.min(25, Math.max(2, cap * 0.4)) : 25, a * 0.25);
+const capOf = a => { let m = 0; for (let i = 1; i < a.length; i += 2) if (a[i] > m) m = a[i]; return m; };
 const secs = v => { let n = typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim()) ? Date.parse(v) / 1000 : Number(v); if (n > 1e11) n /= 1000; return isFinite(n) && n > 0 ? n : 0; };
 
 async function get(url) {
@@ -42,10 +45,10 @@ for (const code of COUNTRIES) {
   for (const it of best.list) {
     const k = code + ":" + it.id, q = it.q, a = h.s[k] || (h.s[k] = []), n = a.length;
     if (!n) { a.push(t, q); continue; }
-    const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null;
-    const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq);
+    const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
+    const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap);
     if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 60) a[n - 2] = t;           // extend a flat run (a point at least hourly)
-    else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
+    else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
     else a.push(t, q);
   }
 }
@@ -88,17 +91,18 @@ function archive() {
   const file = ds => { const m = ds.slice(0, 7); if (!files[m]) { const f = `archive/${m}.json`; files[m] = existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : { v: 1, about: ABOUT, days: {} }; } return files[m]; };
   let wrote = 0;
   for (; d <= ready; d++) {
-    if (file(dayStr(d)).days[dayStr(d)]) continue;
-    const a0 = d * DAY, a1 = a0 + DAY, out = { cov: {}, s: {} };
+    const had = file(dayStr(d)).days[dayStr(d)];
+    if (had && (had.r === 2 || d <= first)) continue; // written with the old restock rule: redo it once while the history still covers the whole day
+    const a0 = d * DAY, a1 = a0 + DAY, out = { cov: {}, s: {}, r: 2 };
     for (const c of Object.keys(ranges)) { const m = covered(c, a0, a1); if (m) out.cov[c] = m; }
     for (const k of keys) {
-      const a = h.s[k], ev = []; let inS = 0, seen = false, zeroAt = null;
+      const a = h.s[k], ev = [], cap = capOf(a); let inS = 0, seen = false, zeroAt = null;
       for (let i = 0; i < a.length; i += 2) {
         const t = a[i], q = a[i + 1], tp = i ? a[i - 2] : null, pq = i ? a[i - 1] : null, hole = tp != null && t - tp > GAP;
         if (hole) zeroAt = null; // a restock and sell-out could hide in the hole
         if (tp != null && !hole && pq > 0) inS += Math.max(0, Math.min(a1, t) - Math.max(a0, tp)); // stock pq held from tp to t
         if (t >= a0 && t < a1) seen = true;
-        if (tp != null && q > pq + Math.max(25, pq * 0.25)) {
+        if (tp != null && rise(pq, q, cap)) {
           if (t >= a0 && t < a1) {
             let lasted = null, j = i + 2;
             for (; j < a.length; j += 2) { if (a[j] - a[j - 2] > GAP) break; if (a[j + 1] === 0) { lasted = a[j] - t; break; } }
