@@ -1,12 +1,13 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.8.2
+// @version      1.9.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
 // @connect      api.torn.com
 // @connect      raw.githubusercontent.com
+// @connect      ffscouter.com
 // @run-at       document-end
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-war-radar.user.js
@@ -51,7 +52,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.8.2"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.9.0"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -130,7 +131,8 @@
   // ---------- Settings ----------
   const old = LS.get("tah_war", {}); // carry over watched targets and settings from the Torn Addons war radar
   const st = Object.assign({ on: false, offAt: 0, fid: old.fid || "", alertSec: old.alertSec || 20, every: old.every || 30, stars: old.stars || [],
-    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, mode: "war", auto: [], noauto: [], logRepo: "WazUpArcher1/torn-stock-log" }, LS.get("twr_cfg", {}));
+    aHosp: "star", aLand: "star", aMed: "star", autoOn: true, mode: "war", auto: [], noauto: [], logRepo: "WazUpArcher1/torn-stock-log", hrsSort: "stats" }, LS.get("twr_cfg", {}));
+  if (!st.sortV2) { if (st.hrsSort === "level") st.hrsSort = "stats"; st.sortV2 = 1; }
   const save = () => LS.set("twr_cfg", st);
   if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
 
@@ -183,6 +185,7 @@
   const myFid = () => (mine && mine.fid) || 0;
   // Someone in your own faction: shown, but never starred or alerted.
   const isMine = id => { const f = facs[myFid()]; return !!(f && f.members[id]); };
+  const isEnemy = id => { const f = facs[enemyId()]; return !!(f && f.members[id]); };
 
   async function pollFaction(fid) {
     const d = await api(`v2/faction/${fid}/members`);
@@ -273,6 +276,55 @@
     });
     A.polls++; A.first = A.first || t; A.last = t;
     LS.set("twr_act_" + fid, A);
+  }
+  // ---------- Battle stat estimates (FF Scouter) ----------
+  // From FF Scouter's own cache on this device (no key, no calls), or with your FFScouter key from ffscouter.com.
+  let ffs = LS.get("twr_ffs", {}), ffsV = 0, ffErr = "", ffCacheAt = 0; // ffs: { id: { bs, ff, t (FFScouter's update, s) } }
+  const ffKey = () => String(LS.get("twr_ffkey", "") || "");
+  const bsTxt = n => !n ? "" : n >= 1e12 ? (n / 1e12).toFixed(n < 1e13 ? 1 : 0) + "t" : n >= 1e9 ? (n / 1e9).toFixed(n < 1e10 ? 1 : 0) + "b"
+    : n >= 1e6 ? (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + "m" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(Math.round(n));
+  function keepFF(r) {
+    const id = String((r && r.player_id) || ""), bs = Number(r && r.bs_estimate) || 0; if (!id || !bs) return false;
+    const t = Number(r.last_updated) || 0, o = ffs[id];
+    if (o && o.t >= t && o.bs === bs) return false;
+    ffs[id] = { bs, ff: Number(r.fair_fight) || 0, t }; return true;
+  }
+  function saveFF() {
+    const ids = Object.keys(ffs); if (ids.length > 600) ids.sort((a, b) => ffs[a].t - ffs[b].t).slice(0, ids.length - 600).forEach(k => delete ffs[k]);
+    LS.set("twr_ffs", ffs); ffsV++;
+  }
+  async function readFFCache(ids) {
+    if (!ids.length || !window.indexedDB || Date.now() - ffCacheAt < 2 * 60e3) return; ffCacheAt = Date.now();
+    try { if (indexedDB.databases) { const l = await indexedDB.databases(); if (!l.some(d => d.name === "FFSV3-cache")) return; } } catch (e) {}
+    const db = await new Promise(res => {
+      let r; try { r = indexedDB.open("FFSV3-cache"); } catch (e) { return res(null); }
+      r.onupgradeneeded = () => { try { r.transaction.abort(); } catch (e) {} }; // not there: never create it
+      r.onsuccess = () => res(r.result); r.onerror = () => res(null); r.onblocked = () => res(null);
+    });
+    if (!db) return;
+    try {
+      if (!db.objectStoreNames.contains("cache")) return;
+      const store = db.transaction("cache", "readonly").objectStore("cache");
+      const one = k => new Promise(res => { try { const q = store.get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch (e) { res(null); } });
+      let n = 0;
+      for (const id of ids) { const r = (await one(Number(id))) || (await one(String(id))); if (r && keepFF(r)) n++; }
+      if (n) saveFF();
+    } catch (e) {} finally { db.close(); }
+  }
+  async function loadFF(fid) {
+    const f = facs[fid]; if (!f) return;
+    const ids = Object.keys(f.members);
+    await readFFCache(ids).catch(() => {});
+    const key = ffKey(); if (!/^[A-Za-z0-9]{16}$/.test(key)) return;
+    const at = "twr_ffat_" + fid; if (Date.now() - LS.get(at, 0) < 6 * 36e5) return;
+    const need = ids.filter(id => !ffs[id] || Date.now() / 1000 - ffs[id].t > 3 * 86400).slice(0, 200);
+    LS.set(at, Date.now()); if (!need.length) return;
+    try {   // your FFScouter key goes to ffscouter.com only
+      const txt = await getText(`https://ffscouter.com/api/v1/get-stats?key=${encodeURIComponent(key)}&targets=${need.join(",")}`);
+      const d = txt ? JSON.parse(txt) : null;
+      if (!d || d.error) { ffErr = d ? `FFScouter: ${d.error}` : "FFScouter didn't answer"; LS.set(at, Date.now() - 6 * 36e5 + 10 * 60e3); return; }
+      (Array.isArray(d) ? d : Object.values(d)).forEach(keepFF); ffErr = ""; saveFF();
+    } catch (e) { ffErr = "Couldn't reach ffscouter.com"; LS.set(at, Date.now() - 6 * 36e5 + 10 * 60e3); }
   }
   // ---------- Always-on log (optional) ----------
   // war.json from your GitHub repo: the same per-member, per-day hour masks, logged every 10 minutes by the GitHub job
@@ -367,12 +419,21 @@
       ${remoteLine(A)}
       <button type="button" data-twr="hrsList" style="margin-top:6px">${hrsList ? "Hide members" : `Each member (${per.length})`}</button>`;
     if (hrsList) {
-      // Members most likely offline right now first.
+      // Highest level first (like Torn's faction page), or most likely offline right now first.
       const cur = p => { const r = rate(p.loc[nowH]); return r == null ? 2 : r; };
-      out += `<div class="mem">` + per.sort((a, b) => cur(a) - cur(b)).map(p => {
+      const lv = id => { let l = 0; Object.values(facs).forEach(f => { const m = f.members && f.members[id]; if (m && Number(m.level) > l) l = Number(m.level); }); return l; };
+      per.forEach(p => { p.lv = lv(p.id); });
+      per.forEach(p => { p.bs = (ffs[p.id] && ffs[p.id].bs) || 0; });
+      const by = ["stats", "level", "off"].includes(st.hrsSort) ? st.hrsSort : "stats", known = per.filter(p => p.bs).length;
+      const name = (a, b) => String(a.name).localeCompare(String(b.name));
+      per.sort(by === "stats" ? (a, b) => b.bs - a.bs || b.lv - a.lv || name(a, b) : by === "level" ? (a, b) => b.lv - a.lv || name(a, b) : (a, b) => cur(a) - cur(b));
+      const sb = (v, x) => `<button type="button" data-twr="hsort" data-v="${v}"${by === v ? ' class="on"' : ""}>${x}</button>`;
+      out += `<div class="hs"><span class="m">Sort:</span>${sb("stats", "Stats")}${sb("level", "Level")}${sb("off", "Offline now")}</div>`
+        + `<div class="m">${known ? `Stats: ${known} of ${per.length} estimated by FF Scouter` : "No stat estimates yet: open the enemy's faction page with FF Scouter on, or add your FFScouter key in ⚙"}${ffErr ? ` · ${esc(ffErr)}` : ""}</div>`;
+      out += `<div class="mem">` + per.map(p => {
         const cells = p.loc.map(([a, o], h) => `<i style="background:${o ? `rgba(255,138,101,${(0.12 + 0.88 * a / o).toFixed(2)})` : "#2a2f37"}${h === nowH ? ";outline:1px solid #fff" : ""}"></i>`).join("");
         const q = quietRun(p.loc);
-        return `<div class="mr"><span class="nm">${esc(p.name)}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
+        return `<div class="mr"><span class="nm">${esc(p.name)}</span><span class="lv">${p.bs && by !== "level" ? bsTxt(p.bs) : p.lv ? `<span class="lvl">L${p.lv}</span>` : ""}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
       }).join("") + "</div>";
     }
     return out;
@@ -451,7 +512,8 @@
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
       await checkHomes();
       await loadRemote().catch(() => {});
-      if (pg.kind === "profile" && pg.id) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
+      { const e2 = enemyId(); if (e2 && facs[e2]) await loadFF(e2).catch(() => {}); }
+      if (pg.kind === "profile" && pg.id && isEnemy(pg.id)) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
     } catch (e) { err = e === "sleep" ? "" : e.message; }
     busy = false;
     paint();
@@ -494,6 +556,8 @@
     .twr-bar button.on2{background:#2f4a6b;border-color:#2f4a6b}
     .twr-bar .mem{margin-top:6px} .twr-bar .mr{display:flex;align-items:center;gap:4px;height:15px;font-size:11px}
     .twr-bar .mr .nm{width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none} .twr-bar .mr .cells{display:flex;gap:1px;flex:none}
+    .twr-bar .mr .lv{width:30px;flex:none;text-align:right;color:#e6c35c;font-size:10px;margin-right:2px} .twr-bar .mr .lvl{color:#7d8794}
+    .twr-bar .hs{display:flex;gap:6px;align-items:center;margin-top:6px} .twr-bar .hs button{padding:2px 8px;font-size:11px} .twr-bar .hs button.on{background:#2b4a6b;border-color:#2b4a6b}
     .twr-bar .mr i{display:block;width:7px;height:11px;border-radius:1px} .twr-bar .mr .q{color:#7ddc8f;font-size:10px;white-space:nowrap}
     .twr-bar .sums{font-size:12px;color:#c9d1db;line-height:1.5} .twr-bar .sum b{color:#e8edf3;display:inline-block;min-width:38px}
     .twr-bar .sum .ok{color:#7ddc8f} .twr-bar .sum .h{color:#ff9a9a} .twr-bar .sum .aw{color:#9cc4ff}
@@ -558,7 +622,7 @@
     });
   }
   function bar() {
-    const pg = page(); if (pg.kind === "other") { const old = document.querySelector(".twr-bar"); if (old) old.remove(); return; }
+    const pg = page(); if (pg.kind === "other" || (pg.kind === "profile" && !isEnemy(pg.id))) { const old = document.querySelector(".twr-bar"); if (old) old.remove(); return; }
     let el = document.querySelector(".twr-bar");
     if (!el) {
       el = document.createElement("div"); el.className = "twr-bar";
@@ -604,7 +668,7 @@
     const hb = el.querySelector('[data-twr="hrs"]'), hp = el.querySelector(".hrs");
     hb.style.display = pg.kind === "profile" || !enemyId() ? "none" : "";
     hb.className = el.classList.contains("hopen") ? "on2" : "";
-    if (el.classList.contains("hopen")) { const A = enemyId() && actFor(enemyId()), k = [A && A.last, new Date().getHours(), hrsList, remote && remote.got].join(":"); if (hp._k !== k) { hp._k = k; hp.innerHTML = hoursHTML(); } }
+    if (el.classList.contains("hopen")) { const A = enemyId() && actFor(enemyId()), k = [A && A.last, new Date().getHours(), hrsList, st.hrsSort, ffsV, ffErr, remote && remote.got].join(":"); if (hp._k !== k) { hp._k = k; hp.innerHTML = hoursHTML(); } }
     // Settings only change when you change them, and never while you're typing in one.
     const set = el.querySelector(".set");
     const opt = k => [["off", "Off"], ["star", "★ watched"], ["all", "Every enemy"]].map(([v, x]) => `<option value="${v}"${st[k] === v ? " selected" : ""}>${x}</option>`).join("");
@@ -612,6 +676,7 @@
         <label for="twr-mode">Radar <span class="m">(Wars only = asleep until your faction has a war)</span></label><select id="twr-mode" data-twr-f="mode"><option value="war"${mode() === "war" ? " selected" : ""}>Wars only</option><option value="always"${mode() === "always" ? " selected" : ""}>Always</option><option value="off"${mode() === "off" ? " selected" : ""}>Off</option></select>
         <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
         <label for="twr-repo">Always-on log <span class="m">(your GitHub repo, blank = off)</span></label><input id="twr-repo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="logRepo" value="${esc(st.logRepo)}" placeholder="owner/repo">
+        <label for="twr-ffk">FFScouter key <span class="m">(optional, only sent to ffscouter.com${ffKey() ? "; 0 = remove" : ""})</span></label><input id="twr-ffk" type="password" maxlength="16" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="ffkey" placeholder="${ffKey() ? "saved" : "16 characters"}">
         <label for="twr-auto">Auto-★ enemies who are online</label><select id="twr-auto" data-twr-f="autoOn"><option value="1"${st.autoOn ? " selected" : ""}>On</option><option value="0"${st.autoOn ? "" : " selected"}>Off</option></select>
         ${ALERTS.map(([k, label]) => `<label for="twr-${k}">Alert: ${label}</label><select id="twr-${k}" data-twr-f="${k}">${opt(k)}</select>`).join("\n        ")}
         <label for="twr-as">Seconds of warning <span class="m">(hospital and landing)</span></label><input id="twr-as" type="number" inputmode="numeric" data-twr-f="alertSec" value="${esc(st.alertSec)}">
@@ -749,6 +814,7 @@
     if (b.dataset.twr === "gear") document.querySelector(".twr-bar").classList.toggle("open");
     if (b.dataset.twr === "hrs") { document.querySelector(".twr-bar").classList.toggle("hopen"); bar(); }
     if (b.dataset.twr === "hrsList") { hrsList = !hrsList; bar(); }
+    if (b.dataset.twr === "hsort") { st.hrsSort = ["stats", "level", "off"].includes(b.dataset.v) ? b.dataset.v : "stats"; save(); bar(); }
   }, true);
   document.addEventListener("change", e => {
     const f = e.target.dataset && e.target.dataset.twrF; if (!f) return;
@@ -757,6 +823,11 @@
     else if (f === "fid") { st.fid = v; war = null; LS.del("twr_war"); }
     else if (f === "mode") st.mode = ["war", "always", "off"].includes(v) ? v : "war";
     else if (f === "logRepo") { st.logRepo = v; remote = null; LS.del("twr_remote"); }
+    else if (f === "ffkey") {
+      if (/^[A-Za-z0-9]{16}$/.test(v)) { LS.set("twr_ffkey", v); Object.keys(localStorage).filter(k => k.startsWith("twr_ffat_")).forEach(k => LS.del(k)); }
+      else if (v === "0") LS.del("twr_ffkey");
+      e.target.value = ""; ffErr = "";
+    }
     else if (f === "alertSec") st.alertSec = Math.max(5, Math.min(300, Number(v) || 20));
     else if (f === "every") st.every = Math.max(15, Math.min(300, Number(v) || 30));
     else if (ALERTS.some(([k]) => k === f)) st[f] = ["off", "star", "all"].includes(v) ? v : "star";

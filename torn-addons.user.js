@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.60.3
+// @version      1.60.4
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5932,7 +5932,7 @@
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
-      intro: "A separate script for wars. On the war page, faction pages and profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
+      intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
       s: [
         ["Mode", gT([["Wars only", "Asleep until your faction has a war or one is coming: one check every 30 minutes. It wakes by itself and sleeps again after the war"], ["Always", "On all the time"], ["Off", "No calls at all"]])
           + gP("Switch it on the 🎯 row in this menu, or in the radar's ⚙.")],
@@ -5942,8 +5942,9 @@
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")],
         ["Hours", gP("Enemy activity by hour, your time, logged every 10 minutes while there's a war. Each check also shows when every enemy last did anything, so hours you're away fill in too. Grey bars = little data yet. Each member: brighter = more often active; off = their usual offline hours.")
+          + gP("Sort: Stats = strongest first by FF Scouter's battle stat estimate (gold, e.g. 2.4b); members with no estimate follow by level (grey L90). Level = like Torn's faction page. Offline now = most likely offline right now first.")
           + gP("Always-on log (optional): a GitHub job checks the enemy every 10 minutes around the clock with its own Public Only key, and the radar adds those hours.")],
-        ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
+        ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["FFScouter key", "Optional. Blank = estimates FF Scouter has already shown on this device (no calls). With the key you registered at ffscouter.com, the whole enemy faction is fetched at most every 6 hours. Only sent to ffscouter.com"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
       ] },
   ];
   const guideBody = g => (g.intro ? gP(g.intro) : "") + g.s.map(([h, t], i) => `<details class="gs" data-k="gs-${g.id}-${i}"><summary>${h}</summary><div class="gb">${t}</div></details>`).join("");
@@ -5999,7 +6000,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.60.3";
+  const GM_VERSION = "1.60.4";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
