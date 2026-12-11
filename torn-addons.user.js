@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.62.2
+// @version      1.62.3
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5490,8 +5490,8 @@
         const inputs = [...wrap.querySelectorAll("input")].filter(i => i.type !== "checkbox" && !i.closest(".tah-bz"));
         if (!inputs.length) return;
         // Add page: the Qty box (any other box in the row, outside the price) and how many you hold ("x22 Edelweiss").
-        const qty = [...row.querySelectorAll("input")].find(i => i.type !== "checkbox" && i.type !== "hidden" && !wrap.contains(i) && !i.closest(".tah-bz")) || null;
-        const t = [...row.querySelectorAll("*")].filter(e => !e.closest(".tah-bz") && !e.querySelector("input") && e.childElementCount === 0).map(e => e.textContent).join(" ");
+        const qty = [...row.querySelectorAll("input")].find(i => i.type !== "checkbox" && i.type !== "hidden" && !wrap.contains(i) && !i.closest(".tah-bz, .tah-bzq")) || null;
+        const t = [...row.querySelectorAll("*")].filter(e => !e.closest(".tah-bz, .tah-bzq") && !e.querySelector("input") && e.childElementCount === 0).map(e => e.textContent).join(" ");
         const hm = /(?:^|\s)x\s?(\d[\d,]*)\s/i.exec(" " + t + " "), have = hm ? Number(hm[1].replace(/,/g, "")) : 0;
         rows.push({ row, id: Number(m[1]), wrap, inputs, qty, have });
       });
@@ -5502,10 +5502,24 @@
       if (!tag) { tag = document.createElement("div"); tag.className = "tah-bz"; r.wrap.appendChild(tag); }
       const mv = mvOf(r.id), cur = num(vis(r).value), low = lowOf(r.id), sg = suggest(r.id, mv), c = px[r.id];
       const bad = under(cur, mv);
-      const miss = c && !low ? (c.ie && (c.we || !st.wv) ? " · lookup failed" : " · none found") : "";
-      const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}<span>${low ? `Lowest ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : ""}${miss}</span>`
-        + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}${route() === "add" && r.qty && r.have > 1 ? `<button type="button" data-tahqty="${r.have}">All ${H.fmt(r.have)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
+      const failed = c && !low && c.ie && (c.we || !st.wv);
+      // The label only when it adds to Fill: Fill is market value but someone is listed lower, or there's no Fill.
+      const label = !sg ? (low ? `Lowest ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : "") : low && low !== sg && low !== sg + cutAmt() ? `Lowest ${H.money(low)}` : "";
+      const note = label + (failed ? `${label ? " · " : ""}lookup failed` : "");
+      const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
+        + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
       if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
+      // All N under the Qty box (Add page): in the Qty box's own column of the row.
+      let qt = r.row.querySelector(".tah-bzq");
+      if (route() === "add" && r.qty && r.have > 1) {
+        if (!qt) {
+          let cell = r.qty; while (cell.parentElement && cell.parentElement !== r.row && !cell.parentElement.contains(r.wrap)) cell = cell.parentElement;
+          qt = document.createElement("div"); qt.className = "tah-bzq";
+          cell === r.qty ? r.qty.insertAdjacentElement("afterend", qt) : cell.appendChild(qt);
+        }
+        const qh = `<button type="button" data-tahqty="${r.have}">All ${H.fmt(r.have)}</button>`;
+        if (qt.dataset.h !== qh) { qt.dataset.h = qh; qt.innerHTML = qh; }
+      } else if (qt) qt.remove();
       const box = vis(r), want = bad ? "2px solid #ff7b6b" : "";
       if (box.style.outline !== want) box.style.outline = want;
     }
@@ -5541,10 +5555,10 @@
       document.addEventListener("input", e => { const row = e.target && e.target.closest && e.target.closest("[data-tahbz]"); if (row && !e.target.closest(".tah-bz")) run(); }, true);
       // Only our own buttons under a price box; every other tap on the page is left alone. The presses before the click
       // stop here too, or Torn's row can redraw on touch and the tap is lost.
-      const ours = e => e.target && e.target.closest && e.target.closest(".tah-bz button");
+      const ours = e => e.target && e.target.closest && e.target.closest(".tah-bz button, .tah-bzq button");
       ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"].forEach(t => document.addEventListener(t, e => { if (ours(e)) e.stopPropagation(); }, true));
       document.addEventListener("click", e => {
-        const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlist], .tah-bz [data-tahqty]"); if (!b) return;
+        const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlist], .tah-bzq [data-tahqty]"); if (!b) return;
         e.preventDefault(); e.stopPropagation();
         const row = b.closest("[data-tahbz]"), r = row && rowsOnPage().find(x => x.row === row); if (!r) return;
         if (b.dataset.tahlist) {
@@ -5706,8 +5720,10 @@
   .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
   .tah button.bzput{padding:4px 8px;border-radius:999px;border:0;background:var(--ac);color:#141516;font-weight:700;font-size:12px;white-space:nowrap} .tah button.bzput.bad{background:var(--bad);color:#fff}
-  .tah-bz button[data-tahlist],.tah-bz button[data-tahqty]{background:#32373c!important;color:#eceae6!important}
-  .tah-bz button{touch-action:manipulation;position:relative;z-index:2}
+  .tah-bz button[data-tahlist]{background:#32373c!important;color:#eceae6!important}
+  .tah-bz button,.tah-bzq button{touch-action:manipulation;position:relative;z-index:2}
+  .tah-bzq{display:block!important;margin-top:6px;text-align:left}
+  .tah-bzq button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#32373c!important;color:#eceae6!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important;white-space:nowrap}
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
 
   .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
@@ -6079,7 +6095,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.62.2";
+  const GM_VERSION = "1.62.3";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
