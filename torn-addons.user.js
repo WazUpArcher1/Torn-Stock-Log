@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.61.0
+// @version      1.62.2
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3633,6 +3633,21 @@
           return { gen: Math.max(0, num(t[2]) - num(t[1])), flower: extra("flower"), plushie: extra("plushie") };
         }
         const capTotal = c => c ? c.gen + c.flower + c.plushie : null;
+        // Torn's newer travel page: an inventory strip with one slot per item you carry ("Bearer Bond slot 2" + its
+        // picture). Items already bought here, by item ID: Map(id -> count).
+        const invPanel = () => document.querySelector("#travel-root ul[class*='inventoryPanel'], #travel-root [class*='inventoryPanel']");
+        function boughtHere() {
+          const m = new Map(), panel = invPanel(); if (!panel) return m;
+          panel.querySelectorAll("button[aria-label]").forEach(b => {
+            if (b.closest(".ttp, #ttp-shopbar") || /^empty|empty slot/i.test(b.getAttribute("aria-label"))) return;
+            const img = b.querySelector("img[src*='/images/items/']"); if (!img || !img.getAttribute("alt")) return;
+            const id = Number((/\/images\/items\/(\d+)\//.exec(img.getAttribute("src")) || [])[1]);
+            if (id) m.set(id, (m.get(id) || 0) + 1);
+          });
+          return m;
+        }
+        // Changes when you buy or sell (either layout): the plan is worked out again.
+        const slotKey = () => JSON.stringify([capLeft(), [...boughtHere()]]);
         // Hands out the free slots: flowers and plushies use their extra slots first, then the general ones.
         function slotter(c) {
           const left = c && Object.assign({}, c);
@@ -3722,14 +3737,16 @@
           const l = shelf ? here() : before;
           // #65 The item the plan came for isn't on the shelf, so the best load from what is there takes over.
           const gone = wanted && shelf && shelf.has(wanted.id) && shelf.get(wanted.id) < 1 && !l.picks.some(p => p.it.id === wanted.id) ? wanted : null;
-          if (!l.picks.length) return { code: w.code, main: [], backup: [], l, gone };
-          const cap = capLeft(), take = slotter(cap);
-          const main = [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).map(p => ({ it: p.it, n: take(p) })).filter(p => p.n > 0);
+          if (!l.picks.length) return { code: w.code, main: [], backup: [], got: [], l, gone, capKey: slotKey() };
+          const cap = capLeft(), take = slotter(cap), have = boughtHere();
+          // Already bought here (newer page): only the rest is still to buy.
+          const got = l.picks.filter(p => have.get(p.it.id) > 0).map(p => ({ it: p.it, n: Math.min(p.n, have.get(p.it.id)) }));
+          const main = [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).map(p => ({ it: p.it, n: take({ it: p.it, n: Math.max(0, p.n - (have.get(p.it.id) || 0)) }) })).filter(p => p.n > 0);
           // Waiting here for a restock (the Plan's "Wait ~Xm"): the backup is the best load from what's on the shelf now.
           const wt = l.wait > 0 && l.risk ? { it: (l.risk.wait && l.risk.wait.it) || (l.risk.top && l.risk.top.it), wait: l.wait } : null;
           const b = wt && wt.it ? withRisk(loadout(w.code, s, null, new Set([wt.it.id])), s, 0) : l.risk && l.risk.backup, take2 = slotter(cap);
-          const backup = b && b.picks ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
-          return { code: w.code, main, backup, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), capKey: JSON.stringify(cap), gone, shelf: !!shelf };
+          const backup = !main.length ? [] : b && b.picks ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id) && !have.has(p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
+          return { code: w.code, main, backup, got, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), capKey: slotKey(), gone, shelf: !!shelf };
         }
         function annotate() {
           const p = shopUI.plan; if (!p) return;
@@ -3764,8 +3781,9 @@
           const noInput = (p.mainFound || []).some(x => x.found && !x.input);
           const wIt = p.gone || p.main.map(x => x.it).find(it => qtyNow(p.code, it.id) === 0) || null, wOn = wIt && watching(p.code, wIt.id);
           const wB = wIt ? `<button type="button" data-b="watch" data-id="${wIt.id}"${wOn ? ' class="pri"' : ""}>${wOn ? "🔔 Alert on ✓" : "🔔 Alert when back"}</button>` : "";
-          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
-            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>
+          const gotTxt = (p.got || []).length ? `<div class="m">Bought: ${list(p.got)} ✓</div>` : "";
+          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${(p.got || []).length ? `plan bought: ${list(p.got)} ✓` : p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
+            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>${gotTxt}
               ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
               <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
         }
@@ -3800,7 +3818,12 @@
             forms: [...document.querySelectorAll("form[id]")].slice(0, 10).map(f => f.id), cap: capLeft(), plan: p.main.map(x => x.it.name), items: hits,
             // The carry-slot grid at the top of the page (to count free slots on Torn's newer layout).
             slots: [...document.querySelectorAll("[class*='slot' i], [class*='inventory' i], [class*='carry' i], [class*='capacity' i], [class*='grid' i]")].filter(e => !e.closest(".ttp, #ttp-shopbar") && e.children.length >= 4).slice(0, 3)
-              .map(e => ({ chain: chain(e), kids: e.children.length, withImg: [...e.children].filter(c => c.querySelector("img")).length, html: cut(e, 1500) })) };
+              .map(e => ({ chain: chain(e), kids: e.children.length, withImg: [...e.children].filter(c => c.querySelector("img")).length, html: cut(e, 1500) })),
+            // Newer page: each slot of the inventory strip, [button label, picture's alt, picture, slot classes], and what's around it.
+            inv: (() => { const pn = invPanel(); if (!pn) return null;
+              return { label: pn.getAttribute("aria-label"), bought: [...boughtHere()], near: (pn.parentElement && pn.parentElement.textContent || "").replace(/\s+/g, " ").slice(0, 200),
+                slots: [...pn.children].map(li => { const b = li.querySelector("button"), im = li.querySelector("img");
+                  return [b && b.getAttribute("aria-label"), im && im.getAttribute("alt"), im && (im.getAttribute("src") || "").replace(/^.*\/images\//, ""), String(li.className || "").slice(0, 60) + " / " + String((b && b.className) || "").slice(0, 60)]; }) }; })() };
           const txt = JSON.stringify(info, null, 1);
           const done = () => { btn.textContent = "Copied"; };
           (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(txt) : Promise.reject()).then(done).catch(() => {
@@ -3830,10 +3853,10 @@
           annotate();
           // Torn redraws the shop as you use it, so re-apply marks after changes (for 15 minutes).
           // Cheap check first: only redo the marks if one is missing or something wasn't found yet.
-          const needed = () => { const p = shopUI.plan; if (!p.mainFound) return true; if (p.capKey !== JSON.stringify(capLeft())) return true; /* you bought or sold something */ const f = p.mainFound.filter(x => x.found).length; return f < p.main.length || p.mainFound.some(x => x.found && !x.input) || document.querySelectorAll(".ttp-hl").length < f; };
+          const needed = () => { const p = shopUI.plan; if (!p.mainFound) return true; if (p.capKey !== slotKey()) return true; /* you bought or sold something */ const f = p.mainFound.filter(x => x.found).length; return f < p.main.length || p.mainFound.some(x => x.found && !x.input) || document.querySelectorAll(".ttp-hl").length < f; };
           shopUI.obs = new MutationObserver(() => { clearTimeout(shopUI.timer); shopUI.timer = setTimeout(() => { if (!needed()) return; shopUI.obs.disconnect();
             // Slots changed (you bought or sold): work the plan out again and redo the marks from scratch.
-            if (shopUI.plan.capKey !== JSON.stringify(capLeft())) {
+            if (shopUI.plan.capKey !== slotKey()) {
               const np = shopPlan();
               if (np) { document.querySelectorAll(".ttp-badge").forEach(e => e.remove()); document.querySelectorAll(".ttp-hl, .ttp-hl2").forEach(e => e.classList.remove("ttp-hl", "ttp-hl2")); shopUI.plan = np; shopUI.note = ""; }
             }
@@ -5016,7 +5039,7 @@
   // =====================================================================
   HUB.add((function () {
     const H = HUB;
-    const DEF = { sort: "happy", minDays: "", maxDay: "", hours: 8, air: true, cur: { happy: "", rent: "", upkeep: "", days: "", air: "" }, staff: {}, jumpOn: false, jumpDays: "" };
+    const DEF = { sort: "happy", minDays: "", maxDay: "", minHappy: "", alert: false, seen: [], hours: 8, air: true, cur: { happy: "", rent: "", upkeep: "", days: "", air: "" }, staff: {}, jumpOn: false, jumpDays: "" };
     // Staff a tenant can hire (paid daily by whoever lives there), from the Torn wiki: [level, happy, $ per day].
     // Maid and Pilot prices checked in game Nov 29. The wiki's Doctor and Pilot happy values are less certain.
     const STAFF = [
@@ -5123,6 +5146,30 @@
       r.ok = !!(r.happy && r.daily != null);
       return r;
     }
+    // ---- Filters (the list and the alert) ----
+    const dailyOf = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : ((data && data.baseUpkeep) || 0));
+    function filtered(list) {
+      const sh = staffSum()[0];
+      let rows = list.filter(r => r.perDay != null && r.happy);
+      if (st.air) rows = rows.filter(r => r.air !== false);
+      if (Number(st.minDays) > 0) rows = rows.filter(r => r.days == null || r.days >= Number(st.minDays));
+      if (Number(st.maxDay) > 0) rows = rows.filter(r => dailyOf(r) <= Number(st.maxDay));
+      if (Number(st.minHappy) > 0) rows = rows.filter(r => r.happy + sh >= Number(st.minHappy));
+      return rows;
+    }
+    // ---- 🔔 Lease alert ----
+    const sigOf = r => [r.happy, r.perDay, r.days, r.cost].join(":");
+    const alertReady = () => Number(st.maxDay) > 0 || Number(st.minHappy) > 0;
+    function alertCheck() {
+      if (!st.alert || !data || !alertReady()) return H.banner("isle-alert", null);
+      const sh = staffSum()[0], seen = new Set(st.seen || []);
+      const fresh = filtered(data.list).filter(r => !seen.has(sigOf(r))).sort((a, b) => dailyOf(a) / (a.happy + sh) - dailyOf(b) / (b.happy + sh));
+      if (!fresh.length) return H.banner("isle-alert", null);
+      const one = r => `${H.fmt(r.happy + sh)} happy · ${H.money(dailyOf(r))}/day${r.days ? ` · ${H.fmt(r.days)}d` : ""}${r.air ? " ✈" : r.air == null ? " ✈ ?" : ""}`;
+      H.banner("isle-alert", `<span class="t"><b>🏝️ ${fresh.length} island${fresh.length === 1 ? "" : "s"} for lease match</b><small>${fresh.slice(0, 2).map(one).join("<br>")}${fresh.length > 2 ? `<br>+${fresh.length - 2} more` : ""}</small></span>`
+        + `<a href="https://www.torn.com/properties.php?step=rentalmarket#/property=${data.pid}">Rental market</a>`,
+        { sound: true, onDismiss: () => { st.seen = (st.seen || []).concat(fresh.map(sigOf)).slice(-300); save(); } });
+    }
     let loadingJump = false;
     function jumpCard(jReady, j0, cj, jDays, rows, jumpAt, daily, cur) {
       if (!st.jumpOn) return `<div class="card"><div class="r1"><b>Happy jump</b><button type="button" class="pri" data-a="jumpOn">Use my happy jump</button></div></div>`;
@@ -5186,12 +5233,9 @@
       const cj = cur.ok ? jumpRaw(cur.happy) : null, j0 = jumpAt(0); // your lease's happy from Torn already has your staff
       const jDays = Number(st.jumpDays) > 0 ? Number(st.jumpDays) : j0 ? Math.max(1, Math.ceil(j0.xan * j0.cd / 24 * 2) / 2) : 1;
       const daily = r => r.perDay == null ? null : r.perDay + (r.upkeep != null ? r.upkeep : (data.baseUpkeep || 0));
-      let rows = data.list.filter(r => r.perDay != null && r.happy);
-      const total = rows.length;
-      if (st.air) rows = rows.filter(r => r.air !== false);
-      const withAir = rows.length;
-      if (Number(st.minDays) > 0) rows = rows.filter(r => r.days == null || r.days >= Number(st.minDays));
-      if (Number(st.maxDay) > 0) rows = rows.filter(r => daily(r) <= Number(st.maxDay));
+      const listed = data.list.filter(r => r.perDay != null && r.happy), total = listed.length;
+      const withAir = st.air ? listed.filter(r => r.air !== false).length : total;
+      let rows = filtered(data.list);
       const top = Math.max(0, ...rows.map(r => r.happy));
       const per = r => (daily(r) + jsc) / (r.happy + jsh); // with your staff on every island
       const jper = r => { const j = jumpAt(r.happy); return j && j.hap ? (daily(r) + staffSum()[1]) / j.hap : Infinity; };
@@ -5231,10 +5275,13 @@
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
         <div class="card"><div class="r1"><b>Private Islands for rent</b><a href="${market}" style="color:var(--ac)">Rental market ›</a></div>
           <p class="msg">${withAir} of ${total} listed ${st.air ? "have an airstrip" : "shown"}${rows.length !== withAir ? `, ${rows.length} after your filters` : ""} · checked ${H.dur((Date.now() - data.ts) / 1000)} ago</p>
+          <div class="r1"><span>🔔 Alert when one matches</span><button type="button" data-a="alert"${st.alert ? ' class="pri"' : ""}>${st.alert ? "On" : "Off"}</button></div>
+          ${st.alert && !alertReady() ? `<p class="msg err">Set Most per day or Happy at least below.</p>` : st.alert ? `<p class="msg">Checks every 15 min while Torn is open.</p>` : ""}
           ${H.seg("sort", sort, [["happy", "Most happy"], ["day", "$ per day"], ["per", "$ per happy"]].concat(jReady ? [["jump", "$ per jump happy"]] : []))}
           <div class="fg"><label for="tah-ia">Airstrip only</label><input id="tah-ia" type="checkbox" data-f="air"${st.air ? " checked" : ""}>
             <label for="tah-id">Lease at least<span class="h">Days</span></label><input id="tah-id" class="n" type="number" min="0" inputmode="numeric" data-f="minDays" value="${H.esc(st.minDays)}" placeholder="any">
-            <label for="tah-im">Most per day<span class="h">Rent + upkeep</span></label><input id="tah-im" class="n" type="number" min="0" inputmode="numeric" data-f="maxDay" value="${H.esc(st.maxDay)}" placeholder="any"></div></div>
+            <label for="tah-im">Most per day<span class="h">Rent + upkeep</span></label><input id="tah-im" class="n" type="number" min="0" inputmode="numeric" data-f="maxDay" value="${H.esc(st.maxDay)}" placeholder="any">
+            <label for="tah-imh">Happy at least<span class="h">With your staff</span></label><input id="tah-imh" class="n" type="number" min="0" inputmode="numeric" data-f="minHappy" value="${H.esc(st.minHappy)}" placeholder="any"></div></div>
         ${jumpCard(jReady, j0, cj, jDays, rows, jumpAt, daily, cur)}
         ${staffCard()}
         ${curCard(cur)}
@@ -5243,23 +5290,39 @@
     }
     return {
       id: "isle", name: "Island lease", icon: "🏝️", desc: "Private Islands for rent with an airstrip: cost per day and per happy",
+      init() {
+        const tick = () => {
+          const s2 = H.LS.get("tah_isle", {}); st.alert = !!s2.alert; st.seen = s2.seen || []; // another tab may have changed them
+          if (!st.alert) return H.banner("isle-alert", null);
+          if (document.visibilityState === "hidden" || busy) return;
+          const d0 = H.LS.get("tah_isle_data", null);
+          if (d0 && Date.now() - d0.ts < 15 * 60e3) { data = d0; return alertCheck(); } // fresh enough (maybe from another tab)
+          load().then(alertCheck);
+        };
+        setTimeout(tick, 8000);
+        setInterval(tick, 60e3);
+      },
       open() {
         H.panel({ id: "isle", title: "Island <b>Lease</b>", render, refresh: load, guide: "isle",
           onAction(act, el) {
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("isle"); }
             if (act === "curEdit") curOpen = !el.closest("details").open;
             if (act === "staffEdit") staffOpen = !el.closest("details").open;
+            if (act === "alert") {
+              st.alert = !st.alert; if (st.alert) st.seen = []; save(); H.rerender("isle");
+              if (!st.alert) H.banner("isle-alert", null); else if (!data || Date.now() - data.ts > 15 * 60e3) load().then(alertCheck); else alertCheck();
+            }
             if (act === "jumpOn") { st.jumpOn = !st.jumpOn; if (st.jumpOn && st.sort === "per") st.sort = "jump"; save(); H.rerender("isle"); }
           },
           onChange(f, el) {
             if (f.startsWith("cur.")) st.cur[f.slice(4)] = el.value.trim();
             else if (f.startsWith("staff.")) st.staff[f.slice(6)] = el.value;
             else st[f] = el.type === "checkbox" ? el.checked : el.value.trim();
-            save(); H.rerender("isle");
+            save(); H.rerender("isle"); alertCheck();
           } });
         if (!data || Date.now() - data.ts > 15 * 60e3) load();
       },
-      status() { return data ? `${data.list.filter(r => r.air).length} with an airstrip listed · checked ${H.dur((Date.now() - data.ts) / 1000)} ago` : "Private Islands for rent with an airstrip"; },
+      status() { return (st.alert ? "🔔 Alert on · " : "") + (data ? `${data.list.filter(r => r.air).length} with an airstrip listed · checked ${H.dur((Date.now() - data.ts) / 1000)} ago` : "Private Islands for rent with an airstrip"); },
     };
   })());
 
@@ -5425,7 +5488,12 @@
         const row = img.closest('li, div[class*="item___"]'); if (!row || rows.some(r => r.row === row)) return;
         const wrap = row.querySelector('div[class*="price"]'); if (!wrap) return;
         const inputs = [...wrap.querySelectorAll("input")].filter(i => i.type !== "checkbox" && !i.closest(".tah-bz"));
-        if (inputs.length) rows.push({ row, id: Number(m[1]), wrap, inputs });
+        if (!inputs.length) return;
+        // Add page: the Qty box (any other box in the row, outside the price) and how many you hold ("x22 Edelweiss").
+        const qty = [...row.querySelectorAll("input")].find(i => i.type !== "checkbox" && i.type !== "hidden" && !wrap.contains(i) && !i.closest(".tah-bz")) || null;
+        const t = [...row.querySelectorAll("*")].filter(e => !e.closest(".tah-bz") && !e.querySelector("input") && e.childElementCount === 0).map(e => e.textContent).join(" ");
+        const hm = /(?:^|\s)x\s?(\d[\d,]*)\s/i.exec(" " + t + " "), have = hm ? Number(hm[1].replace(/,/g, "")) : 0;
+        rows.push({ row, id: Number(m[1]), wrap, inputs, qty, have });
       });
       return rows;
     }
@@ -5436,7 +5504,7 @@
       const bad = under(cur, mv);
       const miss = c && !low ? (c.ie && (c.we || !st.wv) ? " · lookup failed" : " · none found") : "";
       const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}<span>${low ? `Lowest ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : ""}${miss}</span>`
-        + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
+        + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}${route() === "add" && r.qty && r.have > 1 ? `<button type="button" data-tahqty="${r.have}">All ${H.fmt(r.have)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
       if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
       const box = vis(r), want = bad ? "2px solid #ff7b6b" : "";
       if (box.style.outline !== want) box.style.outline = want;
@@ -5471,15 +5539,19 @@
       window.addEventListener("hashchange", run);
       // Typing a price re-checks that row straight away.
       document.addEventListener("input", e => { const row = e.target && e.target.closest && e.target.closest("[data-tahbz]"); if (row && !e.target.closest(".tah-bz")) run(); }, true);
-      // Only our own buttons under a price box; every other click on the page is left alone.
+      // Only our own buttons under a price box; every other tap on the page is left alone. The presses before the click
+      // stop here too, or Torn's row can redraw on touch and the tap is lost.
+      const ours = e => e.target && e.target.closest && e.target.closest(".tah-bz button");
+      ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"].forEach(t => document.addEventListener(t, e => { if (ours(e)) e.stopPropagation(); }, true));
       document.addEventListener("click", e => {
-        const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlist]"); if (!b) return;
+        const b = e.target && e.target.closest && e.target.closest(".tah-bz [data-tahfill], .tah-bz [data-tahlist], .tah-bz [data-tahqty]"); if (!b) return;
         e.preventDefault(); e.stopPropagation();
         const row = b.closest("[data-tahbz]"), r = row && rowsOnPage().find(x => x.row === row); if (!r) return;
         if (b.dataset.tahlist) {
           const put = v => { const x = r.row.isConnected ? r : rowsOnPage().find(y => y.id === r.id); if (!x) return; (route() === "add" ? x.inputs : [vis(x)]).forEach(inp => setVal(inp, v)); run(); };
           showList(r.id, () => paint(r), put); return;
         }
+        if (b.dataset.tahqty) { if (r.qty) setVal(r.qty, Number(b.dataset.tahqty)); run(); return; }
         const v = Number(b.dataset.tahfill);
         (route() === "add" ? r.inputs : [vis(r)]).forEach(inp => setVal(inp, v));
         run();
@@ -5634,7 +5706,8 @@
   .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
   .tah button.bzput{padding:4px 8px;border-radius:999px;border:0;background:var(--ac);color:#141516;font-weight:700;font-size:12px;white-space:nowrap} .tah button.bzput.bad{background:var(--bad);color:#fff}
-  .tah-bz button[data-tahlist]{background:#32373c!important;color:#eceae6!important}
+  .tah-bz button[data-tahlist],.tah-bz button[data-tahqty]{background:#32373c!important;color:#eceae6!important}
+  .tah-bz button{touch-action:manipulation;position:relative;z-index:2}
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
 
   .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
@@ -5916,7 +5989,8 @@
           + gP("Cheapest happy first lists staff steps by cost per extra happy, with running totals. From the Torn wiki; the Doctor and Pilot happy values are less certain. A pilot is needed to fly from an airstrip.")],
         ["Your lease", gP("Read from Torn. Under Edit, grey numbers are Torn's; type to change them. Days left are already paid for: a new lease doesn't refund them.")],
         ["Happy jump", gP("Each island's happy becomes your jump's base; your Gym jump adds its candy, Erotic DVDs and other happy, and Ecstasy doubles it all, so 500 more base happy is 1,000 more on the jump. Jump every (days) spreads the lease's daily cost over each jump. Best value = the cheapest island per extra stat point over yours.")],
-        ["Sort and filters", gT([["Sort", "Most happy, $ per day, $ per happy, or $ per jump happy"], ["Airstrip only", "Hides islands known to have none"], ["Lease at least", "Days"], ["Most per day", "Rent + upkeep"]])],
+        ["Sort and filters", gT([["Sort", "Most happy, $ per day, $ per happy, or $ per jump happy"], ["Airstrip only", "Hides islands known to have none"], ["Lease at least", "Days"], ["Most per day", "Rent + upkeep"], ["Happy at least", "With your staff"]])],
+        ["🔔 Alert", gP("Off until you turn it on (say, when your lease is nearly up). While on, the rental market is checked every 15 minutes while a Torn page is open, and one banner on any Torn page lists the islands that match your filters (Most per day or Happy at least must be set), cheapest per happy first. × closes it for those islands; it only comes back for a listing it hasn't shown you. Turning the alert on again shows every match again.")],
       ] },
     { id: "baz", icon: "🏪", name: "Bazaar",
       intro: "Checks your bazaar against the market, guards your prices on Torn's bazaar pages, and logs your sales and what has sold out.",
@@ -5927,7 +6001,7 @@
           ["Set", "The exact price Fill types in: lowest − your undercut, or market value (Settings)"],
           ["▸ item", "Tap for its 5 cheapest bazaar and Item Market listings, with sellers. Faded = not seen in the last hour, so not used for Lowest"],
         ])],
-        ["On Torn's bazaar pages", gP("On Manage and Add, each price box gets a Fill button with the Set price and turns red when a price is under the warn %. Fill only types the price; you press Torn's button. A banner warns if a listed item is underpriced.")
+        ["On Torn's bazaar pages", gP("On Manage and Add, each price box gets a Fill button with the Set price and turns red when a price is under the warn %. On Add, All N types the whole amount you hold into Qty. Fill and All only type; you press Torn's button. A banner warns if a listed item is underpriced.")
           + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"], ["−$1 buttons", "In 5 lowest: that listing's price minus your Undercut by. Tap one to type it into the price box. Red = under your warn %"]])],
         ["Sales", gP("Read from your last 100 events (Torn's log has no entry for bazaar sales) and kept here for 30 days. Profit = sale price minus the cheapest abroad price the travel planner knows; — = not sold abroad.")
           + gT([["Fee saved", "What the Item Market's fee (Market tax % in the travel planner, 5%) would have taken from your bazaar sales, added up since your first logged sale. Bazaar sales pay no fee"]])],
@@ -5946,6 +6020,7 @@
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")],
         ["Hours", gP("Enemy activity by hour, your time, logged every 10 minutes while there's a war. Each check also shows when every enemy last did anything, so hours you're away fill in too. Grey bars = little data yet. Each member: brighter = more often active; off = their usual offline hours.")
+          + gP("Next out: once a war has started, a small box at the bottom-left of any Torn page lists the 5 enemies leaving hospital soonest, with a countdown, stat estimate (or level) and Attack, plus how many are ready now. One box, updated in place, no sound. × closes it for the rest of that war; Next out in the War Radar bar brings it back. Hidden on the attack page and when nobody is in hospital. While it's open the enemy is checked every 30 seconds.")
           + gP("Sort: Stats = strongest first by FF Scouter's battle stat estimate (gold, e.g. 2.4b); members with no estimate follow by level (grey L90). Level = like Torn's faction page. Offline now = most likely offline right now first.")
           + gP("Always-on log (optional): a GitHub job checks the enemy every 10 minutes around the clock with its own Public Only key, and the radar adds those hours.")],
         ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["FFScouter key", "Optional. Blank = estimates FF Scouter has already shown on this device (no calls). With the key you registered at ffscouter.com, the whole enemy faction is fetched at most every 6 hours. Only sent to ffscouter.com"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
@@ -6004,7 +6079,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.61.0";
+  const GM_VERSION = "1.62.2";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
