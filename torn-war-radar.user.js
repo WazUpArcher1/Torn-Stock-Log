@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.11.1
+// @version      1.11.2
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -52,7 +52,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.11.1"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.11.2"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -451,13 +451,22 @@
   const tabBtn = (k, v, x, cur) => `<button type="button" data-twr="${k}" data-v="${v}"${cur === v ? ' class="on"' : ""}>${x}</button>`;
   const need = x => `<div class="m">${x}</div>`;
 
+  // Members active in each past hour (UTC hours), from the hourly log: [minute (mid-hour), members], scaled up to the whole
+  // faction when only some members were seen that hour (at least 30%).
+  function hourSeries(A) {
+    const ids = Object.keys(A.m), n = ids.length, cnt = {};
+    ids.forEach(id => Object.entries(A.m[id]).forEach(([day, v]) => { const a = Number(v[0]) || 0, o = Number(v[1]) || 0;
+      for (let h = 0; h < 24; h++) if (o >> h & 1) { const k = Number(day) * 24 + h, c = cnt[k] || (cnt[k] = [0, 0]); c[1]++; if (a >> h & 1) c[0]++; } }));
+    return Object.keys(cnt).map(Number).sort((x, y) => x - y).filter(k => cnt[k][1] >= Math.max(2, n * 0.3)).map(k => [k * 60 + 30, cnt[k][0] / cnt[k][1] * n]);
+  }
   function warTab(e, me) {
-    const tm = Math.round(now() / 60), S = [[me, serFor(me), "#ffa726"], [e, serFor(e), "#ef6f6c"]].filter(x => x[0]);
+    const act = st.wMetric === "active", tm = Math.round(now() / 60);
+    const S = [[me, me && (act ? hourSeries(actFor(me)) : serFor(me)), "#ffa726"], [e, act ? hourSeries(actFor(e)) : serFor(e), "#ef6f6c"]].filter(x => x[0]);
     const first = Math.min(...S.map(x => x[1].length ? x[1][0][0] : tm));
     const all = st.wRange === "all", from = all ? Math.min(first, tm - 60) : tm - 1440;
     const W = 336, L = 18, H = 96, top = 6;
     // 30-minute average: each point the mean of the points within 15 minutes of it.
-    const smooth = P => { if (st.wAvg === "raw") return P; const out = []; let i = 0, j = 0, sum = 0;
+    const smooth = P => { if (act || st.wAvg === "raw") return P; const out = []; let i = 0, j = 0, sum = 0;
       P.forEach(([t]) => { while (j < P.length && P[j][0] <= t + 15) sum += P[j++][1]; while (P[i][0] < t - 15) sum -= P[i++][1]; out.push([t, sum / (j - i)]); }); return out; };
     const lines = S.map(([fid, P, c]) => [fid, smooth(P.filter(p => p[0] >= from - 15)).filter(p => p[0] >= from), c]);
     const ymax = Math.max(2, ...lines.flatMap(x => x[1].map(p => p[1])));
@@ -472,15 +481,16 @@
     }
     lines.forEach(([fid, P, c], k) => {
       let seg = [], segs = [];
-      P.forEach((p, i) => { if (i && p[0] - P[i - 1][0] > 40) { segs.push(seg); seg = []; } seg.push(`${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`); }); segs.push(seg);
+      P.forEach((p, i) => { if (i && p[0] - P[i - 1][0] > (act ? 90 : 40)) { segs.push(seg); seg = []; } seg.push(`${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`); }); segs.push(seg);
       segs.filter(x => x.length).forEach(x => { svg += x.length === 1 ? `<circle cx="${x[0].split(",")[0]}" cy="${x[0].split(",")[1]}" r="1.5" fill="${c}"/>` : `<polyline points="${x.join(" ")}" fill="none" stroke="${c}" stroke-width="${k ? 1.4 : 1.8}" stroke-linejoin="round"/>`; });
     });
     const avg = P => P.length ? P.reduce((x, p) => x + p[1], 0) / P.length : null;
     const raw = S.map(([fid, P]) => P.filter(p => p[0] >= from));
     const has = raw.some(P => P.length);
-    return `<div class="hs">${tabBtn("wr", "24h", "24h", all ? "all" : "24h")}${tabBtn("wr", "all", "Everything logged", all ? "all" : "24h")}<span style="width:6px"></span>${tabBtn("wa", "avg", "30-min avg", st.wAvg === "raw" ? "raw" : "avg")}${tabBtn("wa", "raw", "Every check", st.wAvg === "raw" ? "raw" : "avg")}</div>
+    return `<div class="hs">${tabBtn("wm", "online", "Online now", act ? "active" : "online")}${tabBtn("wm", "active", "Active per hour", act ? "active" : "online")}</div>
+      <div class="hs">${tabBtn("wr", "24h", "24h", all ? "all" : "24h")}${tabBtn("wr", "all", "Everything logged", all ? "all" : "24h")}${act ? "" : `<span style="width:6px"></span>${tabBtn("wa", "avg", "30-min avg", st.wAvg === "raw" ? "raw" : "avg")}${tabBtn("wa", "raw", "Every check", st.wAvg === "raw" ? "raw" : "avg")}`}</div>
       <div class="lg">${S.map(([fid, , c]) => `<span><i style="background:${c}"></i>${esc(fname(fid))}</span>`).join("")}</div>
-      ${has ? `<div class="m">Members online (any action in the last 6 minutes)${S.length > 1 ? ` · average ${all ? "over everything logged" : "last 24h"}: <b>${f1(avg(raw[0]))}</b> v <b>${f1(avg(raw[1]))}</b>` : ""}</div>
+      ${has ? `<div class="m">${act ? "Members active in each hour (from the hourly log)" : "Members online (any action in the last 6 minutes)"}${S.length > 1 ? ` · average ${all ? "over everything logged" : "last 24h"}: <b>${f1(avg(raw[0]))}</b> v <b>${f1(avg(raw[1]))}</b>` : ""}</div>
       <svg viewBox="0 0 ${W} ${top + H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${svg}</svg>`
         : need("No online counts yet: they're taken every 2 minutes during a war, here while Torn is open and around the clock by the always-on log.")}
       ${remoteLine(actFor(e))}`;
@@ -835,7 +845,7 @@
     hb.className = el.classList.contains("hopen") ? "on2" : "";
     if (el.classList.contains("hopen")) {
       const e = enemyId(), me = myFid(), A = e && actFor(e), B = me && actFor(me), se = e ? serFor(e) : [], sm = me ? serFor(me) : [];
-      const k = [st.tab, st.tz, st.hrsSort, st.ourSort, st.wRange, st.wAvg, A && A.last, B && B.last, se.length && se[se.length - 1][0], sm.length && sm[sm.length - 1][0],
+      const k = [st.tab, st.tz, st.hrsSort, st.ourSort, st.wRange, st.wAvg, st.wMetric, A && A.last, B && B.last, se.length && se[se.length - 1][0], sm.length && sm[sm.length - 1][0],
         nowHour(), Math.floor(Date.now() / 300e3), ffsV, ffErr, remote && remote.got].join(":");
       if (hp._k !== k) { hp._k = k; hp.innerHTML = plannerHTML(); }
     }
@@ -1012,6 +1022,7 @@
     if (b.dataset.twr === "osort") pick("ourSort", ["now", "level"], "now");
     if (b.dataset.twr === "wr") pick("wRange", ["24h", "all"], "24h");
     if (b.dataset.twr === "wa") pick("wAvg", ["avg", "raw"], "avg");
+    if (b.dataset.twr === "wm") pick("wMetric", ["online", "active"], "online");
     if (b.dataset.twr === "nxx") { st.nxClosed = nxKey(); save(); nextOut(); }
     if (b.dataset.twr === "nx") { st.nxClosed = ""; save(); nextOut(); bar(); cycle(); }
     if (b.dataset.twr === "hsort") { st.hrsSort = ["stats", "level", "off"].includes(b.dataset.v) ? b.dataset.v : "stats"; save(); bar(); }
