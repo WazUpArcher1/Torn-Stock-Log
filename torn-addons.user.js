@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.62.3
+// @version      1.62.7
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3627,9 +3627,9 @@
           if (isFinite(c) && isFinite(m) && m > 0) return { gen: Math.max(0, m - c), flower: 0, plushie: 0 };
           const txt = (document.querySelector("#travel-root") || document.body).textContent || "";
           const num = x => Number(String(x).replace(/,/g, ""));
-          const t = /purchased\s+([\d,]+)\s*\/\s*([\d,]+)\s+items/i.exec(txt);
+          const t = /(?:purchased|carrying)\s*([\d,]+)\s*\/\s*([\d,]+)\s*items/i.exec(txt); // older page: "purchased", newer: "carrying"
           if (!t || !(num(t[2]) > 0)) return null;
-          const extra = kind => { const e = new RegExp("([\\d,]+)\\s*\\/\\s*([\\d,]+)\\s+extra\\s+" + kind, "i").exec(txt); return e ? Math.max(0, num(e[2]) - num(e[1])) : 0; };
+          const extra = kind => { const e = new RegExp("([\\d,]+)\\s*\\/\\s*([\\d,]+)\\s*extra\\s+" + kind, "i").exec(txt); return e ? Math.max(0, num(e[2]) - num(e[1])) : 0; };
           return { gen: Math.max(0, num(t[2]) - num(t[1])), flower: extra("flower"), plushie: extra("plushie") };
         }
         const capTotal = c => c ? c.gen + c.flower + c.plushie : null;
@@ -3746,7 +3746,7 @@
           const wt = l.wait > 0 && l.risk ? { it: (l.risk.wait && l.risk.wait.it) || (l.risk.top && l.risk.top.it), wait: l.wait } : null;
           const b = wt && wt.it ? withRisk(loadout(w.code, s, null, new Set([wt.it.id])), s, 0) : l.risk && l.risk.backup, take2 = slotter(cap);
           const backup = !main.length ? [] : b && b.picks ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id) && !have.has(p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
-          return { code: w.code, main, backup, got, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), capKey: slotKey(), gone, shelf: !!shelf };
+          return { code: w.code, main, backup, got, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), full: !!cap && cap.gen === 0, capKey: slotKey(), gone, shelf: !!shelf };
         }
         function annotate() {
           const p = shopUI.plan; if (!p) return;
@@ -3782,7 +3782,7 @@
           const wIt = p.gone || p.main.map(x => x.it).find(it => qtyNow(p.code, it.id) === 0) || null, wOn = wIt && watching(p.code, wIt.id);
           const wB = wIt ? `<button type="button" data-b="watch" data-id="${wIt.id}"${wOn ? ' class="pri"' : ""}>${wOn ? "🔔 Alert on ✓" : "🔔 Alert when back"}</button>` : "";
           const gotTxt = (p.got || []).length ? `<div class="m">Bought: ${list(p.got)} ✓</div>` : "";
-          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${(p.got || []).length ? `plan bought: ${list(p.got)} ✓` : p.cap === 0 ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
+          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${(p.got || []).length ? `${p.full ? "your slots are full. Bought" : "plan bought"}: ${list(p.got)} ✓` : p.cap === 0 || p.full ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
             : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>${gotTxt}
               ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
               <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
@@ -5842,7 +5842,7 @@
     ["Purpose of Use", "Personal gain and competitive advantage (merit and nerve planning, trip planning, gym planning, bazaar pricing)"],
     ["Key Storage & Sharing", "Not stored / Not shared (saved only in this browser, sent only to api.torn.com)"], ["Key Access Level", "Limited (some tools work with Public)"]];
   const tosHTML = () => `<details class="tos"><summary>API key terms (ToS)</summary><table><tbody>${TOS.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</tbody></table>
-    <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt) and Prombot (api.prombot.co.uk), and a community restock model from GitHub. Your key and your Torn data are never sent to any of them.</p></details>`;
+    <p class="msg" style="margin-top:6px">The travel planner downloads public abroad stock from YATA (yata.yt), Prombot (api.prombot.co.uk) and your stock log on GitHub. The Bazaar helper asks weav3r.dev for other bazaars' prices by item ID only. Your key is never sent to any of them. No tool clicks, buys, travels or attacks for you: Fill buttons only type into Torn's boxes.</p></details>`;
 
   // ---------- Guide: how each tool works and what its numbers mean, in one place ----------
   // Menu → Settings → 📖 Guide (a drop-down per tool), or ⓘ in a tool's header for just that tool.
@@ -6035,10 +6035,15 @@
         ["Top bar", gP("Counts each side: ready, in hospital, away, jail and online, plus the war score and when it last checked.")],
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")],
-        ["Hours", gP("Enemy activity by hour, your time, logged every 10 minutes while there's a war. Each check also shows when every enemy last did anything, so hours you're away fill in too. Grey bars = little data yet. Each member: brighter = more often active; off = their usual offline hours.")
+        ["War plan", gT([["War", "Members online (any action in the last 6 minutes) over the last 24 hours or everything logged, both factions, as a 30-minute average or every check"],
+            ["Plan", "Each faction's most and least active hours; best push time (the 3 hours with the most of us v the fewest of them); best turtle time (the 3 hours when we're most outnumbered: a time to sit in hospital so hits on you give them little); the next 12 hours, hour by hour"],
+            ["Enemy", "Their hours by member; sort by Stats, Level or Offline now"],
+            ["Ours", "The same for your own faction; sort by Active now or Level"],
+            ["Coverage", "Both sides hour by hour, your thinnest hours, and who of yours is usually on then and in the push window"]])
+          + gP("Times: TCT (Torn time) or your time, one switch for every tab. During a war (or while one is coming) both factions are checked every 2 minutes on any Torn page, and around the clock by the always-on log; each check also shows when every member last did anything, so hours you're away fill in too. Numbers in Plan and Coverage = members usually active in that hour. Each member: brighter = more often active; off = their usual offline hours.")
           + gP("Next out: once a war has started, a small box at the bottom-left of any Torn page lists the 5 enemies leaving hospital soonest, with a countdown, stat estimate (or level) and Attack, plus how many are ready now. One box, updated in place, no sound. × closes it for the rest of that war; Next out in the War Radar bar brings it back. Hidden on the attack page and when nobody is in hospital. While it's open the enemy is checked every 30 seconds.")
           + gP("Sort: Stats = strongest first by FF Scouter's battle stat estimate (gold, e.g. 2.4b); members with no estimate follow by level (grey L90). Level = like Torn's faction page. Offline now = most likely offline right now first.")
-          + gP("Always-on log (optional): a GitHub job checks the enemy every 10 minutes around the clock with its own Public Only key, and the radar adds those hours.")],
+          + gP("Always-on log (optional): a GitHub job checks both factions every 2 minutes around the clock with its own Public Only key, and the radar adds those hours. Your repo is public, so anyone who finds it can see both factions' hours.")],
         ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["FFScouter key", "Optional. Blank = estimates FF Scouter has already shown on this device (no calls). With the key you registered at ffscouter.com, the whole enemy faction is fetched at most every 6 hours. Only sent to ffscouter.com"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
       ] },
   ];
@@ -6095,7 +6100,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.62.3";
+  const GM_VERSION = "1.62.7";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
