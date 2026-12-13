@@ -14,6 +14,7 @@
 //   meds       the enemy's early hospital exits (meds or revives): { fid, m: { id: [minute, ...] } }, 14 days
 // When a war ends, its log is kept for good in wars/<date>-<enemy>.json with Torn's ranked war report (members' hits and
 // war score, fetched once it's out), and listed in wars/index.json; the next war starts a fresh log.
+// A war that ended while an older war.mjs was running is found in your faction's ranked wars and kept the same way.
 // Calls: 1 per run for your faction, then 3 per check (the war and both factions): about 1.6 a minute.
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -106,15 +107,45 @@ function noteScore(enemy, sc, t) {
   if (!W.score || W.score.key !== key) W.score = { key, p: [] };
   W.score.p.push([Math.round(t / 60), sc[0], sc[1], sc[2]]);
 }
+// Your faction's recent ranked wars, newest first: [{ wid, start, end, target, winner, f: { id: { name, score } } }]
+function normRW(d) {
+  const R = d && d.rankedwars; if (!R) return [];
+  const L = Array.isArray(R) ? R : Object.entries(R).map(([id, x]) => Object.assign({ id: Number(id) }, x));
+  return L.map(x => {
+    const w = x.war || x, F = {}, fs = Array.isArray(x.factions) ? x.factions : Object.entries(x.factions || {}).map(([id, f]) => Object.assign({ id: Number(id) }, f));
+    fs.forEach(f => { F[Number(f.id)] = { name: f.name || "", score: Number(f.score) || 0 }; });
+    const win = w.winner && typeof w.winner === "object" ? Number(w.winner.id) : Number(w.winner) || 0;
+    return { wid: Number(x.id || x.war_id) || 0, start: Number(w.start) || 0, end: Number(w.end) || 0, target: Number(w.target) || 0, winner: win, f: F };
+  }).filter(x => x.wid && x.start).sort((a, b) => b.start - a.start);
+}
+async function rankedWars() {
+  try { const L = normRW(await api("v2/faction/rankedwars")); if (L.length) return L; } catch (e) { console.log("ranked wars (v2):", hide(e.message)); }
+  try { return normRW(await api("faction/?selections=rankedwars")); } catch (e) { console.log("ranked wars (v1):", hide(e.message)); return []; }
+}
+const readIdx = () => existsSync("wars/index.json") ? JSON.parse(readFileSync("wars/index.json", "utf8")) : [];
+// A war that ended while an older war.mjs was running (it kept the log but didn't save the war): find it in your
+// faction's ranked wars and keep it for good. Tried at most once an hour.
+async function catchUp(mine, t) {
+  if (!W.act || !W.act.fid || (W.war && W.war.id === W.act.fid)) return;
+  if (W.catchUp && W.catchUp.fid === W.act.fid && t - W.catchUp.at < 3600) return;
+  W.catchUp = { fid: W.act.fid, at: t };
+  const rw = (await rankedWars()).find(x => x.f[W.act.fid] && x.end && x.end <= t);
+  if (!rw) { console.log(`war log: no finished ranked war found for the logged enemy ${W.act.fid}`); return; }
+  archive({ id: W.act.fid, name: rw.f[W.act.fid].name, kind: "ranked", wid: rw.wid, start: rw.start, end: rw.end, target: rw.target, winner: rw.winner,
+    score: { me: (rw.f[mine] || {}).score || 0, them: rw.f[W.act.fid].score }, src: "api" }, rw.end);
+  delete W.catchUp;
+}
 // Keep a finished war for good, and start fresh.
 function archive(old, ended) {
   if (!old || old.src !== "api" || !W.act || W.act.fid !== old.id) return;
   const end = ended || nowS(), day = new Date((old.start || end) * 1000).toISOString().slice(0, 10);
-  const file = `${day}-${old.id}.json`;
-  mkdirSync("wars", { recursive: true });
-  writeFileSync(`wars/${file}`, JSON.stringify({ v: 1, war: Object.assign({}, old, { end }), act: W.act, us: W.us, ser: W.ser, serUs: W.serUs, score: W.score, meds: W.meds, report: null }));
-  const idx = existsSync("wars/index.json") ? JSON.parse(readFileSync("wars/index.json", "utf8")) : [];
-  idx.unshift({ file, key: old.id + ":" + (old.start || 0), date: day, enemy: old.id, name: old.name, kind: old.kind, wid: old.wid || 0, start: old.start, end, report: false });
+  const file = `${day}-${old.id}.json`, key = old.id + ":" + (old.start || 0);
+  const idx = readIdx();
+  if (!idx.some(x => x.key === key)) {
+    mkdirSync("wars", { recursive: true });
+    writeFileSync(`wars/${file}`, JSON.stringify({ v: 1, war: Object.assign({}, old, { end }), act: W.act, us: W.us, ser: W.ser, serUs: W.serUs, score: W.score, meds: W.meds, report: null }));
+    idx.unshift({ file, key, date: day, enemy: old.id, name: old.name, kind: old.kind, wid: old.wid || 0, start: old.start, end, report: false });
+  }
   writeFileSync("wars/index.json", JSON.stringify(idx));
   ["act", "us", "ser", "serUs", "score", "meds", "hosp", "hospAt"].forEach(k => delete W[k]);
   console.log(`war log: archived the war vs ${old.id} to wars/${file}`);
@@ -144,6 +175,7 @@ try {
   const me = await api("user/?selections=profile");
   const mine = Number(me.faction && me.faction.faction_id) || 0;
   if (!mine) { W.wars = "not in a faction"; W.war = null; }
+  else await catchUp(mine, nowS());
   // A check every 2 minutes, as many as fit in about 8 minutes (the next run starts 10 minutes after this one).
   for (let i = 0; mine && i < CHECKS; i++) {
     if (i) { const wait = start + i * GAP - Date.now(); if (wait > 0) await sleep(wait); if (Date.now() - start > BUDGET) break; }
@@ -161,6 +193,7 @@ try {
     const old = W.war;
     if (old && old.src === "api" && (!enemy || enemy.id !== old.id || enemy.start !== old.start)) {
       const r = found.ranked, ended = r && Number(r.end) && Array.isArray(r.factions) && r.factions.some(f => Number(f.id) === old.id) ? Number(r.end) : 0;
+      if (r && !old.wid && Array.isArray(r.factions) && r.factions.some(f => Number(f.id) === old.id)) old.wid = Number(r.war_id || r.id) || 0;
       archive(old, ended);
     }
     W.war = enemy;

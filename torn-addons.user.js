@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.62.9
+// @version      1.62.10
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6028,7 +6028,7 @@
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
       s: [
-        ["Mode", gT([["Wars only", "Asleep until your faction has a war or one is coming: one check every 30 minutes. It wakes by itself and sleeps again after the war"], ["Always", "On all the time"], ["Off", "No calls at all"]])
+        ["Mode", gT([["Wars only", "Asleep until your faction has a war or one is coming: one check every 30 minutes. It wakes by itself and sleeps again after the war. While asleep, your faction's pages keep a small bar with War plan, for the Summary"], ["Always", "On all the time"], ["Off", "No calls at all"]])
           + gP("Switch it on the 🎯 row in this menu, or in the radar's ⚙.")],
         ["Status column", gT([["4:32", "In hospital, live countdown (red in the last minute)"], ["🇲🇽 18:02", "Flying to Mexico, lands in 18:02"], ["↩ 1h12", "Flying home, lands in 1h12"], ["🇯🇵", "In Japan"], ["J 3:10", "In jail"], ["ready", "Out and attackable"], ["~ or ?", "Landing time estimated from their last action, or not known"]])
           + gP("Landing times are estimates: the radar has to see them take off, then adds the flight time (airstrip time if they live on a Private Island). Profiles also show may leave early and revivable.")],
@@ -6043,9 +6043,9 @@
             ["Enemy", "Their hours by member; sort by Stats, Level or Offline now"],
             ["Ours", "The same for your own faction; sort by Active now or Level"],
             ["Coverage", "Both sides hour by hour, your thinnest hours, and who of yours is usually on then and in the push window"],
-            ["Summary", "This war, the last one, or a finished war from your repo. Result, score and length. Yours: On h (hours active during the war), Hits, Chain (hits that counted toward a chain), +Resp (respect from your attacks), −Resp (respect lost when you were hit) and Net. Theirs: On h, and 💊 early exits. Score = each member's war score from Torn's war report, added once the war ends"],
+            ["Summary", "This war, or a finished one: from your repo, or your faction's recent ranked wars from Torn (so wars from before this update work too). Result, score and length. Yours: On h (hours active during the war), Hits, Chain (hits that counted toward a chain), +Resp (respect from your attacks), −Resp (respect lost when you were hit) and Net. Theirs: On h, and 💊 early exits. Score = each member's war score from Torn's war report, added once the war ends"],
             ["⚙ Settings", "The radar's settings, also opened by ⚙ in the bar"]])
-          + gP("Summary hits, chain and respect come from your faction's attacks. That needs a Limited key and faction API access for your position (your leader sets it). They're read every 2 minutes during the war while Torn is open, catch up from where they left off, and stay on this phone. Without access the Summary still shows hours, early exits and (after the war) Torn's war report.")
+          + gP("Summary hits, chain and respect come from your faction's attacks. That needs a Limited key and faction API access for your position (your leader sets it). They're read every 2 minutes during the war while Torn is open, and for a finished war when you open its Summary; they stay on this phone. Without access the Summary still shows hours, early exits and (after the war) Torn's war report.")
           + gP("Times: TCT (Torn time) or your time, in Settings, for every tab. During a war (or while one is coming) both factions are checked every 2 minutes on any Torn page, and around the clock by the always-on log; each check also shows when every member last did anything, so hours you're away fill in too. Numbers in Plan and Coverage = members usually active in that hour. Each member: brighter = more often active; off = their usual offline hours.")
           + gP("Next out: once a war has started, a small box at the bottom-left of any Torn page lists the 5 enemies leaving hospital soonest, with a countdown, stat estimate (or level) and Attack, plus how many are ready now. One box, updated in place, no sound. × closes it for the rest of that war; Next out in the War Radar bar brings it back. Hidden on the attack page and when nobody is in hospital. While it's open the enemy is checked every 30 seconds.")
           + gP("Sort: Stats = strongest first by FF Scouter's battle stat estimate (gold, e.g. 2.4b); members with no estimate follow by level (grey L90). Level = like Torn's faction page. Offline now = most likely offline right now first.")
@@ -6106,7 +6106,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.62.9";
+  const GM_VERSION = "1.62.10";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
