@@ -156,8 +156,12 @@ async function fillReports() {
   const idx = JSON.parse(readFileSync("wars/index.json", "utf8"));
   for (const x of idx.filter(x => !x.report && x.wid && nowS() - x.end < 3 * 86400).slice(0, 2)) {
     try {
-      const d = await api(`v2/torn/${x.wid}/rankedwarreport`);
-      if (!d || !d.rankedwarreport) continue;
+      // The report is v2 faction/{war id}/rankedwarreport (public); torn/… and v1 as fallbacks.
+      let d = null;
+      for (const path of [`v2/faction/${x.wid}/rankedwarreport`, `v2/torn/${x.wid}/rankedwarreport`, `torn/${x.wid}?selections=rankedwarreport`]) {
+        try { const r = await api(path); if (r && r.rankedwarreport && r.rankedwarreport.factions) { d = r; break; } } catch (e) { console.log(`war report (${path.split("?")[0].replace(/\d+/, "id")}):`, hide(e.message)); }
+      }
+      if (!d) continue;
       const F = JSON.parse(readFileSync(`wars/${x.file}`, "utf8")); F.report = d.rankedwarreport;
       writeFileSync(`wars/${x.file}`, JSON.stringify(F)); x.report = true;
     } catch (e) { console.log("war report not ready:", hide(e.message)); }

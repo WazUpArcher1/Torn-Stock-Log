@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.12.1
+// @version      1.12.3
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -52,7 +52,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.12.1"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.12.3"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -717,12 +717,25 @@
   const rwWar = x => { const me = myFid(), eid = Number(Object.keys(x.f).find(id => Number(id) !== me)) || 0;
     return { kind: "ranked", wid: x.wid, enemy: { id: eid, name: (x.f[eid] || {}).name || String(eid) }, start: x.start, end: x.end, target: x.target, winner: x.winner,
       score: { me: (x.f[me] || {}).score || 0, them: (x.f[eid] || {}).score || 0 } }; };
+  // Did this phone log anything during the war: online hours (either side), your faction's attacks, or the score?
+  function logged(w) {
+    if (!w || !w.enemy || !w.start) return false;
+    const s0 = w.start, e0 = w.end && w.end <= now() ? w.end : now();
+    const seen = L => !!L && Object.values(L.m || {}).some(r => Object.entries(r || {}).some(([day, v]) => {
+      const b = Number(v && v[1]) || 0; if (!b) return false;
+      for (let h = 0; h < 24; h++) if (b >> h & 1) { const t = (Number(day) * 24 + h) * 3600; if (t + 3600 > s0 && t < e0) return true; }
+      return false; }));
+    const me = myFid(), A = attFor(keyOf(w));
+    return seen(actFor(w.enemy.id)) || (!!me && seen(actFor(me))) || !!(A && A.n) || scoreFor(keyOf(w)).length > 0;
+  }
   // A finished war: Torn's report, and your faction's attacks caught up.
   const pastWar = w => { if (!w || !w.end || w.end > now()) return; if (w.wid && w.end <= now() - 300) loadReport(w.wid); pollAttacks(w).catch(() => {}); };
   let rwrBusy = {};
   async function loadReport(wid) {
-    if (!wid || rwrBusy[wid] || LS.get("twr_rwr_" + wid, null)) return; rwrBusy[wid] = true;
-    try { const d = await api(`v2/torn/${wid}/rankedwarreport`); if (d && d.rankedwarreport) { LS.set("twr_rwr_" + wid, d.rankedwarreport); arch.v = (arch.v || 0) + 1; } } catch (e) {}
+    if (!wid || (rwrBusy[wid] && Date.now() - rwrBusy[wid] < 10 * 60e3) || LS.get("twr_rwr_" + wid, null)) return; rwrBusy[wid] = Date.now();
+    for (const path of [`v2/faction/${wid}/rankedwarreport`, `v2/torn/${wid}/rankedwarreport`, `torn/${wid}?selections=rankedwarreport`]) {
+      try { const d = await api(path); if (d && d.rankedwarreport && d.rankedwarreport.factions) { LS.set("twr_rwr_" + wid, d.rankedwarreport); arch.v = (arch.v || 0) + 1; return; } } catch (e) {}
+    }
   }
   // Torn's ranked war report: { winner, us: {id: {name, attacks, score}}, them: {...} }
   function parseReport(r, me, e) {
@@ -731,7 +744,7 @@
     const mem = f => { const M = {}, L = Array.isArray(f && f.members) ? f.members : Object.entries((f && f.members) || {}).map(([id, m]) => Object.assign({ id: Number(id) }, m));
       L.forEach(m => { M[String(m.id)] = { name: m.name, attacks: Number(m.attacks) || 0, score: Number(m.score) || 0 }; }); return M; };
     const fu = F.find(f => Number(f.id) === me), ft = F.find(f => Number(f.id) === e) || F.find(f => Number(f.id) !== me);
-    const wn = r.winner && typeof r.winner === "object" ? Number(r.winner.id) : Number(r.winner) || 0;
+    const W0 = r.winner != null ? r.winner : r.war && r.war.winner, wn = W0 && typeof W0 === "object" ? Number(W0.id) : Number(W0) || 0;
     return { winner: wn, us: mem(fu), them: mem(ft), su: fu ? Number(fu.score) || 0 : null, sth: ft ? Number(ft.score) || 0 : null };
   }
   function localWar(w) {
@@ -747,10 +760,10 @@
     loadArch();
     const opts = [], lw = LS.get("twr_lastwar", null);
     if (warLive()) opts.push(["cur", `This war: ${fname(war.enemy.id)}`, keyOf(war)]);
-    if (lw && lw.enemy) opts.push(["last", `Last war: ${lw.enemy.name || lw.enemy.id}`, keyOf(lw)]);
+    if (lw && lw.enemy && logged(lw)) opts.push(["last", `Last war: ${lw.enemy.name || lw.enemy.id}`, keyOf(lw)]);
     (arch.idx || []).forEach(x => { if (!opts.some(o => o[2] === x.key)) opts.push([x.file, `${x.date} vs ${x.name || x.enemy}`, x.key]); });
     loadRws();
-    const rws = ((LS.get("twr_rws", null) || {}).L || []).filter(x => x.end && x.end <= now()).map(rwWar);
+    const rws = ((LS.get("twr_rws", null) || {}).L || []).filter(x => x.end && x.end <= now()).map(rwWar).filter(logged);
     rws.forEach(w => { const k = keyOf(w); if (!opts.some(o => o[2] === k)) opts.push(["rw:" + w.wid, `${new Date(w.start * 1000).toISOString().slice(0, 10)} vs ${w.enemy.name}`, k]); });
     if (!opts.length) return need(rwsBusy ? "Loading your faction's wars…" : "Nothing to sum up yet: it fills in once a war starts. Finished wars are kept in your repo's wars folder.");
     const sel = opts.some(o => o[0] === st.sumSel) ? st.sumSel : opts[0][0];
@@ -782,9 +795,9 @@
     theirs.sort((a, b) => (b.sc || 0) - (a.sc || 0) || b.on - a.on);
     const n1 = v => v == null ? "–" : (Math.round(v * 10) / 10).toLocaleString(), sum = (a, k) => a.reduce((x, y) => x + (y[k] || 0), 0);
     const hasA = !!(A && A.n), hasR = !!rp;
-    const ourTable = `<div class="tw"><table class="st"><tr><th>Name</th><th>On h</th><th>Hits</th>${hasA ? "<th>Chain</th><th>+Resp</th><th>−Resp</th><th>Net</th>" : ""}${hasR ? "<th>Score</th>" : ""}</tr>`
-      + ours.map(x => `<tr><td class="nm">${esc(x.name)}</td><td>${x.on}</td><td>${x.h == null ? "–" : x.h}</td>${hasA ? `<td>${x.c || 0}</td><td>${n1(x.g)}</td><td>${n1(x.l)}</td><td><b>${n1(net(x))}</b></td>` : ""}${hasR ? `<td>${n1(x.sc)}</td>` : ""}</tr>`).join("")
-      + `<tr class="tot"><td>Total</td><td>${sum(ours, "on")}</td><td>${hasA || hasR ? sum(ours, "h") : "–"}</td>${hasA ? `<td>${sum(ours, "c")}</td><td>${n1(sum(ours, "g"))}</td><td>${n1(sum(ours, "l"))}</td><td><b>${n1(sum(ours, "g") - sum(ours, "l"))}</b></td>` : ""}${hasR ? `<td>${n1(sum(ours, "sc"))}</td>` : ""}</tr></table></div>`;
+    const ourTable = `<div class="tw"><table class="st"><tr><th>Name</th><th>On h</th>${hasA || hasR ? "<th>Hits</th>" : ""}${hasA ? "<th>Chain</th><th>+Resp</th><th>−Resp</th><th>Net</th>" : ""}${hasR ? "<th>Score</th>" : ""}</tr>`
+      + ours.map(x => `<tr><td class="nm">${esc(x.name)}</td><td>${x.on}</td>${hasA || hasR ? `<td>${x.h == null ? "–" : x.h}</td>` : ""}${hasA ? `<td>${x.c || 0}</td><td>${n1(x.g)}</td><td>${n1(x.l)}</td><td><b>${n1(net(x))}</b></td>` : ""}${hasR ? `<td>${n1(x.sc)}</td>` : ""}</tr>`).join("")
+      + `<tr class="tot"><td>Total</td><td>${sum(ours, "on")}</td>${hasA || hasR ? `<td>${sum(ours, "h")}</td>` : ""}${hasA ? `<td>${sum(ours, "c")}</td><td>${n1(sum(ours, "g"))}</td><td>${n1(sum(ours, "l"))}</td><td><b>${n1(sum(ours, "g") - sum(ours, "l"))}</b></td>` : ""}${hasR ? `<td>${n1(sum(ours, "sc"))}</td>` : ""}</tr></table></div>`;
     const theirTable = `<div class="tw"><table class="st"><tr><th>Name</th><th>On h</th>${hasR ? "<th>Hits</th><th>Score</th>" : ""}<th>💊</th></tr>`
       + theirs.map(x => `<tr><td class="nm">${esc(x.name)}</td><td>${x.on}</td>${hasR ? `<td>${x.h}</td><td>${n1(x.sc)}</td>` : ""}<td>${x.md || ""}</td></tr>`).join("")
       + `<tr class="tot"><td>Total</td><td>${sum(theirs, "on")}</td>${hasR ? `<td>${sum(theirs, "h")}</td><td>${n1(sum(theirs, "sc"))}</td>` : ""}<td>${sum(theirs, "md") || ""}</td></tr></table></div>`;
@@ -974,7 +987,7 @@
     .twr-bar .md,.twr-nx .md{font-size:9px;margin-left:3px;color:#9cc4ff}
     .twr-bar .tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
     .twr-bar table.st{border-collapse:collapse;margin-top:4px;font-size:11px;width:100%} .twr-bar table.st th{color:#9aa4b2;font-weight:600;text-align:left;padding:2px 4px;white-space:nowrap}
-    .twr-bar table.st td{padding:2px 4px;white-space:nowrap} .twr-bar table.st tr:nth-child(even) td{background:#20252c} .twr-bar table.st td.nm{max-width:96px;overflow:hidden;text-overflow:ellipsis}
+    .twr-bar table.st td{padding:3px 4px;white-space:nowrap;color:#e8ecf1} .twr-bar table.st tr:nth-child(even) td{background:#20252c} .twr-bar table.st td.nm{max-width:96px;overflow:hidden;text-overflow:ellipsis}
     .twr-bar table.st tr.dim td{opacity:.55} .twr-bar table.st tr.tot td{border-top:1px solid #333a44;font-weight:700} .twr-bar table.st a{color:#ff8a65;font-weight:600;text-decoration:none}
     .twr-ban.twr-rem{background:#1f3a5c} .twr-bar .hs button{padding:2px 8px;font-size:11px} .twr-bar .hs button.on{background:#2b4a6b;border-color:#2b4a6b}
     .twr-bar .mr i{display:block;width:7px;height:11px;border-radius:1px} .twr-bar .mr .q{color:#7ddc8f;font-size:10px;white-space:nowrap}
