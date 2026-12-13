@@ -10,8 +10,12 @@
 //              as 24-bit masks, kept 14 days
 //   ser / serUs  members online at each check (any action in the last 6 minutes): [minute, count]; every check for the
 //              last 2 days, one per 10 minutes before that, 14 days
-// Calls: 2 per run to find the war, then 2 per check (one per faction): about 1.2 a minute.
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+//   score      ranked war score at each check: { key: "enemy:start", p: [[minute, ours, theirs, target]] }
+//   meds       the enemy's early hospital exits (meds or revives): { fid, m: { id: [minute, ...] } }, 14 days
+// When a war ends, its log is kept for good in wars/<date>-<enemy>.json with Torn's ranked war report (members' hits and
+// war score, fetched once it's out), and listed in wars/index.json; the next war starts a fresh log.
+// Calls: 1 per run for your faction, then 3 per check (the war and both factions): about 1.6 a minute.
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 
 const KEY = String(process.env.TORN_PUBLIC_KEY || "").trim();
@@ -72,6 +76,63 @@ function logFaction(L, S, arr, t) {
   S.p.forEach(p => { if (p[0] < tm - DAYS * 1440) return; const l = out[out.length - 1]; if (l && p[0] < tm - 2 * 1440 && p[0] - l[0] < 10) return; out.push(p); });
   S.p = out;
 }
+// The enemy's early hospital exits: out of hospital with time still left, between two checks at most 6 minutes apart.
+function noteMeds(arr, t) {
+  const prev = W.hosp || {}, gap = t - (W.hospAt || 0), now = {};
+  if (!W.meds || W.meds.fid !== (W.act && W.act.fid)) W.meds = { fid: W.act && W.act.fid, m: {} };
+  arr.forEach(m => {
+    const id = String(m.id), st = m.status || {}, until = Number(st.until) || 0;
+    if (st.state === "Hospital" && until > t) now[id] = until;
+    if (gap > 0 && gap <= 360 && prev[id] && prev[id] - t > 15 && st.state !== "Hospital") (W.meds.m[id] = W.meds.m[id] || []).push(Math.round(t / 60));
+  });
+  const old = Math.round(t / 60) - DAYS * 1440;
+  Object.keys(W.meds.m).forEach(id => { W.meds.m[id] = W.meds.m[id].filter(x => x >= old); if (!W.meds.m[id].length) delete W.meds.m[id]; });
+  W.hosp = now; W.hospAt = t;
+}
+// The war we're on: ranked first, then raids and territory.
+async function findWar(mine, t) {
+  const w = (await api("v2/faction/wars")).wars || {};
+  W.wars = "ok";
+  const live = x => x && Array.isArray(x.factions) && (!x.end || x.end > t);
+  const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
+  if (!pick) return { enemy: null, ranked: w.ranked };
+  const [kind, x] = pick, us = x.factions.find(f => Number(f.id) === mine) || {}, them = x.factions.find(f => Number(f.id) !== mine) || {};
+  return { enemy: them.id ? { id: Number(them.id), name: them.name || "", kind, wid: Number(x.war_id || x.id) || 0, start: Number(x.start) || 0, end: Number(x.end) || 0, target: Number(x.target) || 0, src: "api" } : null,
+    score: [Number(us.score) || 0, Number(them.score) || 0, Number(x.target) || 0], ranked: w.ranked };
+}
+function noteScore(enemy, sc, t) {
+  if (!enemy || enemy.kind !== "ranked" || !enemy.start || enemy.start > t || !sc) return;
+  const key = enemy.id + ":" + enemy.start;
+  if (!W.score || W.score.key !== key) W.score = { key, p: [] };
+  W.score.p.push([Math.round(t / 60), sc[0], sc[1], sc[2]]);
+}
+// Keep a finished war for good, and start fresh.
+function archive(old, ended) {
+  if (!old || old.src !== "api" || !W.act || W.act.fid !== old.id) return;
+  const end = ended || nowS(), day = new Date((old.start || end) * 1000).toISOString().slice(0, 10);
+  const file = `${day}-${old.id}.json`;
+  mkdirSync("wars", { recursive: true });
+  writeFileSync(`wars/${file}`, JSON.stringify({ v: 1, war: Object.assign({}, old, { end }), act: W.act, us: W.us, ser: W.ser, serUs: W.serUs, score: W.score, meds: W.meds, report: null }));
+  const idx = existsSync("wars/index.json") ? JSON.parse(readFileSync("wars/index.json", "utf8")) : [];
+  idx.unshift({ file, key: old.id + ":" + (old.start || 0), date: day, enemy: old.id, name: old.name, kind: old.kind, wid: old.wid || 0, start: old.start, end, report: false });
+  writeFileSync("wars/index.json", JSON.stringify(idx));
+  ["act", "us", "ser", "serUs", "score", "meds", "hosp", "hospAt"].forEach(k => delete W[k]);
+  console.log(`war log: archived the war vs ${old.id} to wars/${file}`);
+}
+// Torn's ranked war report for finished wars that don't have it yet (it comes out shortly after the end).
+async function fillReports() {
+  if (!existsSync("wars/index.json")) return;
+  const idx = JSON.parse(readFileSync("wars/index.json", "utf8"));
+  for (const x of idx.filter(x => !x.report && x.wid && nowS() - x.end < 3 * 86400).slice(0, 2)) {
+    try {
+      const d = await api(`v2/torn/${x.wid}/rankedwarreport`);
+      if (!d || !d.rankedwarreport) continue;
+      const F = JSON.parse(readFileSync(`wars/${x.file}`, "utf8")); F.report = d.rankedwarreport;
+      writeFileSync(`wars/${x.file}`, JSON.stringify(F)); x.report = true;
+    } catch (e) { console.log("war report not ready:", hide(e.message)); }
+  }
+  writeFileSync("wars/index.json", JSON.stringify(idx));
+}
 async function members(fid) {
   const d = await api(`v2/faction/${fid}/members`);
   return Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: Number(k) }, v));
@@ -80,44 +141,41 @@ async function members(fid) {
 W.v = 1; W.ts = nowS(); W.err = "";
 let checks = 0;
 try {
-  const t = nowS();
   const me = await api("user/?selections=profile");
   const mine = Number(me.faction && me.faction.faction_id) || 0;
-  let enemy = null;
-  if (!mine) W.wars = "not in a faction";
-  else {
-    try {
-      const w = (await api("v2/faction/wars")).wars || {};
-      W.wars = "ok";
-      const live = x => x && Array.isArray(x.factions) && (!x.end || x.end > t);
-      const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
-      if (pick) {
-        const [kind, x] = pick, them = x.factions.find(f => Number(f.id) !== mine) || {};
-        if (them.id) enemy = { id: Number(them.id), name: them.name || "", kind, start: Number(x.start) || 0, end: Number(x.end) || 0, src: "api" };
-      }
-    } catch (e) { W.wars = hide(e.message); }
-  }
-  if (!enemy && TYPED && TYPED !== mine) {
-    const same = W.war && W.war.id === TYPED && W.war.name;
-    let name = same ? W.war.name : "";
-    if (!name) { try { const b = await api(`v2/faction/${TYPED}/basic`); name = (b.basic && b.basic.name) || ""; } catch (e) { /* the log still works without a name */ } }
-    enemy = { id: TYPED, name, kind: "typed", start: 0, end: 0, src: "typed" };
-  }
-  W.war = enemy;
-  if (enemy) {
+  if (!mine) { W.wars = "not in a faction"; W.war = null; }
+  // A check every 2 minutes, as many as fit in about 8 minutes (the next run starts 10 minutes after this one).
+  for (let i = 0; mine && i < CHECKS; i++) {
+    if (i) { const wait = start + i * GAP - Date.now(); if (wait > 0) await sleep(wait); if (Date.now() - start > BUDGET) break; }
+    const t = nowS();
+    let found = { enemy: null };
+    try { found = await findWar(mine, t); } catch (e) { W.wars = hide(e.message); }
+    let enemy = found.enemy;
+    if (!enemy && TYPED && TYPED !== mine) {
+      const same = W.war && W.war.id === TYPED && W.war.name;
+      let name = same ? W.war.name : "";
+      if (!name) { try { const b = await api(`v2/faction/${TYPED}/basic`); name = (b.basic && b.basic.name) || ""; } catch (e) { /* the log still works without a name */ } }
+      enemy = { id: TYPED, name, kind: "typed", start: 0, end: 0, src: "typed" };
+    }
+    // The war we were logging is over (or a new one started): keep it for good.
+    const old = W.war;
+    if (old && old.src === "api" && (!enemy || enemy.id !== old.id || enemy.start !== old.start)) {
+      const r = found.ranked, ended = r && Number(r.end) && Array.isArray(r.factions) && r.factions.some(f => Number(f.id) === old.id) ? Number(r.end) : 0;
+      archive(old, ended);
+    }
+    W.war = enemy;
+    if (!enemy) break;
     if (!W.act || W.act.fid !== enemy.id) W.act = { fid: enemy.id, polls: 0, first: 0, last: 0, n: {}, m: {} };
     if (!W.ser || W.ser.fid !== enemy.id) W.ser = { fid: enemy.id, p: [] };
     if (!W.us || W.us.fid !== mine) W.us = { fid: mine, polls: 0, first: 0, last: 0, n: {}, m: {} };
     if (!W.serUs || W.serUs.fid !== mine) W.serUs = { fid: mine, p: [] };
-    // A check every 2 minutes, as many as fit in about 8 minutes (the next run starts 10 minutes after this one).
-    for (let i = 0; i < CHECKS; i++) {
-      if (i) { const wait = start + i * GAP - Date.now(); if (wait > 0) await sleep(wait); if (Date.now() - start > BUDGET) break; }
-      const them = await members(enemy.id);
-      logFaction(W.act, W.ser, them, nowS());
-      try { logFaction(W.us, W.serUs, await members(mine), nowS()); } catch (e) { W.err = hide(e.message); }
-      W.ts = nowS(); checks++; save();
-    }
+    noteScore(enemy, found.score, t);
+    const them = await members(enemy.id);
+    logFaction(W.act, W.ser, them, nowS()); noteMeds(them, nowS());
+    try { logFaction(W.us, W.serUs, await members(mine), nowS()); } catch (e) { W.err = hide(e.message); }
+    W.ts = nowS(); checks++; save();
   }
+  if (!W.war) await fillReports();
 } catch (e) { W.err = hide(e.message); if ([2, 13, 18].includes(e.code)) W.badKey = { fp: FP, err: W.err, at: nowS() }; }
 save();
 console.log(`war log: ${W.err ? "error: " + W.err : W.war ? `${W.war.kind} vs ${W.war.id} (${W.war.src}), ${checks} checks this run, ${W.act ? W.act.polls : 0} in all` : "no war"}; wars visible: ${W.wars || "?"}`);

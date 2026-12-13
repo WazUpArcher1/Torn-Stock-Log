@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.62.8
+// @version      1.62.9
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6034,17 +6034,23 @@
           + gP("Landing times are estimates: the radar has to see them take off, then adds the flight time (airstrip time if they live on a Private Island). Profiles also show may leave early and revivable.")],
         ["Top bar", gP("Counts each side: ready, in hospital, away, jail and online, plus the war score and when it last checked.")],
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
-          + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")],
+          + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")
+          + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")],
         ["War plan", gT([["War", "Online now: members online (any action in the last 6 minutes) at each check, as a 30-minute average or every check. Active per hour: members active in each past hour, from the hourly log, which goes back to the first day logged. Both factions, over the last 24 hours or everything logged"],
+            ["Score", "Ranked wars: the score, your lead and the lead needed to win now. The needed lead starts at the war's target and, after 24 hours, drops 1% of that target every hour. Each side's score per hour over the last 3 hours, and at that pace who wins and about when. Chart: your lead (orange) against the lead needed either way (dashed); dotted = this pace ahead"],
             ["Plan", "Each faction's most and least active hours; best push time (the 3 hours with the most of us v the fewest of them); best turtle time (the 3 hours when we're most outnumbered: a time to sit in hospital so hits on you give them little); the next 12 hours, hour by hour"],
+            ["Hit list", "Enemies in Torn and attackable now. Coming online: the ones most likely to come online in the next 2 hours first (% = share of logged days they were active then; ~17:00 = the next hour they're usually on), so a hit now has them come online in hospital. Fair fight: highest FF first (more respect per hit). Online ones last, greyed"],
             ["Enemy", "Their hours by member; sort by Stats, Level or Offline now"],
             ["Ours", "The same for your own faction; sort by Active now or Level"],
-            ["Coverage", "Both sides hour by hour, your thinnest hours, and who of yours is usually on then and in the push window"]])
-          + gP("Times: TCT (Torn time) or your time, one switch for every tab. During a war (or while one is coming) both factions are checked every 2 minutes on any Torn page, and around the clock by the always-on log; each check also shows when every member last did anything, so hours you're away fill in too. Numbers in Plan and Coverage = members usually active in that hour. Each member: brighter = more often active; off = their usual offline hours.")
+            ["Coverage", "Both sides hour by hour, your thinnest hours, and who of yours is usually on then and in the push window"],
+            ["Summary", "This war, the last one, or a finished war from your repo. Result, score and length. Yours: On h (hours active during the war), Hits, Chain (hits that counted toward a chain), +Resp (respect from your attacks), −Resp (respect lost when you were hit) and Net. Theirs: On h, and 💊 early exits. Score = each member's war score from Torn's war report, added once the war ends"],
+            ["⚙ Settings", "The radar's settings, also opened by ⚙ in the bar"]])
+          + gP("Summary hits, chain and respect come from your faction's attacks. That needs a Limited key and faction API access for your position (your leader sets it). They're read every 2 minutes during the war while Torn is open, catch up from where they left off, and stay on this phone. Without access the Summary still shows hours, early exits and (after the war) Torn's war report.")
+          + gP("Times: TCT (Torn time) or your time, in Settings, for every tab. During a war (or while one is coming) both factions are checked every 2 minutes on any Torn page, and around the clock by the always-on log; each check also shows when every member last did anything, so hours you're away fill in too. Numbers in Plan and Coverage = members usually active in that hour. Each member: brighter = more often active; off = their usual offline hours.")
           + gP("Next out: once a war has started, a small box at the bottom-left of any Torn page lists the 5 enemies leaving hospital soonest, with a countdown, stat estimate (or level) and Attack, plus how many are ready now. One box, updated in place, no sound. × closes it for the rest of that war; Next out in the War Radar bar brings it back. Hidden on the attack page and when nobody is in hospital. While it's open the enemy is checked every 30 seconds.")
           + gP("Sort: Stats = strongest first by FF Scouter's battle stat estimate (gold, e.g. 2.4b); members with no estimate follow by level (grey L90). Level = like Torn's faction page. Offline now = most likely offline right now first.")
-          + gP("Always-on log (optional): a GitHub job checks both factions every 2 minutes around the clock with its own Public Only key, and the radar adds those hours. Your repo is public, so anyone who finds it can see both factions' hours.")],
-        ["Settings (⚙)", gT([["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["FFScouter key", "Optional. Blank = estimates FF Scouter has already shown on this device (no calls). With the key you registered at ffscouter.com, the whole enemy faction is fetched at most every 6 hours. Only sent to ffscouter.com"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
+          + gP("Always-on log (optional): a GitHub job checks both factions every 2 minutes around the clock with its own Public Only key, and the radar adds those hours, the score and early exits. When a war ends it's kept in the repo's wars folder with Torn's war report, for the Summary. Your repo is public, so anyone who finds it can see both factions' hours.")],
+        ["Settings (⚙)", gT([["Times", "TCT or your time, for every tab"], ["Push / turtle reminder", "Off by default. Push, Turtle or Both: one banner on any Torn page the set Minutes before that window starts (it stays up to 10 minutes after). × keeps it closed for that window"], ["Enemy faction ID", "Blank = your current war"], ["Auto-★", "Star enemies who are online"], ["Check every", "Seconds between checks (15+): one call per faction"], ["FFScouter key", "Optional. Blank = estimates FF Scouter has already shown on this device (no calls). With the key you registered at ffscouter.com, the whole enemy faction is fetched at most every 6 hours. Only sent to ffscouter.com"], ["API key", "Not needed in Torn PDA; only sent to api.torn.com"]])],
       ] },
   ];
   const guideBody = g => (g.intro ? gP(g.intro) : "") + g.s.map(([h, t], i) => `<details class="gs" data-k="gs-${g.id}-${i}"><summary>${h}</summary><div class="gb">${t}</div></details>`).join("");
@@ -6100,7 +6106,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.62.8";
+  const GM_VERSION = "1.62.9";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

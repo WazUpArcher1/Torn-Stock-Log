@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.11.2
+// @version      1.12.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -52,7 +52,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.11.2"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.12.0"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -172,11 +172,45 @@
     const pick = [["ranked", w.ranked], ...(w.raids || []).map(x => ["raid", x]), ...(w.territory || []).map(x => ["territory", x])].find(([, x]) => live(x));
     if (pick) {
       const [kind, x] = pick, me = x.factions.find(f => f.id === fid) || {}, them = x.factions.find(f => f.id !== fid) || {};
-      war = { ts: Date.now(), kind, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target, start: Number(x.start) || 0, end: Number(x.end) || 0 };
+      war = { ts: Date.now(), kind, wid: Number(x.war_id || x.id) || 0, enemy: { id: them.id, name: them.name }, score: { me: me.score, them: them.score }, target: x.target, start: Number(x.start) || 0, end: Number(x.end) || 0 };
     } else war = { ts: Date.now(), none: "Your faction has no war right now." };
+    // A war that just ended (or the enemy changed): kept as the last war, for its Summary.
+    const prev = LS.get("twr_war", null);
+    if (prev && prev.enemy && prev.start && prev.start <= now() && !(war.enemy && war.enemy.id === prev.enemy.id && war.start === prev.start))
+      LS.set("twr_lastwar", Object.assign({}, prev, { end: prev.end && prev.end <= now() ? prev.end : Math.round(now()) }));
     LS.set("twr_war", war);
+    recordScore();
     return war;
   }
+  // ---------- Score over time (ranked wars) ----------
+  const warLive = () => !!(atWar() && war.start && war.start <= now());
+  const keyOf = w => w && w.enemy ? w.enemy.id + ":" + (w.start || 0) : "";
+  const wkey = () => keyOf(war);
+  const scoreFor = k => LS.get("twr_score_" + k, []);
+  let scoreV = 0;
+  function recordScore() {
+    if (!war || war.none || !war.enemy || war.kind !== "ranked" || !war.start || war.start > now()) return;
+    const k = wkey(), S = scoreFor(k), tm = Math.round(now() / 60), l = S[S.length - 1];
+    const row = [tm, Number(war.score && war.score.me) || 0, Number(war.score && war.score.them) || 0, Number(war.target) || 0];
+    if (l && tm - l[0] < 1) S[S.length - 1] = row; else S.push(row);
+    LS.set("twr_score_" + k, S.slice(-6000)); scoreV++;
+  }
+  function mergeScore(k, pts) {
+    const all = scoreFor(k).concat(pts.filter(p => Array.isArray(p) && p.length >= 3)).sort((a, b) => a[0] - b[0]), out = [];
+    all.forEach(p => { const l = out[out.length - 1]; if (!l || p[0] - l[0] >= 1) out.push(p); });
+    LS.set("twr_score_" + k, out.slice(-6000)); scoreV++;
+  }
+  // ---------- Early hospital exits (meds or revives), per faction: { id: [minute, ...] } ----------
+  let medV = 0;
+  const medsOf = fid => LS.get("twr_meds_" + fid, {});
+  function noteMed(fid, id, t, M) {
+    const own = !M; M = M || medsOf(fid);
+    const tm = Math.round(t / 60), a = M[id] || (M[id] = []);
+    if (!a.some(x => Math.abs(x - tm) < 5)) { a.push(tm); a.sort((x, y) => x - y); }
+    if (own) { const old = tm - 14 * 1440; Object.keys(M).forEach(k => { M[k] = M[k].filter(x => x >= old); if (!M[k].length) delete M[k]; }); LS.set("twr_meds_" + fid, M); medV++; }
+  }
+  const medN = (fid, id) => ((medsOf(fid)[id]) || []).length;
+  const medTag = (fid, id) => { const n = medN(fid, id); return n ? `<span class="md" title="Left hospital early ${n}×">💊${n}</span>` : ""; };
   const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
   // Radar mode: "war" = only while your faction has a war (or one is coming up), "always", or "off".
   const mode = () => ["war", "always", "off"].includes(st.mode) ? st.mode : "war";
@@ -202,7 +236,7 @@
       // Changes since the last check, for the alerts: out of hospital with time still left (meds or a revive),
       // and landed back in Torn.
       if (pm && gap <= 150 && fid !== myFid()) {
-        if (pm.state === "Hospital" && pm.until - t > 15 && m.state !== "Hospital") events.push({ type: "med", id: m.id, m, at: t });
+        if (pm.state === "Hospital" && pm.until - t > 15 && m.state !== "Hospital") { events.push({ type: "med", id: m.id, m, at: t }); noteMed(fid, String(m.id), t); }
         if (pm.state === "Traveling" && trip(pm.desc).dir === "home" && m.state !== "Traveling") events.push({ type: "landed", id: m.id, m, at: t, dep: trips[m.id] && trips[m.id].dep });
       }
       if (m.state !== "Traveling") { delete trips[m.id]; return; }
@@ -363,7 +397,7 @@
   async function loadRemote() {
     const repo = logRepo(); if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
     remote = LS.get("twr_remote", remote);
-    if (remote && remote.repo === repo && Date.now() - remote.got < 15 * 60e3) return;
+    if (remote && remote.repo === repo && Date.now() - remote.got < 3 * 60e3) return;
     let d = null, bad = "";
     try { const txt = await getText(`https://raw.githubusercontent.com/${repo}/main/war.json?t=${Math.floor(Date.now() / 60e3)}`); if (txt == null) bad = "none"; else d = JSON.parse(txt); }
     catch (e) { bad = "not reached"; }
@@ -371,6 +405,9 @@
     LS.set("twr_remote", remote);
     [d && d.act, d && d.us].forEach(a => { if (a && a.fid && a.m) mergeAct(a); });
     [d && d.ser, d && d.serUs].forEach(rs => { if (rs && rs.fid && Array.isArray(rs.p)) mergeSeries(rs.fid, rs.p); });
+    if (d && d.score && d.score.key && Array.isArray(d.score.p)) mergeScore(d.score.key, d.score.p);
+    if (d && d.meds && d.meds.fid && d.meds.m) { const M = medsOf(d.meds.fid); Object.entries(d.meds.m).forEach(([id, a]) => (a || []).forEach(tm => noteMed(d.meds.fid, id, tm * 60, M)));
+      LS.set("twr_meds_" + d.meds.fid, M); medV++; }
     acts = {};
   }
   // Adds a faction's log from the always-on log (war.json) to this phone's.
@@ -391,9 +428,9 @@
   function remoteLine(A) {
     const R = remote; if (!logRepo() || !R) return "";
     if (R.err === "none") return `<div class="m">Always-on log: not set up yet (no war.json in ${esc(R.repo)}).</div>`;
-    if (R.err === "not reached") return `<div class="m">Always-on log: couldn't reach GitHub; trying again in 15 minutes.</div>`;
+    if (R.err === "not reached") return `<div class="m">Always-on log: couldn't reach GitHub; trying again in 3 minutes.</div>`;
     const e = enemyId(), w = R.war;
-    return `<div class="m">Always-on log (GitHub): ${R.ts ? `last check ${dur(now() - R.ts)} ago${now() - R.ts > 3600 ? " ⚠ the job hasn't run for over an hour" : ""}` : "no checks yet"}`
+    return `<div class="m">Always-on log (GitHub, checks every 2 min, saves every 10): ${R.ts ? `last check ${dur(now() - R.ts)} ago${now() - R.ts > 3600 ? " ⚠ the job hasn't run for over an hour" : ""}` : "no checks yet"}`
       + `${A && A.rpolls ? ` · ${A.rpolls} checks` : ""} · ${w ? `logging ${esc(w.name || w.id)}${w.src === "typed" ? " (from ENEMY_FACTION)" : ""}` : "no war found"}.`
       + `${R.wars && R.wars !== "ok" ? ` Its key can't see your faction's wars (${esc(R.wars)}), so give it the enemy once: on GitHub, Settings → Secrets and variables → Actions → Variables → New repository variable ENEMY_FACTION = the enemy faction's ID.` : ""}`
       + `${w && e && w.id !== e ? ` That isn't the radar's enemy (${e}), so its hours aren't shown here.` : ""}${R.err ? ` Error: ${esc(R.err)}` : ""}</div>`;
@@ -535,7 +572,7 @@
     return `<div class="mem">` + per.map(p => {
       const cells = p.loc.map(([a, o], h) => `<i style="background:${o ? `rgba(${col},${(0.12 + 0.88 * a / o).toFixed(2)})` : "#2a2f37"}${h === nh ? ";outline:1px solid #fff" : ""}"></i>`).join("");
       const q = quietRun(p.loc);
-      return `<div class="mr"><span class="nm">${esc(p.name)}</span><span class="lv">${!ours && p.bs && by !== "level" ? bsTxt(p.bs) : p.lv ? `<span class="lvl">L${p.lv}</span>` : ""}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
+      return `<div class="mr"><span class="nm">${esc(p.name)}${ours ? "" : medTag(fid, p.id)}</span><span class="lv">${!ours && p.bs && by !== "level" ? bsTxt(p.bs) : p.lv ? `<span class="lvl">L${p.lv}</span>` : ""}</span><span class="cells">${cells}</span><span class="q">${q ? "off " + runText(q) : ""}</span></div>`;
     }).join("") + `</div><div class="m">Brighter = more often active in that hour (${tct() ? "TCT" : "your time"}); off = their usual offline hours.</div>`;
   }
 
@@ -584,13 +621,190 @@
       <div class="m">% = share of logged days they were active in that hour.</div>`;
   }
 
+  // ---------- Score tab ----------
+  const fmtN = n => Math.round(n).toLocaleString();
+  const when = tm => { const d = new Date(tm * 60e3); const h = tct() ? d.getUTCHours() : d.getHours(), mi = tct() ? d.getUTCMinutes() : d.getMinutes();
+    const day = (tct() ? d.getUTCDate() : d.getDate()) !== (tct() ? new Date().getUTCDate() : new Date().getDate()) ? ` ${(tct() ? d.getUTCMonth() : d.getMonth()) + 1}/${tct() ? d.getUTCDate() : d.getDate()}` : "";
+    return (tct() ? `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}` : new Date(tm * 60e3).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })) + day; };
+  function scoreTab() {
+    if (!war || war.none || !war.enemy) return need("No war right now.");
+    if (war.kind !== "ranked") return need("Score and pace are for ranked wars.");
+    if (!war.start || war.start > now()) return need(`The war starts in ${dur(war.start - now())}; the score shows from then.`);
+    const tm = Math.round(now() / 60), S = scoreFor(wkey()).slice(), cur = [tm, Number(war.score.me) || 0, Number(war.score.them) || 0, Number(war.target) || 0];
+    if (!S.length || S[S.length - 1][0] < tm - 1) S.push(cur);
+    const T0 = Math.max(Number(war.target) || 0, ...S.map(p => Number(p[3]) || 0)), sm = Math.round(war.start / 60);
+    const req = t => { const h = (t - sm) / 60; return h <= 24 ? T0 : Math.max(0, T0 * (1 - 0.01 * Math.floor(h - 24))); };
+    const L = S[S.length - 1], lead = L[1] - L[2];
+    const back = S.slice().reverse().find(p => p[0] <= tm - 180) || S[0], hrs = Math.max(0.25, (L[0] - back[0]) / 60);
+    const rU = (L[1] - back[1]) / hrs, rT = (L[2] - back[2]) / hrs, rL = rU - rT;
+    let endAt = null, win = 0;
+    for (let t = tm; t <= sm + 123 * 60; t += 10) { const l = lead + rL * (t - tm) / 60; if (T0 && Math.abs(l) >= req(t)) { endAt = t; win = Math.sign(l) || Math.sign(lead); break; } }
+    // Chart: the lead, and the lead needed (either way), from the start to now (and the projection, up to 12 hours ahead).
+    const x1 = Math.max(tm + 60, Math.min(endAt || tm + 720, tm + 720)), W = 336, LM = 30, H = 110, top = 6;
+    const ymax = Math.max(10, T0, ...S.map(p => Math.abs(p[1] - p[2])));
+    const X = t => LM + (t - sm) / Math.max(1, x1 - sm) * (W - LM - 4), Y = v => top + (1 - (v + ymax) / (2 * ymax)) * H;
+    let svg = `<line x1="${LM}" x2="${W - 4}" y1="${Y(0)}" y2="${Y(0)}" stroke="#4a525e"/>`;
+    [ymax, ymax / 2, -ymax / 2, -ymax].forEach(v => { svg += `<text x="${LM - 4}" y="${Y(v) + 3}" fill="#9aa4b2" font-size="8" text-anchor="end">${v > 0 ? "+" : ""}${fmtN(v)}</text>`; });
+    const reqPts = []; for (let t = sm; t <= x1; t += 30) reqPts.push([t, req(t)]);
+    svg += `<polyline points="${reqPts.map(([t, v]) => `${X(t).toFixed(1)},${Y(v).toFixed(1)}`).join(" ")}" fill="none" stroke="#7ddc8f" stroke-dasharray="4 3" stroke-width="1.2"/>`
+      + `<polyline points="${reqPts.map(([t, v]) => `${X(t).toFixed(1)},${Y(-v).toFixed(1)}`).join(" ")}" fill="none" stroke="#ef6f6c" stroke-dasharray="4 3" stroke-width="1.2"/>`;
+    svg += `<polyline points="${S.map(p => `${X(p[0]).toFixed(1)},${Y(p[1] - p[2]).toFixed(1)}`).join(" ")}" fill="none" stroke="#ffa726" stroke-width="1.8"/>`;
+    svg += `<line x1="${X(tm)}" x2="${X(x1)}" y1="${Y(lead)}" y2="${Y(lead + rL * (x1 - tm) / 60)}" stroke="#ffa726" stroke-dasharray="2 3" stroke-width="1.2"/>`;
+    for (let t = Math.ceil(sm / 360) * 360; t <= x1; t += 360) svg += `<text x="${X(t)}" y="${top + H + 11}" fill="#9aa4b2" font-size="8" text-anchor="middle">${hLong(((tct() ? Math.round(t / 60) : Math.round(t / 60) + tzShift()) % 24 + 24) % 24)}</text>`;
+    const needNow = req(tm), drop = (tm - sm) / 60 > 24 ? `drops ${fmtN(T0 * 0.01)} an hour` : `drops ${fmtN(T0 * 0.01)} an hour from ${when(sm + 24 * 60)}`;
+    const verdict = endAt ? `${win > 0 ? "<b style=\"color:#7ddc8f\">You win</b>" : "<b style=\"color:#ef6f6c\">They win</b>"} in about ${dur((endAt - tm) * 60)} (around ${when(endAt)})`
+      : "No end in sight at this pace";
+    return `<div class="pc"><b>Score</b> <b style="color:#ffa726">${fmtN(L[1])}</b> – <b style="color:#ef6f6c">${fmtN(L[2])}</b> · lead <b>${lead >= 0 ? "+" : ""}${fmtN(lead)}</b>
+        <div>Lead needed now: <b>${fmtN(needNow)}</b> <span class="m">(started at ${fmtN(T0)}; ${drop})</span></div>
+        <div>Last ${hrs < 2.9 ? dur(hrs * 3600) : "3h"}: you <b>+${fmtN(rU)}</b>/h · them <b>+${fmtN(rT)}</b>/h · lead ${rL >= 0 ? "+" : ""}${fmtN(rL)}/h</div>
+        <div>At this pace: ${verdict}</div></div>
+      <div class="lg"><span><i style="background:#ffa726"></i>Lead (yours +)</span><span><i style="background:#7ddc8f"></i>You win</span><span><i style="background:#ef6f6c"></i>They win</span></div>
+      <svg viewBox="0 0 ${W} ${top + H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${svg}</svg>
+      <div class="m">Dashed lines: the lead needed (it drops 1% of the starting target each hour after 24 hours). Dotted: this pace ahead.</div>`;
+  }
+
+  // ---------- Hit list tab ----------
+  function hitTab(e) {
+    const f = facs[e]; if (!f) return need("Waiting for the first check of the enemy.");
+    const A = actFor(e), nh = nowHour(), rate = x => x && x[1] ? x[0] / x[1] : null, by = st.hitSort === "ff" ? "ff" : "soon";
+    const list = Object.values(f.members).filter(m => m.state === "Okay").map(m => {
+      const id = String(m.id), loc = A.m[id] ? hoursOf(A, id) : null, r = k => loc ? rate(loc[(nh + k) % 24]) : null;
+      const soon = loc ? Math.max(0.5 * (r(0) || 0), r(1) || 0, r(2) || 0) : 0, next = loc ? [1, 2, 3, 4, 5, 6].find(k => (r(k) || 0) >= 0.4) : null;
+      return { m, id, soon, next, on: m.on === "Online", ff: (ffs[id] && ffs[id].ff) || 0, bs: (ffs[id] && ffs[id].bs) || 0 };
+    });
+    if (!list.length) return need("Nobody on their side is in Torn and attackable right now.");
+    list.sort(by === "ff" ? (a, b) => a.on - b.on || b.ff - a.ff || b.soon - a.soon : (a, b) => a.on - b.on || b.soon - a.soon || b.ff - a.ff);
+    return `<div class="hs"><span class="m">Order:</span>${tabBtn("hsrt", "soon", "Coming online", by)}${tabBtn("hsrt", "ff", "Fair fight", by)}</div>
+      <div class="m">In Torn and attackable now. ${by === "soon" ? "Most likely to come online in the next 2 hours first: hit them now and they come online in hospital." : "Highest fair fight first (more respect per hit)."} Online ones last.</div>
+      <table class="st"><tr><th>Name</th><th>Stats</th><th>FF</th><th>Next 2h</th><th></th></tr>${list.map(x => `<tr${x.on ? ' class="dim"' : ""}>
+        <td class="nm">${esc(x.m.name)}${medTag(e, x.id)}</td><td>${x.bs ? bsTxt(x.bs) : `<span class="m">L${x.m.level || "?"}</span>`}</td><td>${x.ff ? x.ff.toFixed(2) : "–"}</td>
+        <td>${x.on ? "online" : `${Math.round(x.soon * 100)}%${x.next ? ` <span class="m">~${hLong((nh + x.next) % 24)}</span>` : ""}`}</td><td><a href="${attackUrl(x.m.id)}">Attack</a></td></tr>`).join("")}</table>
+      <div class="m">Next 2h = share of logged days they were active then; ~ = the next hour they're usually on. 💊 = times they left hospital early.</div>`;
+  }
+
+  // ---------- Summary tab ----------
+  let arch = { at: 0, idx: null, files: {}, busy: false };
+  async function loadArch() {
+    const repo = logRepo(); if (!repo || arch.busy || Date.now() - arch.at < 30 * 60e3) return;
+    arch.busy = true; arch.at = Date.now();
+    try { const t = await getText(`https://raw.githubusercontent.com/${repo}/main/wars/index.json?t=${Math.floor(Date.now() / 60e3)}`); arch.idx = t ? JSON.parse(t) : []; } catch (e) { arch.idx = []; }
+    arch.busy = false; arch.v = (arch.v || 0) + 1;
+  }
+  async function loadArchFile(f) {
+    const repo = logRepo(); if (!repo || arch.files[f] !== undefined) return; arch.files[f] = null;
+    try { const t = await getText(`https://raw.githubusercontent.com/${repo}/main/wars/${f}`); arch.files[f] = t ? JSON.parse(t) : false; } catch (e) { arch.files[f] = false; }
+    arch.v = (arch.v || 0) + 1;
+  }
+  let rwrBusy = {};
+  async function loadReport(wid) {
+    if (!wid || rwrBusy[wid] || LS.get("twr_rwr_" + wid, null)) return; rwrBusy[wid] = true;
+    try { const d = await api(`v2/torn/${wid}/rankedwarreport`); if (d && d.rankedwarreport) { LS.set("twr_rwr_" + wid, d.rankedwarreport); arch.v = (arch.v || 0) + 1; } } catch (e) {}
+  }
+  // Torn's ranked war report: { winner, us: {id: {name, attacks, score}}, them: {...} }
+  function parseReport(r, me, e) {
+    if (!r || !r.factions) return null;
+    const F = Array.isArray(r.factions) ? r.factions : Object.entries(r.factions).map(([id, f]) => Object.assign({ id: Number(id) }, f));
+    const mem = f => { const M = {}, L = Array.isArray(f && f.members) ? f.members : Object.entries((f && f.members) || {}).map(([id, m]) => Object.assign({ id: Number(id) }, m));
+      L.forEach(m => { M[String(m.id)] = { name: m.name, attacks: Number(m.attacks) || 0, score: Number(m.score) || 0 }; }); return M; };
+    const fu = F.find(f => Number(f.id) === me), ft = F.find(f => Number(f.id) === e) || F.find(f => Number(f.id) !== me);
+    const wn = r.winner && typeof r.winner === "object" ? Number(r.winner.id) : Number(r.winner) || 0;
+    return { winner: wn, us: mem(fu), them: mem(ft), su: fu ? Number(fu.score) || 0 : null, sth: ft ? Number(ft.score) || 0 : null };
+  }
+  function localWar(w) {
+    const k = keyOf(w), me = myFid();
+    if (w.wid && w.end && w.end <= now() - 300) loadReport(w.wid);
+    return { w, mine: me, us: me ? actFor(me) : null, them: actFor(w.enemy.id), score: scoreFor(k), meds: medsOf(w.enemy.id), att: attFor(k), report: w.wid ? LS.get("twr_rwr_" + w.wid, null) : null };
+  }
+  function archWar(F) {
+    const w = F.war || {}; w.enemy = w.enemy || { id: w.id, name: w.name };
+    return { w, mine: (F.us && F.us.fid) || myFid(), us: F.us, them: F.act, score: (F.score && F.score.p) || [], meds: (F.meds && F.meds.m) || {}, att: attFor(keyOf(w)), report: F.report || (w.wid ? LS.get("twr_rwr_" + w.wid, null) : null) };
+  }
+  function sumTab() {
+    loadArch();
+    const opts = [], lw = LS.get("twr_lastwar", null);
+    if (warLive()) opts.push(["cur", `This war: ${fname(war.enemy.id)}`, keyOf(war)]);
+    if (lw && lw.enemy) opts.push(["last", `Last war: ${lw.enemy.name || lw.enemy.id}`, keyOf(lw)]);
+    (arch.idx || []).forEach(x => { if (!opts.some(o => o[2] === x.key)) opts.push([x.file, `${x.date} vs ${x.name || x.enemy}`, x.key]); });
+    if (!opts.length) return need("Nothing to sum up yet: it fills in once a war starts. Finished wars are kept in your repo's wars folder.");
+    const sel = opts.some(o => o[0] === st.sumSel) ? st.sumSel : opts[0][0];
+    const pick = `<div class="hs"><select data-twr-f="sumSel" style="width:auto;max-width:100%">${opts.map(([v, x]) => `<option value="${esc(v)}"${v === sel ? " selected" : ""}>${esc(x)}</option>`).join("")}</select></div>`;
+    let D = null;
+    if (sel === "cur") D = localWar(war); else if (sel === "last") D = localWar(lw);
+    else { const F = arch.files[sel]; if (F === undefined) loadArchFile(sel); if (F) D = archWar(F); else return pick + need(F === false ? "Couldn't load that war from GitHub." : "Loading…"); }
+    return pick + sumHTML(D);
+  }
+  function sumHTML(D) {
+    const w = D.w, start = w.start || 0, ended = !!(w.end && w.end <= now()), end = ended ? w.end : now();
+    const S = D.score || [], L = S[S.length - 1], rp = parseReport(D.report, D.mine, w.enemy.id);
+    const su = rp && rp.su != null ? rp.su : L ? L[1] : (w.score && w.score.me) || 0, sth = rp && rp.sth != null ? rp.sth : L ? L[2] : (w.score && w.score.them) || 0;
+    const res = rp && rp.winner ? (rp.winner === D.mine ? '<b style="color:#7ddc8f">You won</b>' : '<b style="color:#ef6f6c">They won</b>') : ended ? "Ended" : "Ongoing";
+    const hrsOn = (Lg, id) => { let n = 0; Object.entries((Lg && Lg.m && Lg.m[id]) || {}).forEach(([day, v]) => { const a = Number(v[0]) || 0;
+      for (let h = 0; h < 24; h++) if (a >> h & 1) { const t = (Number(day) * 24 + h) * 3600; if (t + 3600 > start && t < end) n++; } }); return n; };
+    const A = D.att, am = (A && A.m) || {};
+    const ids = new Set([...Object.keys((D.us && D.us.n) || {}), ...Object.keys(am), ...(rp ? Object.keys(rp.us) : [])]);
+    const ours = [...ids].map(id => { const a = am[id], r = rp && rp.us[id];
+      const z = A && A.n ? 0 : null;
+      return { name: (D.us && D.us.n && D.us.n[id]) || (a && a.n) || (r && r.name) || id, on: hrsOn(D.us, id), h: a ? a.h : r ? r.attacks : z, c: a ? a.c : z, g: a ? a.g : z, l: a ? a.l : z, sc: r ? r.score : null }; });
+    const net = x => (x.g || 0) - (x.l || 0);
+    ours.sort((a, b) => (A ? net(b) - net(a) : (b.sc || 0) - (a.sc || 0)) || b.on - a.on || String(a.name).localeCompare(String(b.name)));
+    const tids = new Set([...Object.keys((D.them && D.them.n) || {}), ...(rp ? Object.keys(rp.them) : [])]);
+    const theirs = [...tids].map(id => { const r = rp && rp.them[id];
+      return { name: (D.them && D.them.n && D.them.n[id]) || (r && r.name) || id, on: hrsOn(D.them, id), h: r ? r.attacks : null, sc: r ? r.score : null, md: ((D.meds && D.meds[id]) || []).filter(tm => tm * 60 >= start && tm * 60 <= end).length }; });
+    theirs.sort((a, b) => (b.sc || 0) - (a.sc || 0) || b.on - a.on);
+    const n1 = v => v == null ? "–" : (Math.round(v * 10) / 10).toLocaleString(), sum = (a, k) => a.reduce((x, y) => x + (y[k] || 0), 0);
+    const hasA = !!(A && A.n), hasR = !!rp;
+    const ourTable = `<div class="tw"><table class="st"><tr><th>Name</th><th>On h</th><th>Hits</th>${hasA ? "<th>Chain</th><th>+Resp</th><th>−Resp</th><th>Net</th>" : ""}${hasR ? "<th>Score</th>" : ""}</tr>`
+      + ours.map(x => `<tr><td class="nm">${esc(x.name)}</td><td>${x.on}</td><td>${x.h == null ? "–" : x.h}</td>${hasA ? `<td>${x.c || 0}</td><td>${n1(x.g)}</td><td>${n1(x.l)}</td><td><b>${n1(net(x))}</b></td>` : ""}${hasR ? `<td>${n1(x.sc)}</td>` : ""}</tr>`).join("")
+      + `<tr class="tot"><td>Total</td><td>${sum(ours, "on")}</td><td>${hasA || hasR ? sum(ours, "h") : "–"}</td>${hasA ? `<td>${sum(ours, "c")}</td><td>${n1(sum(ours, "g"))}</td><td>${n1(sum(ours, "l"))}</td><td><b>${n1(sum(ours, "g") - sum(ours, "l"))}</b></td>` : ""}${hasR ? `<td>${n1(sum(ours, "sc"))}</td>` : ""}</tr></table></div>`;
+    const theirTable = `<div class="tw"><table class="st"><tr><th>Name</th><th>On h</th>${hasR ? "<th>Hits</th><th>Score</th>" : ""}<th>💊</th></tr>`
+      + theirs.map(x => `<tr><td class="nm">${esc(x.name)}</td><td>${x.on}</td>${hasR ? `<td>${x.h}</td><td>${n1(x.sc)}</td>` : ""}<td>${x.md || ""}</td></tr>`).join("")
+      + `<tr class="tot"><td>Total</td><td>${sum(theirs, "on")}</td>${hasR ? `<td>${sum(theirs, "h")}</td><td>${n1(sum(theirs, "sc"))}</td>` : ""}<td>${sum(theirs, "md") || ""}</td></tr></table></div>`;
+    const note = hasA ? (A.err ? `Your faction's attacks: ${esc(A.err)} (${A.n} read so far).` : `From ${A.n} of your faction's attacks, read on this phone.`)
+      : A && A.err ? `Hits, chain hits and respect: ${esc(A.err)}; your leader can give your position faction API access.` : "Hits, chain hits and respect come from your faction's attacks, read during the war while Torn is open (needs faction API access).";
+    return `<div class="pc"><b>vs ${esc(w.enemy.name || fname(w.enemy.id))}</b> <span class="m">· ${esc(w.kind || "war")} · ${start ? when(Math.round(start / 60)) : "?"} → ${ended ? when(Math.round(end / 60)) : "now"} (${dur(end - start)})</span>
+        <div>${res} · score <b style="color:#ffa726">${fmtN(su)}</b> – <b style="color:#ef6f6c">${fmtN(sth)}</b> · lead ${su - sth >= 0 ? "+" : ""}${fmtN(su - sth)}</div></div>
+      <div class="pc"><b style="color:#ffa726">${esc(fname(D.mine))}</b> <span class="m">· On h = hours they were active during the war</span>${ourTable}<div class="m">${note}${hasR ? " Score = war score from Torn's war report." : ended && w.wid ? " Torn's war report adds each member's war score shortly after the end." : ""}</div></div>
+      <div class="pc"><b style="color:#ef6f6c">${esc(w.enemy.name || fname(w.enemy.id))}</b>${theirTable}<div class="m">💊 = times they left hospital early.</div></div>`;
+  }
+
+  const TABS = [["war", "War"], ["score", "Score"], ["plan", "Plan"], ["hits", "Hit list"], ["enemy", "Enemy"], ["ours", "Ours"], ["cov", "Coverage"], ["sum", "Summary"], ["settings", "⚙ Settings"]];
   function plannerHTML() {
-    const e = enemyId(); if (!e) return need("No war enemy yet. Logging starts when your faction gets a war.");
-    const me = myFid(), tab = ["war", "plan", "enemy", "ours", "cov"].includes(st.tab) ? st.tab : "war";
-    const head = `<div class="tabs">${[["war", "War"], ["plan", "Plan"], ["enemy", "Enemy"], ["ours", "Ours"], ["cov", "Coverage"]].map(([v, x]) => tabBtn("tab", v, x, tab)).join("")}</div>
-      <div class="hs"><span class="m">Times:</span>${tabBtn("tz", "tct", "TCT", tct() ? "tct" : "local")}${tabBtn("tz", "local", "Your time", tct() ? "tct" : "local")}</div>`;
-    const body = tab === "enemy" || !me ? enemyTab(e) : tab === "war" ? warTab(e, me) : tab === "plan" ? planTab(e, me) : tab === "ours" ? oursTab(me) : covTab(e, me);
+    const tab = TABS.some(([v]) => v === st.tab) ? st.tab : "war", e = enemyId(), me = myFid();
+    const head = `<div class="tabs">${TABS.map(([v, x]) => tabBtn("tab", v, x, tab)).join("")}</div>`;
+    if (tab === "settings") return head;
+    if (tab === "sum") return head + sumTab();
+    if (!e) return head + need("No war enemy yet. Logging starts when your faction gets a war.");
+    const body = tab === "score" ? scoreTab() : tab === "hits" ? hitTab(e) : tab === "enemy" || !me ? enemyTab(e) : tab === "war" ? warTab(e, me) : tab === "plan" ? planTab(e, me) : tab === "ours" ? oursTab(me) : covTab(e, me);
     return head + body;
+  }
+
+  // ---------- Push / turtle reminders (off by default) ----------
+  let remC = null, remEl = null;
+  function reminders() {
+    const kind = ["push", "turtle", "both"].includes(st.rem) ? st.rem : "off";
+    const drop = () => { if (remEl) { remEl.remove(); remEl = null; } };
+    if (kind === "off" || !warLive()) return drop();
+    if (!remC || Date.now() - remC.at > 10 * 60e3 || remC.tz !== st.tz) {
+      const me = myFid(), e = enemyId(); if (!me || !e) return drop();
+      const U = hourly(actFor(me)), T = hourly(actFor(e)); remC = { at: Date.now(), tz: st.tz, push: window3(U, T, true), turt: window3(U, T, false) };
+    }
+    const d = new Date(), hh = tct() ? d.getUTCHours() : d.getHours(), mm = tct() ? d.getUTCMinutes() : d.getMinutes(), lead = Math.max(1, Math.min(180, Number(st.remMin) || 15));
+    let show = null;
+    [["push", remC.push, "Push"], ["turtle", remC.turt, "Turtle"]].forEach(([k, w, label]) => {
+      if (!w || show || (kind !== "both" && kind !== k)) return;
+      const until = ((w.h * 60 - (hh * 60 + mm)) % 1440 + 1440) % 1440, started = 1440 - until;
+      if (!((until > 0 && until <= lead) || started <= 10)) return;
+      const key = `${k}:${Math.round((Date.now() + (until <= lead ? until : -started) * 60e3) / 36e5)}`;
+      if ((st.remClosed || []).includes(key)) return;
+      show = { key, html: `⏱ <b>${label} window</b> ${hLong(w.h)}–${hLong((w.h + 3) % 24)} ${until <= lead && until > 0 ? `starts in ${until} min` : "has started"} · usually ${f1(w.u)} of ours v ${f1(w.t)} of theirs active` };
+    });
+    if (!show) return drop();
+    if (!bans || !bans.isConnected) { bans = document.createElement("div"); bans.className = "twr-bans"; document.body.appendChild(bans); }
+    if (!remEl || !remEl.isConnected) { remEl = document.createElement("div"); remEl.className = "twr-ban twr-rem"; bans.appendChild(remEl); }
+    if (remEl.dataset.k !== show.key + show.html) {
+      remEl.dataset.k = show.key + show.html; remEl.innerHTML = `<span>${show.html}</span><button type="button" aria-label="Close">×</button>`;
+      remEl.querySelector("button").onclick = () => { Object.assign(st, LS.get("twr_cfg", {})); st.remClosed = (st.remClosed || []).concat(show.key).slice(-20); save(); drop(); };
+    }
   }
   async function pollPerson(id) {
     const d = await api(`user/${id}?selections=profile`);
@@ -652,21 +866,24 @@
       if (st.on && st.offAt && Date.now() > st.offAt) { st.on = false; save(); }
       if (mode() === "off") throw "sleep";                                   // no calls at all
       // Wars only: is there a war? Every 30 minutes (every 5 on the war page). Nothing else until there is.
-      if (mode() === "war") await loadWar(false, page().kind === "war" ? 5 * 60e3 : 30 * 60e3);
+      if (mode() === "war") await loadWar(false, warLive() ? 2 * 60e3 : page().kind === "war" ? 5 * 60e3 : 30 * 60e3);
       if (!active()) throw "sleep";
       const pg = page(), every = Math.max(15, Number(st.every) || 30) * 1000, want = new Set();
-      if (st.on || pg.kind === "war" || nxOpen()) { if (!st.fid) await loadWar(false); const e = enemyId(); if (e) want.add(e); }
+      if (st.on || pg.kind === "war" || nxOpen()) { if (!st.fid) await loadWar(false, warLive() ? 2 * 60e3 : 5 * 60e3); const e = enemyId(); if (e) want.add(e); }
       if (pg.kind === "faction" && pg.fid) want.add(pg.fid);
       if (pg.kind === "war" || pg.kind === "mine") { const me = await myFaction(); if (me) want.add(me); }
       // Enemy online hours: on any other Torn page, check the war enemy every 10 minutes (the war itself every 30).
       if (!st.on && pg.kind !== "war" && !nxOpen()) {
-        if (!st.fid) await loadWar(false, 30 * 60e3);
+        if (!st.fid) await loadWar(false, warLive() ? 2 * 60e3 : 30 * 60e3);
         const e = enemyId(), gap = atWar() ? 2 * 60e3 : 10 * 60e3; if (e && e !== myFid() && Date.now() - LS.get("twr_last_" + e, 0) >= gap) want.add(e);
       }
       // During a war (or while one is coming): your own faction too, every 2 minutes, for the War planner.
       if (atWar()) { const me = await myFaction(); if (me && me !== enemyId() && Date.now() - LS.get("twr_last_" + me, 0) >= 2 * 60e3) want.add(me); }
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
       await checkHomes();
+      // Your faction's attacks, for the Summary (during the war, and for 6 hours after it ends)
+      if (warLive()) await pollAttacks(war).catch(() => {});
+      else { const lw = LS.get("twr_lastwar", null); if (lw && lw.end && now() - lw.end < 6 * 3600) await pollAttacks(lw).catch(() => {}); }
       await loadRemote().catch(() => {});
       { const e2 = enemyId(); if (e2 && facs[e2]) await loadFF(e2).catch(() => {}); }
       if (pg.kind === "profile" && pg.id && isEnemy(pg.id)) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
@@ -705,7 +922,7 @@
     .twr-bar button{border:1px solid #3b434e;background:#262b33;color:#d8dee6;border-radius:6px;padding:4px 10px;font:inherit;cursor:pointer}
     .twr-bar button.on{background:#c62828;border-color:#c62828;color:#fff}
     .twr-bar .set{display:none;margin-top:8px;gap:6px 10px;grid-template-columns:1fr auto;align-items:center}
-    .twr-bar.open .set{display:grid}
+    .twr-bar.hopen.tset .set{display:grid}
     .twr-bar input,.twr-bar select{width:110px;padding:4px 6px;border:1px solid #3b434e;border-radius:6px;background:#121519;color:#e8edf3;font:inherit}
     .twr-bar .err{color:#ff8a80}
     .twr-bar details.tos summary{cursor:pointer;color:#9aa4b2;font-size:12px} .twr-bar details.tos table{border-collapse:collapse;margin:4px 0;font-size:11px}
@@ -715,8 +932,8 @@
     .twr-bar .mem{margin-top:6px} .twr-bar .mr{display:flex;align-items:center;gap:4px;height:15px;font-size:11px}
     .twr-bar .mr .nm{width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none} .twr-bar .mr .cells{display:flex;gap:1px;flex:none}
     .twr-bar .mr .lv{width:30px;flex:none;text-align:right;color:#e6c35c;font-size:10px;margin-right:2px} .twr-bar .mr .lvl{color:#7d8794}
-    .twr-bar .tabs{display:flex;gap:0;overflow-x:auto;border-bottom:1px solid #333a44;margin-bottom:6px;-webkit-overflow-scrolling:touch}
-    .twr-bar .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:#9aa4b2;padding:6px 10px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
+    .twr-bar .tabs{display:flex;flex-wrap:wrap;gap:0;border-bottom:1px solid #333a44;margin-bottom:6px}
+    .twr-bar .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:none;color:#9aa4b2;padding:6px 8px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
     .twr-bar .tabs button.on{color:#ff8a65;border-bottom-color:#ff8a65;background:none}
     .twr-bar .lg{display:flex;gap:12px;margin-top:6px;font-size:12px} .twr-bar .lg i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
     .twr-bar .pc{margin-top:8px;padding:7px 9px;border:1px solid #333a44;border-radius:8px;background:#20252c;font-size:12px;line-height:1.5}
@@ -724,7 +941,13 @@
     .twr-bar table.hb th{color:#9aa4b2;font-weight:600} .twr-bar table.hb th.now{color:#ffa726} .twr-bar table.hb th.rl{width:30px;text-align:left}
     .twr-bar table.hb td{color:#fff;text-shadow:0 0 2px #000} .twr-bar table.hb td.tag{padding:0;height:12px;text-shadow:none}
     .twr-bar .pu,.twr-bar .tu{display:block;white-space:nowrap;width:0;overflow:visible;font-size:9px;text-align:left} .twr-bar .pu{color:#ffa726} .twr-bar .tu{color:#64b5f6}
-    .twr-bar .hs{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap} .twr-bar .hs button{padding:2px 8px;font-size:11px} .twr-bar .hs button.on{background:#2b4a6b;border-color:#2b4a6b}
+    .twr-bar .hs{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}
+    .twr-bar .md,.twr-nx .md{font-size:9px;margin-left:3px;color:#9cc4ff}
+    .twr-bar .tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
+    .twr-bar table.st{border-collapse:collapse;margin-top:4px;font-size:11px;width:100%} .twr-bar table.st th{color:#9aa4b2;font-weight:600;text-align:left;padding:2px 4px;white-space:nowrap}
+    .twr-bar table.st td{padding:2px 4px;white-space:nowrap} .twr-bar table.st tr:nth-child(even) td{background:#20252c} .twr-bar table.st td.nm{max-width:96px;overflow:hidden;text-overflow:ellipsis}
+    .twr-bar table.st tr.dim td{opacity:.55} .twr-bar table.st tr.tot td{border-top:1px solid #333a44;font-weight:700} .twr-bar table.st a{color:#ff8a65;font-weight:600;text-decoration:none}
+    .twr-ban.twr-rem{background:#1f3a5c} .twr-bar .hs button{padding:2px 8px;font-size:11px} .twr-bar .hs button.on{background:#2b4a6b;border-color:#2b4a6b}
     .twr-bar .mr i{display:block;width:7px;height:11px;border-radius:1px} .twr-bar .mr .q{color:#7ddc8f;font-size:10px;white-space:nowrap}
     .twr-bar .sums{font-size:12px;color:#c9d1db;line-height:1.5} .twr-bar .sum b{color:#e8edf3;display:inline-block;min-width:38px}
     .twr-bar .sum .ok{color:#7ddc8f} .twr-bar .sum .h{color:#ff9a9a} .twr-bar .sum .aw{color:#9cc4ff}
@@ -840,12 +1063,14 @@
     const ln = el.querySelector(".ln"); if (ln._h !== line) { ln._h = line; ln.innerHTML = line; }
     const er = el.querySelector(".err"); er.textContent = err; er.style.display = err ? "" : "none";
     const hb = el.querySelector('[data-twr="hrs"]'), hp = el.querySelector(".hrs");
-    hb.style.display = pg.kind === "profile" || !enemyId() ? "none" : "";
+    hb.style.display = pg.kind === "profile" ? "none" : "";
+    el.classList.toggle("tset", st.tab === "settings");
+    el.querySelector('[data-twr="gear"]').className = el.classList.contains("hopen") && st.tab === "settings" ? "on2" : "";
     el.querySelector('[data-twr="nx"]').style.display = nxKey() && !nxOpen() ? "" : "none"; // only to bring a closed pop-up back
-    hb.className = el.classList.contains("hopen") ? "on2" : "";
+    hb.className = el.classList.contains("hopen") && st.tab !== "settings" ? "on2" : "";
     if (el.classList.contains("hopen")) {
       const e = enemyId(), me = myFid(), A = e && actFor(e), B = me && actFor(me), se = e ? serFor(e) : [], sm = me ? serFor(me) : [];
-      const k = [st.tab, st.tz, st.hrsSort, st.ourSort, st.wRange, st.wAvg, st.wMetric, A && A.last, B && B.last, se.length && se[se.length - 1][0], sm.length && sm[sm.length - 1][0],
+      const k = [st.tab, st.tz, st.hrsSort, st.ourSort, st.wRange, st.wAvg, st.wMetric, st.hitSort, st.sumSel, scoreV, medV, attV, arch.v, war && war.ts, A && A.last, B && B.last, se.length && se[se.length - 1][0], sm.length && sm[sm.length - 1][0],
         nowHour(), Math.floor(Date.now() / 300e3), ffsV, ffErr, remote && remote.got].join(":");
       if (hp._k !== k) { hp._k = k; hp.innerHTML = plannerHTML(); }
     }
@@ -854,6 +1079,9 @@
     const opt = k => [["off", "Off"], ["star", "★ watched"], ["all", "Every enemy"]].map(([v, x]) => `<option value="${v}"${st[k] === v ? " selected" : ""}>${x}</option>`).join("");
     const html = `
         <label for="twr-mode">Radar <span class="m">(Wars only = asleep until your faction has a war)</span></label><select id="twr-mode" data-twr-f="mode"><option value="war"${mode() === "war" ? " selected" : ""}>Wars only</option><option value="always"${mode() === "always" ? " selected" : ""}>Always</option><option value="off"${mode() === "off" ? " selected" : ""}>Off</option></select>
+        <label for="twr-tz">Times</label><select id="twr-tz" data-twr-f="tz"><option value="tct"${tct() ? " selected" : ""}>TCT</option><option value="local"${tct() ? "" : " selected"}>Your time</option></select>
+        <label for="twr-rem">Push / turtle reminder <span class="m">(one banner before the window)</span></label><select id="twr-rem" data-twr-f="rem">${[["off", "Off"], ["push", "Push"], ["turtle", "Turtle"], ["both", "Both"]].map(([v, x]) => `<option value="${v}"${(st.rem || "off") === v ? " selected" : ""}>${x}</option>`).join("")}</select>
+        <label for="twr-remm">Minutes before</label><input id="twr-remm" type="number" inputmode="numeric" data-twr-f="remMin" value="${esc(st.remMin || 15)}">
         <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
         <label for="twr-repo">Always-on log <span class="m">(your GitHub repo, blank = off)</span></label><input id="twr-repo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="logRepo" value="${esc(st.logRepo)}" placeholder="owner/repo">
         <label for="twr-ffk">FFScouter key <span class="m">(optional, only sent to ffscouter.com${ffKey() ? "; 0 = remove" : ""})</span></label><input id="twr-ffk" type="password" maxlength="16" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="ffkey" placeholder="${ffKey() ? "saved" : "16 characters"}">
@@ -867,7 +1095,7 @@
           ["Data Sharing", "Nobody. Optional always-on log: general public (the repo is public)"],
           ["Purpose of Use", "Competitive advantage (wars: enemy status, timers and online hours)"],
           ["Key Storage & Sharing", "Not stored / Not shared (this browser only, sent only to api.torn.com). Always-on log: its own Public key, Stored / Used only for automation (GitHub secret)"],
-          ["Key Access Level", "Public"]].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</table>
+          ["Key Access Level", "Public. The Summary's hits and respect read your faction's attacks: Limited, and faction API access for your position"]].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</table>
           <span class="m">Stat estimates come from <a href="https://ffscouter.com" target="_blank" rel="noopener" style="color:#9cc4ff">FF Scouter</a> (its terms apply): read from its cache on this device, or with the FFScouter key you registered there. Your Torn key is never sent to it.</span></details>
         <span class="m" style="grid-column:1/-1">ⓘ How it all works: Torn Addons menu → Settings → 📖 Guide → War Radar.</span>`;
     if (set._h !== html && !set.contains(document.activeElement)) { set._h = html; set.innerHTML = html; }
@@ -932,6 +1160,40 @@
     bar();
   }
 
+  // ---------- Your faction's attacks during a war ----------
+  // Read every 2 minutes during the war while Torn is open, catching up from where it left off; and for 6 hours after it
+  // ends, to get the last ones. Needs faction API access for your position. Kept on this phone only.
+  let attV = 0;
+  const attFor = k => LS.get("twr_att_" + k, null);
+  const fidOf = p => p ? Number((p.faction && (p.faction.id || p.faction.faction_id)) || p.faction_id || 0) : 0;
+  function addAttack(A, a, me, w) {
+    const t = Number(a.started || a.timestamp_started) || 0; if (t < w.start || (w.end && t > w.end)) return;
+    const at = a.attacker, df = a.defender;
+    const row = p => { const id = String(p.id); return A.m[id] || (A.m[id] = { n: p.name || id, h: 0, w: 0, c: 0, g: 0, d: 0, l: 0 }); };
+    if (at && at.id && fidOf(at) === me) { const r = row(at); r.h++; if (a.is_ranked_war || fidOf(df) === w.enemy.id) r.w++; if (Number(a.chain) > 0) r.c++; r.g += Number(a.respect_gain) || 0; }
+    if (df && df.id && fidOf(df) === me) { const r = row(df); r.d++; r.l += Number(a.respect_loss) || 0; }
+  }
+  async function pollAttacks(w) {
+    const me = myFid(); if (!w || !w.enemy || !w.start || w.start > now() || !me) return;
+    const k = keyOf(w), A = attFor(k) || { from: w.start, ids: [], m: {}, n: 0 };
+    if (A.done || (A.err && Date.now() - A.errAt < 60 * 60e3) || Date.now() - (A.at || 0) < 2 * 60e3) return;
+    const end = w.end && w.end <= now() ? w.end : 0;
+    let from = Math.max(w.start, A.from || 0);
+    for (let pg = 0; pg < 10; pg++) {
+      let d;
+      try { d = await api(`v2/faction/attacks?limit=100&sort=ASC&from=${from}${end ? `&to=${end}` : ""}`); }
+      catch (e) { A.err = [6, 7, 16].includes(e.code) ? "needs faction API access for your position" : e.message; A.errAt = Date.now(); break; }
+      const L = Array.isArray(d.attacks) ? d.attacks : Object.values(d.attacks || {}), seen = new Set(A.ids);
+      L.forEach(a => { const id = String(a.id || a.code || ""); if (!id || seen.has(id)) return; seen.add(id); addAttack(A, a, me, w); A.n++; });
+      const last = L.length ? Number(L[L.length - 1].started || L[L.length - 1].timestamp_started) || from : from;
+      A.ids = L.filter(a => (Number(a.started || a.timestamp_started) || 0) >= last).map(a => String(a.id || a.code || ""));
+      A.from = last; A.err = "";
+      if (L.length < 100) { if (end && now() - end > 600) A.done = true; break; }
+      from = last;
+    }
+    A.at = Date.now(); LS.set("twr_att_" + k, A); attV++;
+  }
+
   // ---------- Next out ----------
   let nx = null;
   function nextOut() {
@@ -943,7 +1205,7 @@
     const ready = Object.values(f.members).filter(m => m.state === "Okay").length;
     const html = `<div class="hd"><b>⏱ Next out</b><span class="m">${ready} ready</span><button type="button" data-twr="nxx" aria-label="Close">×</button></div>`
       + L.slice(0, 5).map(m => { const left = m.until - t, bs = ffs[m.id] && ffs[m.id].bs;
-        return `<div class="rw"><span class="nm">${esc(m.name)}</span><span class="bs">${bs ? bsTxt(bs) : `<span class="m">L${m.level || "?"}</span>`}</span>`
+        return `<div class="rw"><span class="nm">${esc(m.name)}${medTag(enemyId(), String(m.id))}</span><span class="bs">${bs ? bsTxt(bs) : `<span class="m">L${m.level || "?"}</span>`}</span>`
           + `<span class="tm${left < 60 ? " hot" : ""}">${short(left)}</span><a href="${attackUrl(m.id)}">Attack</a></div>`; }).join("");
     if (nx._h !== html) { nx._h = html; nx.innerHTML = html; }
   }
@@ -1014,10 +1276,13 @@
     const b = e.target.closest(".twr-bar [data-twr], .twr-nx [data-twr]"); if (!b) return; // only the radar's own buttons, never <html data-twr>
     e.preventDefault();
     if (b.dataset.twr === "on") { st.on = !st.on; st.offAt = st.on ? Date.now() + 3 * 36e5 : 0; save(); if (st.on) cycle(); paint(); }
-    if (b.dataset.twr === "gear") document.querySelector(".twr-bar").classList.toggle("open");
-    if (b.dataset.twr === "hrs") { document.querySelector(".twr-bar").classList.toggle("hopen"); bar(); }
+    if (b.dataset.twr === "gear") { const el = document.querySelector(".twr-bar");
+      if (el.classList.contains("hopen") && st.tab === "settings") el.classList.remove("hopen"); else { el.classList.add("hopen"); st.tab = "settings"; save(); } bar(); }
+    if (b.dataset.twr === "hrs") { const el = document.querySelector(".twr-bar");
+      if (el.classList.contains("hopen") && st.tab !== "settings") el.classList.remove("hopen"); else { el.classList.add("hopen"); if (st.tab === "settings") { st.tab = "war"; save(); } } bar(); }
     const pick = (k, ok, d) => { st[k] = ok.includes(b.dataset.v) ? b.dataset.v : d; save(); bar(); };
-    if (b.dataset.twr === "tab") pick("tab", ["war", "plan", "enemy", "ours", "cov"], "war");
+    if (b.dataset.twr === "tab") pick("tab", TABS.map(x => x[0]), "war");
+    if (b.dataset.twr === "hsrt") pick("hitSort", ["soon", "ff"], "soon");
     if (b.dataset.twr === "tz") pick("tz", ["tct", "local"], "tct");
     if (b.dataset.twr === "osort") pick("ourSort", ["now", "level"], "now");
     if (b.dataset.twr === "wr") pick("wRange", ["24h", "all"], "24h");
@@ -1034,6 +1299,10 @@
     else if (f === "fid") { st.fid = v; war = null; LS.del("twr_war"); }
     else if (f === "mode") st.mode = ["war", "always", "off"].includes(v) ? v : "war";
     else if (f === "logRepo") { st.logRepo = v; remote = null; LS.del("twr_remote"); }
+    else if (f === "tz") st.tz = v === "local" ? "local" : "tct";
+    else if (f === "rem") { st.rem = ["push", "turtle", "both"].includes(v) ? v : "off"; remC = null; }
+    else if (f === "remMin") st.remMin = Math.max(1, Math.min(180, Number(v) || 15));
+    else if (f === "sumSel") st.sumSel = v;
     else if (f === "ffkey") {
       if (/^[A-Za-z0-9]{16}$/.test(v)) { LS.set("twr_ffkey", v); Object.keys(localStorage).filter(k => k.startsWith("twr_ffat_")).forEach(k => LS.del(k)); }
       else if (v === "0") LS.del("twr_ffkey");
@@ -1065,4 +1334,5 @@
   cycle();
   setInterval(cycle, 5000);                       // each faction is still only checked every 30 s (shared across tabs)
   setInterval(() => { paint(); alerts(); nextOut(); }, 1000); // countdowns
+  setInterval(reminders, 30e3); setTimeout(reminders, 5000);
 })();
