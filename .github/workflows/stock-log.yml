@@ -34,7 +34,7 @@ jobs:
             sleep $((i * 10))
           done
           exit 1
-      # Both factions every 2 minutes for about 8 minutes (5 checks), then saved. Never stops the stock log.
+      # Both factions every 2 minutes for about 8 minutes (5 checks), then saved; finished wars go to wars/. Never stops the stock log.
       - name: War log
         run: node war.mjs
         continue-on-error: true
@@ -46,6 +46,7 @@ jobs:
         run: |
           [ -f war.json ] || exit 0
           git add war.json
+          if [ -d wars ]; then git add wars; fi
           git diff --cached --quiet && exit 0
           git commit -m "war log"
           for i in 1 2 3; do
