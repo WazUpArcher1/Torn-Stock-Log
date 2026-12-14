@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.64.0
+// @version      1.64.3
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4745,7 +4745,8 @@
     }
     // #127 Look ahead: the next `gymAhead` days of energy, in small steps. Each stat keeps the energy it would get from always
     // training the stat furthest behind (so the build ends up on target), but spends it in the best gym it will have in that
-    // window: stats whose dots won't improve go first, stats whose dots jump wait for the unlock. A waiting stat that drops
+    // window: the stats that gain least by waiting go first (dots now against their best in the window), the ones whose dots
+    // jump most wait for the unlock. A waiting stat that drops
     // `gymLag`% behind its target trains anyway, so nothing waits forever. Gains use the gym formula at your base happy.
     function aheadPlan(a, p) {
       const days = Math.min(60, Math.max(0, Number(st.gymAhead) || 0)), lag = Math.min(50, Math.max(0, Number(st.gymLag) || 0)) / 100;
@@ -4783,10 +4784,15 @@
       const segs = [];
       ahead.seq.forEach(([x, g], i) => { const l = segs[segs.length - 1]; if (l && l.x === x) l.to = (i + 1) * c; else segs.push({ x, from: i * c, to: (i + 1) * c, d: best(x, g).d }); });
       const first = ahead.seq[0][0], bf = base.seq[0][0];
-      let waits = null; // the stat that would have gone first, and the unlock it waits for
-      if (bf !== first) { const o = opens.find(([, n]) => best(bf, n).d > best(bf, a.hi).d + 0.05); if (o) waits = { s: bf, from: best(bf, a.hi).d, to: best(bf, o[1]).d, id: best(bf, o[1]).id, day: o[0] / a.perDay }; }
+      // The stat that would have gone first: when this order first trains it, and in which gym.
+      let waits = null;
+      if (bf !== first) {
+        const k = ahead.seq.findIndex(([x]) => x === bf);
+        if (k > 0) { const g = ahead.seq[k][1]; waits = { s: bf, from: best(bf, a.hi).d, to: best(bf, g).d, id: best(bf, g).id, day: k * c / a.perDay }; }
+      }
+      const fNow = best(first, a.hi).d, fEnd = best(first, gEnd).d; // the stat trained first: its dots now and its best in the window
       const extra = ahead.gained - base.gained;
-      return { days, lag: Math.round(lag * 100), opens, segs, first, waits, extra, pct: base.gained ? extra / base.gained : 0, perDay: a.perDay };
+      return { days, lag: Math.round(lag * 100), opens, segs, first, waits, fNow, fEnd, extra, pct: base.gained ? extra / base.gained : 0, perDay: a.perDay };
     }
     function aheadHTML(P, nm) {
       const day = e => e / P.perDay, d1 = v => v < 0.05 ? "now" : `day ${Math.round(v * 10) / 10}`;
@@ -4810,7 +4816,10 @@
       const x = P ? a.rows.find(r => r.s === P.first) || a.pick : a.pick;
       const pc = r => Math.round(r * 100) + "%", dayTxt = v => v < 1 ? "under a day" : `${Math.round(v * 10) / 10} days`;
       let why = !x ? "No stat can be trained in your gyms." : a.maxB > 0.05 ? `Furthest behind target (${pc(x.r)}).` : "On target; best dots right now.";
-      if (P && x && P.waits) why = `Its dots don't improve in ${P.days} days (${pc(x.r)} of target). ${cap(P.waits.s)} waits ${dayTxt(P.waits.day)} for ${nm(P.waits.id)} (${P.waits.from.toFixed(1)} → ${P.waits.to.toFixed(1)} dots).`;
+      const up = (from, to) => `${from.toFixed(1)} → ${to.toFixed(1)} dots, +${Math.round((to / from - 1) * 100)}%`;
+      if (P && x && P.waits) why = (P.fEnd > P.fNow + 0.05 ? `Waiting helps it least: ${up(P.fNow, P.fEnd)} in ${P.days} days (${pc(x.r)} of target).`
+        : `Its dots don't improve in ${P.days} days (${pc(x.r)} of target).`) + (P.waits.to > P.waits.from + 0.05 ? ` ${cap(P.waits.s)} waits ${dayTxt(P.waits.day)} for ${nm(P.waits.id)} (${up(P.waits.from, P.waits.to)}).`
+        : ` ${cap(P.waits.s)} follows${P.waits.day >= 1 ? " in " + dayTxt(P.waits.day) : ""}, taking turns.`);
       else if (!P && x && a.behind && a.behind !== x && a.soon) why += ` ${cap(a.behind.s)} waits for ${nm(a.next)} (${a.behind.now.d.toFixed(1)} → ${a.behind.nx.toFixed(1)} dots).`;
       const row = r => `<tr><td><b>${cap(r.s)}</b>${x && r.s === x.s ? ` <span style="color:var(--ok)">next</span>` : ""}<br><span class="msg">${H.fmt(r.S)}</span></td><td class="${r.r < 0.95 ? "neg" : r.r > 1.02 ? "" : "pos"}">${pc(r.r)}</td><td>${r.now.d ? r.now.d.toFixed(1) : "—"}<br><span class="msg">${r.now.id ? nm(r.now.id) : ""}</span></td><td>${a.next ? (r.nx ? r.nx.toFixed(1) : "—") : "—"}</td></tr>`;
       const gymLine = !a.next ? `${nm(String(a.hi))}: the last standard gym.` :
@@ -5755,18 +5764,17 @@
     const ownText = e => [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join("").trim();
     const txt = el => { let t = el.textContent || ""; el.querySelectorAll(".tah-pt").forEach(g => { t = t.replace(g.textContent, ""); }); return t; };
     const fx = n => Number(n || 0).toFixed(2);
-    let tagged = 0, bestShown = false;
+    let tagged = 0, pageBest = null; // pageBest: { l, v } the best $/pt among the cards Torn shows (after its filters)
     function untag() {
       document.querySelectorAll(".tah-pt").forEach(e => e.remove());
       document.querySelectorAll(".tah-best").forEach(e => e.classList.remove("tah-best"));
-      tagged = 0; bestShown = false;
+      tagged = 0; pageBest = null;
     }
     function tag() {
       const c = pageCur();
       if (!onMarket() || !c || !c.L.length) return untag();
-      const { best, per } = calc(c), byPrice = {};
+      const { per } = calc(c), byPrice = {}, found = [];
       c.L.forEach(l => (byPrice[l.p] = byPrice[l.p] || []).push(l));
-      tagged = 0; bestShown = false;
       document.querySelectorAll("span, div, p, li, b, strong").forEach(e => {
         const t = ownText(e);
         if (!/^\$[\d,]+$/.test(t) || e.closest(".tah, #tah-stack, .tah-pt")) return;
@@ -5782,22 +5790,30 @@
         // Not in Torn's API copy yet: armor from the card itself; for weapons only damage + accuracy (their order doesn't matter).
         if (!l && c.kind === "armor" && nums.length === 1) l = { p: price, a: +nums[0] };
         if (!l && c.kind === "weapon" && st.wm === "sum" && nums.length === 2) l = { p: price, d: +nums[0], c: +nums[1] };
-        const ok = l && pts(c, l) > 0, isBest = !!(ok && best && l.p === best.p && Math.abs(pts(c, l) - pts(c, best)) < 1e-9);
+        const ok = l && pts(c, l) > 0;
         let g = card.querySelector(":scope > .tah-pt");
         if (!ok) { if (g) g.remove(); card.classList.remove("tah-best"); return; }
         const label = `${H.money(per(l))}/pt`;
         if (!g) { g = document.createElement("span"); g.className = "tah-pt"; card.appendChild(g); }
         if (g.textContent !== label) g.textContent = label;
-        if (g.classList.contains("b") !== isBest) g.classList.toggle("b", isBest);
-        if (card.classList.contains("tah-best") !== isBest) card.classList.toggle("tah-best", isBest);
-        tagged++; if (isBest) bestShown = true;
+        found.push({ card, g, l, v: per(l), vis: card.getClientRects().length > 0 });
       });
+      // The best among the cards on show (Torn's filters hide or remove the rest).
+      const vis = found.filter(f => f.vis), pb = (vis.length ? vis : found).reduce((b, f) => !b || f.v < b.v ? f : b, null);
+      found.forEach(f => { const b = f === pb;
+        if (f.g.classList.contains("b") !== b) f.g.classList.toggle("b", b);
+        if (f.card.classList.contains("tah-best") !== b) f.card.classList.toggle("tah-best", b); });
+      tagged = (vis.length ? vis : found).length; pageBest = pb ? { l: pb.l, v: pb.v } : null;
     }
     function show() {
       const id = hashId(), c = pageCur();
       if (!onMarket() || !c || closed.has(id)) { lastHtml = ""; return H.banner("armv", null); }
       const { best, per, n } = calc(c), icon = c.kind === "armor" ? "🛡️" : "⚔️";
-      const html = best ? `<span class="t">${icon} <b>Best $/${c.kind === "armor" ? "armor" : "pt (" + what(c) + ")"}:</b> ${statTxt(c, best)} for ${px2(best.p)} · ${H.money(per(best))}/pt<small>${n} listings${bestShown ? " · outlined below" : ""}${tagged ? " · $/pt on each card" : ""}</small></span><a href="#" data-armv="more">More</a>`
+      const unit = c.kind === "armor" ? "armor" : "pt (" + what(c) + ")", pb = pageBest;
+      // On the page: the best of the cards shown (your filters); the best of all listings too when it isn't among them.
+      const hidden = pb && best && pb.v - per(best) > 1e-6 ? ` · best of all ${n}: ${statTxt(c, best)} at ${H.money(per(best))}/pt` : ` · ${n} listings`;
+      const html = pb ? `<span class="t">${icon} <b>Best shown $/${unit}:</b> ${statTxt(c, pb.l)} for ${px2(pb.l.p)} · ${H.money(pb.v)}/pt<small>${tagged} shown, outlined${hidden}</small></span><a href="#" data-armv="more">More</a>`
+        : best ? `<span class="t">${icon} <b>Best $/${unit}:</b> ${statTxt(c, best)} for ${px2(best.p)} · ${H.money(per(best))}/pt<small>${n} listings</small></span><a href="#" data-armv="more">More</a>`
         : `<span class="t">${icon} ${c.err ? H.esc(c.err) : "No listings with stats found."}</span>`;
       if (html === lastHtml && document.getElementById("tah-bn-armv")) return;
       lastHtml = html;
@@ -5825,12 +5841,12 @@
       const { best, lad, per, n } = calc(c);
       if (!n) return sel + `<div class="card"><p class="msg${c.err ? " err" : ""}">${busy.has(pid) ? "Reading listings…" : c.err ? H.esc(c.err) : "No listings with stats found."}</p></div>`;
       const ago = Math.max(0, Math.round((Date.now() - c.ts) / 1000)), arm = c.kind === "armor";
-      const hero = `<div class="hero"><div class="big">${H.money(per(best))}<span style="font-size:14px">/pt</span></div><div class="sub"><b>${H.esc(c.name)}</b>: <b>${statTxt(c, best)}</b> ${arm ? "armor" : "dmg / acc"} for <b>${px2(best.p)}</b>${best.b ? `<br>${H.esc(best.b)}` : ""}<br>${n} listings · per point of ${what(c)} · ${busy.has(pid) ? "reading…" : ago < 60 ? ago + "s ago" : H.dur(ago) + " ago"}</div></div>`;
+      const hero = `<div class="hero"><div class="big">${H.money(per(best))}<span style="font-size:14px">/pt</span></div><div class="sub"><b>${H.esc(c.name)}</b>: <b>${statTxt(c, best)}</b> ${arm ? "armor" : "dmg / acc"} for <b>${px2(best.p)}</b>${best.b ? `<br>${H.esc(best.b)}` : ""}${pid === hashId() && pageBest && pageBest.v - per(best) > 1e-6 ? `<br>Best shown on the page (your filters): <b>${statTxt(c, pageBest.l)}</b> for <b>${px2(pageBest.l.p)}</b> · ${H.money(pageBest.v)}/pt` : ""}<br>${n} listings · per point of ${what(c)} · ${busy.has(pid) ? "reading…" : ago < 60 ? ago + "s ago" : H.dur(ago) + " ago"}</div></div>`;
       const rows = lad.slice(0, 15).map((l, i, A) => {
-        const pv = A[i - 1], ex = pv ? (l.p - pv.p) / (pts(c, l) - pts(c, pv)) : null;
+        const dp = pts(c, l) - pts(c, best), ex = l !== best && dp > 1e-9 ? (l.p - best.p) / dp : null; // per extra point over the best $/pt
         return `<tr${l === best ? ' class="hi"' : ""}>${arm ? `<td>${l.a.toFixed(2)}</td>` : `<td>${fx(l.d)}</td><td>${fx(l.c)}</td>`}<td>${px2(l.p)}</td><td>${H.money(per(l))}</td><td>${ex == null ? "—" : H.money(ex)}</td>${c.bon ? `<td>${H.esc(l.b)}</td>` : ""}</tr>`;
       }).join("");
-      return sel + hero + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>+1 pt</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      return sel + hero + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>Over best</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
     }
     function open() {
       pid = pid || (kindOf(hashId()) ? hashId() : 0);
@@ -6192,7 +6208,7 @@
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
     { id: "armv", icon: "🛡️", name: "Gear value",
-      intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, the best one is outlined, and a banner names it. You buy on Torn yourself.",
+      intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, and the best of the cards shown (after Torn's armor, price or other filters) is outlined and named in a banner. The panel covers all listings. You buy on Torn yourself.",
       s: [
         ["Points", gT([
           ["Armor", "The armor number"],
@@ -6201,7 +6217,7 @@
         ])],
         ["Panel", gT([
           ["Cheapest at each level", "Each row is the cheapest listing with more points than the row above. Listings that cost more for less are left out"],
-          ["+1 pt", "What each extra point costs over the row above"],
+          ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
         ])],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
@@ -6287,7 +6303,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.64.0";
+  const GM_VERSION = "1.64.3";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
