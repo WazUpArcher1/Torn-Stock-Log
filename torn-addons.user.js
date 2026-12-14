@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.63.0
+// @version      1.64.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5693,69 +5693,112 @@
   })());
 
   // =====================================================================
-  // Armor value: on the Item Market, the listing with the lowest price per armor point among an armor item's listings,
-  // and the cheapest listing at each armor level. Listings from Torn's API (v2 market itemmarket, public). Buys nothing.
+  // Gear value: on the Item Market, the price per point of every armor or weapon listing (armor; for weapons damage +
+  // accuracy, damage or accuracy), tagged under each card on Torn's page, the best one in a banner, and the cheapest
+  // listing at each level. Listings from Torn's API (v2 market itemmarket, public). Buys nothing.
   // =====================================================================
   HUB.add((function () {
     const H = HUB;
-    const cache = {}, busy = new Set(); // cache: { id: { id, name, ts, n, best, lad, err, bon } }; busy: ids being read
-    let pid = 0, items = null, marked = false, lastHtml = ""; // pid = the item picked in the panel
-    const pageCur = () => cache[hashId()] || null;
+    const st = Object.assign({ wm: "sum" }, H.LS.get("tah_armv", {}));
+    const save = () => H.LS.set("tah_armv", st);
+    const cache = {}, busy = new Set(); // cache: { id: { id, name, kind, ts, L: [{ p, a | d, c, b }], err } }; busy: ids being read
+    let pid = 0, items = null, lastHtml = ""; // pid = the item picked in the panel
     const closed = new Set(); // items whose banner you closed (this visit)
     const onMarket = () => location.pathname === "/page.php" && /sid=ItemMarket/i.test(location.search);
     const hashId = () => { const m = /itemID=(\d+)/i.exec(location.hash); return m ? Number(m[1]) : 0; };
+    const pageCur = () => cache[hashId()] || null;
     const itemsMap = () => items ? Promise.resolve(items) : H.itemList().then(m => (items = m));
-    const armorType = t => /^(Defensive|Armor)$/i.test(t || "");
-    const isArmor = id => !!(items && items[id] && armorType(items[id][1]));
-    const perPt = l => l.p / l.a;
+    const kindT = t => /^(Defensive|Armor)$/i.test(t || "") ? "armor" : /^(Primary|Secondary|Melee)$/i.test(t || "") ? "weapon" : "";
+    const kindOf = id => items && items[id] ? kindT(items[id][1]) : "";
+    const WM = { sum: "Dmg + acc", dmg: "Damage", acc: "Accuracy" };
+    // A listing's points: armor, or (weapons) damage + accuracy, damage or accuracy
+    const pts = (c, l) => c.kind === "armor" ? l.a : st.wm === "dmg" ? l.d : st.wm === "acc" ? l.c : (l.d || 0) + (l.c || 0);
+    const what = c => c.kind === "armor" ? "armor" : WM[st.wm].toLowerCase();
+    const statTxt = (c, l) => c.kind === "armor" ? l.a.toFixed(2) : `${(l.d || 0).toFixed(2)} / ${(l.c || 0).toFixed(2)}`;
     // Prices to two decimals ($3.17m), so close listings can be told apart.
     const px2 = n => n >= 1e9 ? "$" + (n / 1e9).toFixed(2) + "b" : n >= 1e6 ? "$" + (n / 1e6).toFixed(2) + "m" : H.money(n);
     const bonusTxt = bs => (bs || []).map(x => `${x.title || x.name || "Bonus"}${x.value != null ? " " + x.value + "%" : ""}`).join(", ");
+    function calc(c) {
+      const L = c.L.filter(l => pts(c, l) > 0), per = l => l.p / pts(c, l);
+      const best = L.reduce((b, l) => !b || per(l) < per(b) ? l : b, null);
+      // Cheapest at each level: by price, each listing with more points than every cheaper one.
+      const lad = []; L.slice().sort((x, y) => x.p - y.p || pts(c, y) - pts(c, x)).forEach(l => { if (!lad.length || pts(c, l) > pts(c, lad[lad.length - 1]) + 1e-9) lad.push(l); });
+      return { n: L.length, best, lad, per };
+    }
 
     async function check(id, force) {
-      const c0 = cache[id];
-      if (!id || busy.has(id) || (!force && c0 && Date.now() - c0.ts < 60e3)) return;
+      const c0 = cache[id], kind = kindOf(id);
+      if (!id || !kind || busy.has(id) || (!force && c0 && Date.now() - c0.ts < 60e3)) return;
       busy.add(id); H.rerender("armv");
       const L = []; let err = "";
       try {
-        for (let off = 0, pg = 0; pg < 5; pg++) { // 100 listings a call, at most 500
-          const d = await H.api(`v2/market/${id}/itemmarket?limit=100&offset=${off}`, "low");
+        // Page by page until Torn has no more (at most 10 calls).
+        for (let off = 0, pg = 0; pg < 10; pg++) {
+          const d = await H.api(`v2/market/${id}/itemmarket${off ? "?offset=" + off : ""}`, "low");
           const m = d && d.itemmarket, ls = (m && Array.isArray(m.listings) ? m.listings : []);
           ls.forEach(x => {
-            const det = x.item_details || {}, st = det.stats || {}, a = Number(st.armor) || 0, p = Number(x.price) || 0;
-            if (a > 0 && p > 0) L.push({ a, p, b: bonusTxt(det.bonuses) });
+            const det = x.item_details || {}, s0 = det.stats || {}, p = Number(x.price) || 0, b = bonusTxt(det.bonuses);
+            if (p <= 0) return;
+            if (kind === "armor") { const a = Number(s0.armor) || 0; if (a > 0) L.push({ p, a, b }); }
+            else { const dm = Number(s0.damage) || 0, ac = Number(s0.accuracy) || 0; if (dm > 0 || ac > 0) L.push({ p, d: dm, c: ac, b }); }
           });
-          if (ls.length < 100) break; off += ls.length;
+          const next = d && d._metadata && d._metadata.links && d._metadata.links.next;
+          if (!ls.length || !next) break;
+          const no = /offset=(\d+)/.exec(String(next)); off = no ? Number(no[1]) : off + ls.length;
         }
       } catch (e) { err = e.message || "Couldn't read the listings."; }
-      const best = L.reduce((b, l) => !b || perPt(l) < perPt(b) ? l : b, null);
-      // Cheapest at each armor level: by price, each listing with more armor than every cheaper one.
-      const lad = []; L.slice().sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (!lad.length || l.a > lad[lad.length - 1].a + 1e-9) lad.push(l); });
-      cache[id] = { id, name: items && items[id] ? items[id][0] : "#" + id, ts: Date.now(), n: L.length, best, lad, err, bon: L.some(l => l.b) };
-      busy.delete(id); mark(); show(); H.rerender("armv");
+      cache[id] = { id, kind, name: items && items[id] ? items[id][0] : "#" + id, ts: Date.now(), L, err, bon: L.some(l => l.b) };
+      busy.delete(id); tag(); show(); H.rerender("armv");
     }
 
-    // Outline the best listing on Torn's page: the card with its armor number and its price (one price per card).
+    // ---------- On Torn's page: $/pt under every listing card, the best one outlined ----------
     const ownText = e => [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join("").trim();
-    function mark() {
-      document.querySelectorAll(".tah-best").forEach(e => e.classList.remove("tah-best")); marked = false;
-      const cur = pageCur(); if (!onMarket() || !cur || !cur.best) return;
-      const a = cur.best.a.toFixed(2), p = "$" + cur.best.p.toLocaleString("en-US");
-      for (const e of document.querySelectorAll("span, div, p, li, b, strong")) {
-        if (e.closest(".tah, #tah-stack") || ownText(e) !== a) continue;
-        for (let c = e, i = 0; c && c !== document.body && i < 7; c = c.parentElement, i++) {
-          const t = c.textContent || "";
-          if ((t.match(/\$/g) || []).length > 1) break; // reached the grid: more than one card
-          if (t.includes(p)) { c.classList.add("tah-best"); marked = true; return; }
+    const txt = el => { let t = el.textContent || ""; el.querySelectorAll(".tah-pt").forEach(g => { t = t.replace(g.textContent, ""); }); return t; };
+    const fx = n => Number(n || 0).toFixed(2);
+    let tagged = 0, bestShown = false;
+    function untag() {
+      document.querySelectorAll(".tah-pt").forEach(e => e.remove());
+      document.querySelectorAll(".tah-best").forEach(e => e.classList.remove("tah-best"));
+      tagged = 0; bestShown = false;
+    }
+    function tag() {
+      const c = pageCur();
+      if (!onMarket() || !c || !c.L.length) return untag();
+      const { best, per } = calc(c), byPrice = {};
+      c.L.forEach(l => (byPrice[l.p] = byPrice[l.p] || []).push(l));
+      tagged = 0; bestShown = false;
+      document.querySelectorAll("span, div, p, li, b, strong").forEach(e => {
+        const t = ownText(e);
+        if (!/^\$[\d,]+$/.test(t) || e.closest(".tah, #tah-stack, .tah-pt")) return;
+        // The card: the largest box around this price that has no other price in it.
+        let card = e;
+        for (let i = 0; i < 7 && card.parentElement && card.parentElement !== document.body; i++) {
+          if ((txt(card.parentElement).match(/\$/g) || []).length > 1) break;
+          card = card.parentElement;
         }
-      }
+        const price = Number(t.replace(/[^\d]/g, "")), nums = txt(card).replace(/\$[\d,]+/g, "").match(/\d{1,3}\.\d{2}/g) || [];
+        if (!nums.length) return;
+        let l = (byPrice[price] || []).find(x => c.kind === "armor" ? nums.includes(fx(x.a)) : nums.includes(fx(x.d)) && nums.includes(fx(x.c)));
+        // Not in Torn's API copy yet: armor from the card itself; for weapons only damage + accuracy (their order doesn't matter).
+        if (!l && c.kind === "armor" && nums.length === 1) l = { p: price, a: +nums[0] };
+        if (!l && c.kind === "weapon" && st.wm === "sum" && nums.length === 2) l = { p: price, d: +nums[0], c: +nums[1] };
+        const ok = l && pts(c, l) > 0, isBest = !!(ok && best && l.p === best.p && Math.abs(pts(c, l) - pts(c, best)) < 1e-9);
+        let g = card.querySelector(":scope > .tah-pt");
+        if (!ok) { if (g) g.remove(); card.classList.remove("tah-best"); return; }
+        const label = `${H.money(per(l))}/pt`;
+        if (!g) { g = document.createElement("span"); g.className = "tah-pt"; card.appendChild(g); }
+        if (g.textContent !== label) g.textContent = label;
+        if (g.classList.contains("b") !== isBest) g.classList.toggle("b", isBest);
+        if (card.classList.contains("tah-best") !== isBest) card.classList.toggle("tah-best", isBest);
+        tagged++; if (isBest) bestShown = true;
+      });
     }
     function show() {
-      const id = hashId(), cur = pageCur();
-      if (!onMarket() || !cur || closed.has(id)) { lastHtml = ""; return H.banner("armv", null); }
-      const b = cur.best;
-      const html = b ? `<span class="t">🛡️ <b>Best $/armor:</b> ${b.a.toFixed(2)} for ${px2(b.p)} · ${H.money(perPt(b))}/pt<small>${cur.n} listings${marked ? " · outlined below" : ""}</small></span><a href="#" data-armv="more">More</a>`
-        : `<span class="t">🛡️ ${cur.err ? H.esc(cur.err) : "No listings with armor found."}</span>`;
+      const id = hashId(), c = pageCur();
+      if (!onMarket() || !c || closed.has(id)) { lastHtml = ""; return H.banner("armv", null); }
+      const { best, per, n } = calc(c), icon = c.kind === "armor" ? "🛡️" : "⚔️";
+      const html = best ? `<span class="t">${icon} <b>Best $/${c.kind === "armor" ? "armor" : "pt (" + what(c) + ")"}:</b> ${statTxt(c, best)} for ${px2(best.p)} · ${H.money(per(best))}/pt<small>${n} listings${bestShown ? " · outlined below" : ""}${tagged ? " · $/pt on each card" : ""}</small></span><a href="#" data-armv="more">More</a>`
+        : `<span class="t">${icon} ${c.err ? H.esc(c.err) : "No listings with stats found."}</span>`;
       if (html === lastHtml && document.getElementById("tah-bn-armv")) return;
       lastHtml = html;
       const el = H.banner("armv", html, { onDismiss: () => { closed.add(id); lastHtml = ""; } });
@@ -5763,37 +5806,42 @@
     }
     function run() {
       const id = onMarket() ? hashId() : 0;
-      if (!id) { lastHtml = ""; return H.banner("armv", null); }
+      if (!id) { lastHtml = ""; untag(); return H.banner("armv", null); }
       itemsMap().then(() => {
-        if (!isArmor(id)) { lastHtml = ""; return H.banner("armv", null); }
+        if (!kindOf(id)) { lastHtml = ""; untag(); return H.banner("armv", null); }
         const c = cache[id];
-        if (!c || Date.now() - c.ts > 5 * 60e3) check(id); else { mark(); show(); }
+        if (!c || Date.now() - c.ts > 5 * 60e3) check(id); else { tag(); show(); }
       }, () => {});
     }
 
+    // ---------- Panel ----------
     function render() {
-      const cur = cache[pid] || null;
-      const opts = items ? Object.entries(items).filter(([, v]) => armorType(v[1])).sort((x, y) => x[1][0].localeCompare(y[1][0])) : [];
-      const sel = `<div class="card"><select data-f="item" aria-label="Armor item"><option value="">Pick an armor item…</option>${opts.map(([id, v]) => `<option value="${id}"${pid === +id ? " selected" : ""}>${H.esc(v[0])}</option>`).join("")}</select></div>`;
-      if (!cur) return sel + `<div class="card"><p class="msg">${busy.has(pid) ? "Reading listings…" : "Open an armor item on the Item Market, or pick one here."}</p></div>`;
-      if (!cur.n) return sel + `<div class="card"><p class="msg${cur.err ? " err" : ""}">${busy.has(pid) ? "Reading listings…" : cur.err ? H.esc(cur.err) : "No listings with armor found."}</p></div>`;
-      const b = cur.best, ago = Math.max(0, Math.round((Date.now() - cur.ts) / 1000));
-      const hero = `<div class="hero"><div class="big">${H.money(perPt(b))}<span style="font-size:14px">/pt</span></div><div class="sub"><b>${H.esc(cur.name)}</b>: <b>${b.a.toFixed(2)}</b> armor for <b>${px2(b.p)}</b>${b.b ? `<br>${H.esc(b.b)}` : ""}<br>${cur.n} listings · ${busy.has(pid) ? "reading…" : ago < 60 ? ago + "s ago" : H.dur(ago) + " ago"}</div></div>`;
-      const rows = cur.lad.slice(0, 15).map((l, i, A) => {
-        const pv = A[i - 1], ex = pv ? (l.p - pv.p) / (l.a - pv.a) : null;
-        return `<tr${l === b ? ' class="hi"' : ""}><td>${l.a.toFixed(2)}</td><td>${px2(l.p)}</td><td>${H.money(perPt(l))}</td><td>${ex == null ? "—" : H.money(ex)}</td>${cur.bon ? `<td>${H.esc(l.b)}</td>` : ""}</tr>`;
+      const c = cache[pid] || null, k = pid ? kindOf(pid) : "";
+      const group = (kd, label) => { const o = items ? Object.entries(items).filter(([, v]) => kindT(v[1]) === kd).sort((x, y) => x[1][0].localeCompare(y[1][0])) : [];
+        return o.length ? `<optgroup label="${label}">${o.map(([id, v]) => `<option value="${id}"${pid === +id ? " selected" : ""}>${H.esc(v[0])}</option>`).join("")}</optgroup>` : ""; };
+      const sel = `<div class="card"><select data-f="item" aria-label="Armor or weapon"><option value="">Pick an armor or weapon…</option>${group("armor", "Armor")}${group("weapon", "Weapons")}</select>
+        ${k === "weapon" ? `<div class="fg"><label>Weapons: $ per point of</label><span></span></div>${H.seg("wm", st.wm, Object.entries(WM))}` : ""}</div>`;
+      if (!c) return sel + `<div class="card"><p class="msg">${busy.has(pid) ? "Reading listings…" : "Open an armor or weapon on the Item Market, or pick one here."}</p></div>`;
+      const { best, lad, per, n } = calc(c);
+      if (!n) return sel + `<div class="card"><p class="msg${c.err ? " err" : ""}">${busy.has(pid) ? "Reading listings…" : c.err ? H.esc(c.err) : "No listings with stats found."}</p></div>`;
+      const ago = Math.max(0, Math.round((Date.now() - c.ts) / 1000)), arm = c.kind === "armor";
+      const hero = `<div class="hero"><div class="big">${H.money(per(best))}<span style="font-size:14px">/pt</span></div><div class="sub"><b>${H.esc(c.name)}</b>: <b>${statTxt(c, best)}</b> ${arm ? "armor" : "dmg / acc"} for <b>${px2(best.p)}</b>${best.b ? `<br>${H.esc(best.b)}` : ""}<br>${n} listings · per point of ${what(c)} · ${busy.has(pid) ? "reading…" : ago < 60 ? ago + "s ago" : H.dur(ago) + " ago"}</div></div>`;
+      const rows = lad.slice(0, 15).map((l, i, A) => {
+        const pv = A[i - 1], ex = pv ? (l.p - pv.p) / (pts(c, l) - pts(c, pv)) : null;
+        return `<tr${l === best ? ' class="hi"' : ""}>${arm ? `<td>${l.a.toFixed(2)}</td>` : `<td>${fx(l.d)}</td><td>${fx(l.c)}</td>`}<td>${px2(l.p)}</td><td>${H.money(per(l))}</td><td>${ex == null ? "—" : H.money(ex)}</td>${c.bon ? `<td>${H.esc(l.b)}</td>` : ""}</tr>`;
       }).join("");
-      return sel + hero + `<div class="card"><b>Cheapest at each armor level</b><div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>$/pt</th><th>+1 pt</th>${cur.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      return sel + hero + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>+1 pt</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
     }
     function open() {
-      pid = pid || hashId();
-      H.panel({ id: "armv", title: "Armor <b>Value</b>", render, guide: "armv", refresh: () => pid && check(pid, true),
+      pid = pid || (kindOf(hashId()) ? hashId() : 0);
+      H.panel({ id: "armv", title: "Gear <b>Value</b>", render, guide: "armv", refresh: () => pid && check(pid, true),
+        onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); } },
         onChange(f, el) { if (f === "item" && el.value) { pid = Number(el.value); H.rerender("armv"); check(pid); } } });
       itemsMap().then(() => H.rerender("armv"), () => {});
     }
 
     return {
-      id: "armv", name: "Armor value", icon: "🛡️", desc: "The best price per armor point on the Item Market",
+      id: "armv", name: "Gear value", icon: "🛡️", desc: "Price per armor, damage or accuracy point on the Item Market",
       init() {
         if (!onMarket()) return;
         const go = () => { clearTimeout(go.t); go.t = setTimeout(run, 400); };
@@ -5802,7 +5850,7 @@
         go();
       },
       open,
-      status() { const cur = cache[pid] || pageCur(); return cur && cur.best ? `${cur.name}: ${H.money(perPt(cur.best))} per armor point` : "The best price per armor point on the Item Market"; },
+      status() { const c = cache[pid] || pageCur(); if (!c) return "Price per armor, damage or accuracy point on the Item Market"; const r = calc(c); return r.best ? `${c.name}: ${H.money(r.per(r.best))} per point of ${what(c)}` : c.name; },
     };
   })());
 
@@ -5841,6 +5889,8 @@
   .tah-bn-x{background:none!important;border:0;color:#9a9da3!important;font-size:15px;padding:4px 6px;cursor:pointer;line-height:1}
 
   .tah-best{outline:2px solid #e2b04a!important;outline-offset:-2px;border-radius:6px}
+  .tah-pt{display:block!important;margin-top:2px;font:700 11.5px/1.3 ${FONT}!important;color:#9fd3ff!important;text-align:center}
+  .tah-pt.b{color:#e2b04a!important}
   .tah tr.hi td{color:var(--ac)!important;font-weight:700}
   .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
     position:fixed;inset:0;z-index:999995;background:var(--bg);color:var(--ink);font:14px/1.45 ${FONT};display:flex;flex-direction:column;text-align:left;-webkit-text-size-adjust:100%;
@@ -6141,16 +6191,20 @@
         ["Settings and key", gT([["Set price to", "Lowest − your undercut, or market value"], ["Undercut by", "Dollars under a listing for Set, Fill and the 5 lowest buttons. Default $1"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
-    { id: "armv", icon: "🛡️", name: "Armor value",
-      intro: "Open an armor item on the Item Market: a banner shows the listing with the lowest price per armor point, outlined on the page when it's shown. You buy on Torn yourself.",
+    { id: "armv", icon: "🛡️", name: "Gear value",
+      intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, the best one is outlined, and a banner names it. You buy on Torn yourself.",
       s: [
-        ["Banner and panel", gT([
-          ["$/pt", "Price ÷ armor. Lowest = the most armor for your money"],
-          ["Cheapest at each armor level", "Each row is the cheapest listing with more armor than the row above. Listings that cost more for less armor are left out"],
-          ["+1 pt", "What each extra armor point costs over the row above"],
-          ["Bonus", "For armor with bonuses (Riot, Assault…). $/pt doesn't count the bonus"],
+        ["Points", gT([
+          ["Armor", "The armor number"],
+          ["Weapons", "Damage + accuracy (default), or damage or accuracy only: pick in the panel"],
+          ["$/pt", "Price ÷ points. Lowest = the most for your money"],
         ])],
-        ["API use", gP("Up to 5 calls (100 listings each) when you open an armor item, at most once a minute per item; any key works. Closing the banner keeps it closed for that item until you reload. More, or the menu, opens the panel, where you can pick any armor item.")],
+        ["Panel", gT([
+          ["Cheapest at each level", "Each row is the cheapest listing with more points than the row above. Listings that cost more for less are left out"],
+          ["+1 pt", "What each extra point costs over the row above"],
+          ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
+        ])],
+        ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
@@ -6233,7 +6287,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.63.0";
+  const GM_VERSION = "1.64.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
