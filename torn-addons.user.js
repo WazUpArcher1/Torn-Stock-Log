@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.64.3
+// @version      1.65.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -4749,9 +4749,9 @@
     // jump most wait for the unlock. A waiting stat that drops
     // `gymLag`% behind its target trains anyway, so nothing waits forever. Gains use the gym formula at your base happy.
     function aheadPlan(a, p) {
-      const days = Math.min(60, Math.max(0, Number(st.gymAhead) || 0)), lag = Math.min(50, Math.max(0, Number(st.gymLag) || 0)) / 100;
+      const days = Math.min(365, Math.max(0, Number(st.gymAhead) || 0)), lag = Math.min(50, Math.max(0, Number(st.gymLag) || 0)) / 100;
       if (!days || !a.perDay || !a.G) return null;
-      const G = a.G, b = a.b, stats = Object.keys(STATS), Etot = a.perDay * days, N = 240, c = Etot / N;
+      const G = a.G, b = a.b, stats = Object.keys(STATS), Etot = a.perDay * days, N = Math.min(2000, Math.max(240, days * 6)), c = Etot / N;
       const opens = []; // [energy from now, standard gym that opens]
       for (let e = a.left, g = a.hi; g < 24 && e < Etot;) { opens.push([e, g + 1]); g++; if (!GYM_E[g]) break; e += GYM_E[g] / a.exp; }
       const gymAt = e => opens.reduce((g, [x, n]) => x <= e ? n : g, a.hi);
@@ -4775,15 +4775,28 @@
         return { S, used, seq, gained };
       };
       const base = sim(S => behind(S, can)), share = base.used;
-      const ahead = sim((S, used, g) => {
+      const aheadPick = (S, used, g) => {
         const left = can.filter(x => share[x] - used[x] > c / 2); if (!left.length) return behind(S, can);
         const late = left.filter(x => ratio(S, x) < 1 - lag); if (late.length) return behind(S, late);
         const now = x => Math.round(100 * best(x, g).d / best(x, gEnd).d); // 100 = its dots won't get better in the window
         return left.slice().sort((x, y) => now(y) - now(x) || ratio(S, x) - ratio(S, y))[0];
-      });
+      };
+      const ahead = sim(aheadPick);
+      // The energy you have now, in whole trains, in this order.
+      const useNow = {}; {
+        const S = Object.assign({}, a.S), used = Object.fromEntries(stats.map(x => [x, 0]));
+        let e = Math.floor(Number(me && me.energy && me.energy.current) || 0);
+        for (let i = 0; i < 1000; i++) {
+          const x = aheadPick(S, used, a.hi), k = best(x, a.hi); if (!k.d || k.E > e) break;
+          S[x] += gpe(x, S[x], a.hi) * k.E; used[x] += k.E; e -= k.E;
+          useNow[x] = useNow[x] || { e: 0, id: k.id }; useNow[x].e += k.E;
+        }
+      }
       const segs = [];
       ahead.seq.forEach(([x, g], i) => { const l = segs[segs.length - 1]; if (l && l.x === x) l.to = (i + 1) * c; else segs.push({ x, from: i * c, to: (i + 1) * c, d: best(x, g).d }); });
-      const first = ahead.seq[0][0], bf = base.seq[0][0];
+      const cut = opens.length ? opens[0][0] : Etot, tally = {};
+      ahead.seq.forEach(([x], i) => { if (i * c < cut) tally[x] = (tally[x] || 0) + c; });
+      const first = Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0] || ahead.seq[0][0], bf = base.seq[0][0];
       // The stat that would have gone first: when this order first trains it, and in which gym.
       let waits = null;
       if (bf !== first) {
@@ -4791,8 +4804,10 @@
         if (k > 0) { const g = ahead.seq[k][1]; waits = { s: bf, from: best(bf, a.hi).d, to: best(bf, g).d, id: best(bf, g).id, day: k * c / a.perDay }; }
       }
       const fNow = best(first, a.hi).d, fEnd = best(first, gEnd).d; // the stat trained first: its dots now and its best in the window
+      const fSteps = []; // ...and each rise on the way: [day, dots]
+      opens.forEach(([e, g]) => { const d = best(first, g).d, l = fSteps.length ? fSteps[fSteps.length - 1][1] : fNow; if (e < Etot && d > l + 0.05) fSteps.push([e / a.perDay, d]); });
       const extra = ahead.gained - base.gained;
-      return { days, lag: Math.round(lag * 100), opens, segs, first, waits, fNow, fEnd, extra, pct: base.gained ? extra / base.gained : 0, perDay: a.perDay };
+      return { days, lag: Math.round(lag * 100), opens, segs, first, waits, fNow, fEnd, fSteps, useNow, extra, pct: base.gained ? extra / base.gained : 0, perDay: a.perDay };
     }
     function aheadHTML(P, nm) {
       const day = e => e / P.perDay, d1 = v => v < 0.05 ? "now" : `day ${Math.round(v * 10) / 10}`;
@@ -4810,6 +4825,16 @@
       return `<p class="msg">${gain}</p><details><summary>Next ${P.days} days, in order</summary><ol class="msg" style="margin:4px 0 0;padding-left:18px">${items.map(i => `<li>${i}</li>`).join("")}</ol>
 </details>`;
     }
+    // Your energy now: how much on which stat. With look-ahead in its order, else all on the stat picked.
+    function energyLine(a, P, x, nm) {
+      const e = Math.floor(Number(me && me.energy && me.energy.current) || 0);
+      let parts = [];
+      if (P && P.useNow) parts = Object.entries(P.useNow).sort((p1, p2) => p2[1].e - p1[1].e).map(([s0, u]) => [s0, u.e, u.id]);
+      else if (x && x.now && x.now.d) { const n = Math.floor(e / (x.now.E || 10)) * (x.now.E || 10); if (n) parts = [[x.s, n, x.now.id]]; }
+      if (!parts.length) return `<p class="msg"><b>Your ${H.fmt(e)} energy</b>: not enough for a train yet.</p>`;
+      const gymTxt = id => id && String(id) !== String(a.act) ? ` <span class="msg">at ${nm(id)}</span>` : "";
+      return `<p style="margin:6px 0;font-size:15px"><b>Your ${H.fmt(e)} energy:</b> ${parts.map(([s0, n, id]) => `<b>${cap(s0)} ${H.fmt(n)}</b>${gymTxt(id)}`).join(" · ")}</p>`;
+    }
     function trainNextCard(p) {
       const a = advise(p); if (!a) return "";
       const G = a.G, nm = id => id && G[id] ? H.esc(G[id].name) : "?", P = aheadPlan(a, p); // #127
@@ -4817,7 +4842,8 @@
       const pc = r => Math.round(r * 100) + "%", dayTxt = v => v < 1 ? "under a day" : `${Math.round(v * 10) / 10} days`;
       let why = !x ? "No stat can be trained in your gyms." : a.maxB > 0.05 ? `Furthest behind target (${pc(x.r)}).` : "On target; best dots right now.";
       const up = (from, to) => `${from.toFixed(1)} → ${to.toFixed(1)} dots, +${Math.round((to / from - 1) * 100)}%`;
-      if (P && x && P.waits) why = (P.fEnd > P.fNow + 0.05 ? `Waiting helps it least: ${up(P.fNow, P.fEnd)} in ${P.days} days (${pc(x.r)} of target).`
+      const dd = v => `day ${Math.round(v * 10) / 10}`;
+      if (P && x && P.waits) why = (P.fSteps.length ? `Waiting helps it least; the others gain more by waiting (${pc(x.r)} of target). Its dots: ${P.fNow.toFixed(1)} now, ${P.fSteps.map(([d, v]) => `${v.toFixed(1)} on ${dd(d)}`).join(", ")}.`
         : `Its dots don't improve in ${P.days} days (${pc(x.r)} of target).`) + (P.waits.to > P.waits.from + 0.05 ? ` ${cap(P.waits.s)} waits ${dayTxt(P.waits.day)} for ${nm(P.waits.id)} (${up(P.waits.from, P.waits.to)}).`
         : ` ${cap(P.waits.s)} follows${P.waits.day >= 1 ? " in " + dayTxt(P.waits.day) : ""}, taking turns.`);
       else if (!P && x && a.behind && a.behind !== x && a.soon) why += ` ${cap(a.behind.s)} waits for ${nm(a.next)} (${a.behind.now.d.toFixed(1)} → ${a.behind.nx.toFixed(1)} dots).`;
@@ -4826,6 +4852,7 @@
           `Next gym: <b>${nm(a.next)}</b> (${H.money(Number(G[a.next] && G[a.next].cost) || 0)}) in <b>${H.fmt(Math.round(a.left / 10) * 10)}</b> energy${a.days != null ? `, ${a.days < 1 ? "under a day" : `~${Math.round(a.days * 10) / 10} days`}` : ""}${a.pct != null ? ` · ${Math.round(a.pct)}% done` : " · open the gym page for your progress"}.`;
       const chk = c => `<li>${c.val >= 1.25 ? "✓" : "✗"} <b>${H.esc(c.gym)}</b>: ${c.txt}. Now ${c.val.toFixed(2)}×${c.val >= 1.25 ? "" : `, +${H.fmt(Math.round(c.pts))} ${c.stat}${c.en ? ` (~${H.fmt(Math.round(c.en / 100) * 100)} energy)` : ""}`}.</li>`;
       return `<div class="card"><div class="r1"><b>Train next</b><span class="v">${x ? cap(x.s) : "—"}</span></div>
+        ${energyLine(a, P, x, nm)}
         <p class="msg" style="color:var(--ink)">${why}</p>
         ${P ? aheadHTML(P, nm) : ""}
         ${x ? `<button type="button" data-a="useStat" data-s="${x.s}">Plan a happy jump on ${cap(x.s)} ›</button>` : ""}
@@ -4841,7 +4868,7 @@
           <label for="tah-gh">Highest gym unlocked<span class="h">Default: your active gym</span></label><select id="tah-gh" data-f="gymHi" style="max-width:170px"><option value="">${a.act >= 1 && a.act <= 24 ? `Active: ${nm(String(a.act))}` : "Active gym"}</option>${Array.from({ length: 24 }, (_, i) => String(i + 1)).filter(id => G[id]).map(id => `<option value="${id}"${String(st.gymHi) === id ? " selected" : ""}>${id}. ${nm(id)}</option>`).join("")}</select>
           <label for="tah-gp">Progress to next gym %<span class="h">${a.prog ? `Gym page: ${Math.round(a.prog.pct)}%` : "From Torn's gym page"}; type to override</span></label><input id="tah-gp" class="n" type="number" min="0" max="100" inputmode="decimal" data-f="gymPct" value="${H.esc(st.gymPct)}" placeholder="${a.prog ? Math.round(a.prog.pct) : "?"}">
           <label for="tah-gx">Xanax a day<span class="h">For days to the next gym</span></label><input id="tah-gx" class="n" type="number" min="0" inputmode="numeric" data-f="gymXan" value="${st.gymXan || ""}" placeholder="0">
-          <label for="tah-ga">Look ahead (days)<span class="h">0 = off</span></label><input id="tah-ga" class="n" type="number" min="0" max="60" inputmode="numeric" data-f="gymAhead" value="${H.esc(st.gymAhead)}">
+          <label for="tah-ga">Look ahead (days)<span class="h">0 = off</span></label><input id="tah-ga" class="n" type="number" min="0" max="365" inputmode="numeric" data-f="gymAhead" value="${H.esc(st.gymAhead)}">
           <label for="tah-gl">Most behind target (%)<span class="h">A waiting stat trains anyway past this</span></label><input id="tah-gl" class="n" type="number" min="0" max="50" inputmode="numeric" data-f="gymLag" value="${H.esc(st.gymLag)}">
         </div></details></div>
         `;
@@ -6137,7 +6164,7 @@
     { id: "jump", icon: "🏋️", name: "Gym",
       intro: "Train says which stat to train next for your build. Happy jump plans a jump (stack energy, raise happy, train it all at once) and prices it.",
       s: [
-        ["Train tab", gP("Train next is the stat furthest behind your build's target. With Look ahead on, it plans the next days so each stat trains in the best gym it will have: a stat whose gym gets better soon waits for it, unless it falls too far behind (Most behind target). The gain shown is against always training the stat furthest behind; each stat gets the same energy, only the order changes.")
+        ["Train tab", gP("Train next is the stat furthest behind your build's target. With Look ahead on, it plans the next days so each stat trains in the best gym it will have: the stat that gains least by waiting for better gyms goes first, and the ones that gain more wait for their jumps, unless they fall too far behind (Most behind target). So a stat whose dots rise soon can still go first when the others rise more later. The gain shown is against always training the stat furthest behind; each stat gets the same energy, only the order changes.")
           + gT([
             ["Of target", "Your stat against where your build wants it. Red = under 95%, green = on target"],
             ["Dots now", "That stat's gym gains in the best gym you have"],
@@ -6169,7 +6196,7 @@
             ["Ecstasy cover size", "✓ = the size that pays about what's at risk"],
           ])
           + gP("Covers pay in Xanax and every size scales: 2× costs and pays twice as much. The odds are community estimates (2–3% a Xanax, 4–6% Ecstasy), cut by the faction Overdosing upgrade and halved in a 7* Nightclub; change them under Cover terms and odds.")],
-        ["Settings", gT([["Build, Main stat", "What Train next aims for"], ["Highest gym unlocked", "Default: your active gym"], ["Progress to next gym", "Read from Torn's gym page when you open it; type to override"], ["Xanax a day", "For days to the next gym"], ["Look ahead", "Days to plan the order for. 0 = off"], ["Most behind target", "A waiting stat trains anyway past this"]])],
+        ["Settings", gT([["Build, Main stat", "What Train next aims for"], ["Highest gym unlocked", "Default: your active gym"], ["Progress to next gym", "Read from Torn's gym page when you open it; type to override"], ["Xanax a day", "For days to the next gym"], ["Look ahead", "Days to plan the order for, up to 365. 0 = off"], ["Most behind target", "A waiting stat trains anyway past this"]])],
       ] },
     { id: "isle", icon: "🏝️", name: "Island lease",
       intro: "Lists Private Islands for rent from Torn's rental market and compares them with your lease: cost per day, per happy, and on your happy jump. You lease on Torn yourself.",
@@ -6303,7 +6330,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.64.3";
+  const GM_VERSION = "1.65.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
