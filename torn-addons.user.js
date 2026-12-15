@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.66.1
+// @version      1.66.2
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -729,34 +729,54 @@
             let pending = pending0.slice();
             const steps = [], byAction = {};
             let cum = 0, merits = 0, guard = 0;
+            const roomOf = o => caps ? (caps[o.k] || 0) - (done[o.k] || 0) : Infinity;
+            // Do `attempts` of crime o: move its counters, collect the awards it finishes, add or extend a step.
+            const apply = (o, attempts) => {
+              const cost = Math.ceil(attempts * o.per);
+              done[o.k] = (done[o.k] || 0) + attempts;
+              Object.entries(o.counters).forEach(([c, g]) => { cnt[c] += attempts * g; });
+              const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6);
+              pending = pending.filter(p => !earned.includes(p));
+              cum += cost; merits += earned.length;
+              const x = o.x;
+              const ba = byAction[o.k] || (byAction[o.k] = { name: o.name, attempts: 0, cost: 0, merits: 0, per: o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
+              ba.attempts += attempts; ba.cost += cost; ba.merits += earned.length;
+              let last = steps[steps.length - 1];
+              if (!last || last.k !== o.k) steps.push(last = { k: o.k, action: o.name, url: o.url, attempts: 0, cost: 0, cum, merits, earned: [], at: {} });
+              // the attempt in this step where each award lands
+              earned.forEach(p => { const g = o.counters[p.counter] || 1; last.at[p.a.key] = last.attempts + Math.max(1, Math.min(attempts, Math.ceil((attempts * g - (cnt[p.counter] - p.target)) / g - 1e-9))); });
+              last.attempts += attempts; last.cost += cost; last.cum = cum; last.merits = merits; last.earned.push(...earned.map(p => p.a));
+            };
             while (pending.length && guard++ < 3000) {
-              let best = null, spare = null;
+              let best = null;
               for (const o of Object.values(acts)) {
-                const room = caps ? (caps[o.k] || 0) - (done[o.k] || 0) : Infinity;
+                const room = roomOf(o);
                 if (room <= 0) continue;
                 const gaps = pending.filter(p => o.counters[p.counter] > 0).map(p => Math.max(0, Math.ceil((p.target - cnt[p.counter]) / o.counters[p.counter] - 1e-9)));
                 if (!gaps.length) continue;
                 const stops = [...new Set(gaps)].filter(g => g <= room).sort((x, y) => x - y).slice(0, 2);
-                if (!stops.length) { if (!spare || o.per < spare.o.per) spare = { o, attempts: room, cost: Math.ceil(room * o.per) }; continue; }
                 for (const st0 of stops) {
                   const n = gaps.filter(g => g <= st0).length, cost = Math.ceil(st0 * o.per), ratio = cost / n;
                   if (!best || ratio < best.ratio - 1e-9 || (Math.abs(ratio - best.ratio) < 1e-9 && cost < best.cost)) best = { o, attempts: st0, cost, ratio };
                 }
               }
-              // Within the caps nothing finishes an award on its own: use up a crime's share (the others then finish it).
-              if (!best) best = spare;
-              if (!best) break;
-              done[best.o.k] = (done[best.o.k] || 0) + best.attempts;
-              Object.entries(best.o.counters).forEach(([c, g]) => { cnt[c] += best.attempts * g; });
-              const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6).map(p => p.a);
-              pending = pending.filter(p => !earned.includes(p.a));
-              cum += best.cost; merits += earned.length;
-              const x = best.o.x;
-              const ba = byAction[best.o.k] || (byAction[best.o.k] = { name: best.o.name, attempts: 0, cost: 0, merits: 0, per: best.o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
-              ba.attempts += best.attempts; ba.cost += best.cost; ba.merits += earned.length;
-              const last = steps[steps.length - 1];
-              if (last && last.k === best.o.k) { last.attempts += best.attempts; last.cost += best.cost; last.cum = cum; last.merits = merits; last.earned.push(...earned); }
-              else steps.push({ k: best.o.k, action: best.o.name, url: best.o.url, attempts: best.attempts, cost: best.cost, cum, merits, earned });
+              if (best) { apply(best.o, best.attempts); continue; }
+              // Within the shares no crime finishes an award on its own (Total offenses medals): finish the cheapest one
+              // with several crimes, cheapest per success first.
+              let combo = null;
+              for (const p of pending) {
+                let need = p.target - cnt[p.counter], cost = 0; const use = [];
+                const os = Object.values(acts).filter(o => o.counters[p.counter] > 0 && roomOf(o) > 0)
+                  .sort((x, y) => x.per / x.counters[p.counter] - y.per / y.counters[p.counter]);
+                for (const o of os) {
+                  if (need <= 1e-9) break;
+                  const n = Math.min(roomOf(o), Math.ceil(need / o.counters[p.counter] - 1e-9));
+                  use.push([o, n]); need -= n * o.counters[p.counter]; cost += Math.ceil(n * o.per);
+                }
+                if (need <= 1e-9 && (!combo || cost < combo.cost)) combo = { use, cost };
+              }
+              if (!combo) break;
+              combo.use.forEach(([o, n]) => { if (n > 0) apply(o, n); });
             }
             return { steps, total: cum, merits, byAction, left: pending.length };
           }
@@ -914,7 +934,7 @@
             <ol class="tl">${g.steps.map(s => `<li>
               <div class="tl-top"><b>${esc(s.action)}</b><span class="tl-r"><span class="day">Day ${fmt(dayOf(s.cum))}</span>${s.url ? `<a class="go" href="${esc(s.url)}">Go</a>` : ""}</span></div>
               <div class="tl-sub">${fmt(s.attempts)} attempts · ${fmt(s.cost)} nerve · ${short(s.cum)} total</div>
-              <div class="aw">${s.earned.map(a => { const k = s.cum + ":" + a.key; return `<button type="button" class="pill ${a.kind}${awOpen === k ? " on" : ""}" data-a="awinfo" data-k="${esc(k)}" aria-expanded="${awOpen === k}">${esc(a.name)}</button>`; }).join("")}</div>
+              <div class="aw">${s.earned.map(a => { const k = s.cum + ":" + a.key; return `<button type="button" class="pill ${a.kind}${awOpen === k ? " on" : ""}" data-a="awinfo" data-k="${esc(k)}" aria-expanded="${awOpen === k}">${esc(a.name)}${s.at && s.at[a.key] && s.earned.length > 1 ? ` <small style="opacity:.7">· ${fmt(s.at[a.key])}</small>` : ""}</button>`; }).join("")}</div>
               ${(() => { const a = awOpen && s.earned.find(x => s.cum + ":" + x.key === awOpen); return a ? awInfo(a) : ""; })()}
             </li>`).join("")}</ol>`).join("");
 
@@ -6363,7 +6383,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.66.1";
+  const GM_VERSION = "1.66.2";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
