@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.65.0
+// @version      1.66.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -691,47 +691,79 @@
         const nerveNeed = n => n && n.min != null ? (useRate() ? n.real : n.min) : null;
 
         // ---------- Nerve plan ----------
-        // Each step picks the stop that costs the least nerve per merit earned, looking 2 awards ahead, in attempts:
-        // one attempt moves every counter it touches (its offense category, Total offenses and its skill), so
-        // overlapping awards are earned together. Skill honors use your measured skill gain per attempt (rough:
-        // gains usually slow down at higher skill). Tested on real data: within 0.3% of other orderings.
+        // The least total nerve for every merit, worked out exactly, then ordered so the quickest merits come first.
+        // One attempt moves every counter it touches (its offense category, Total offenses and its skill).
+        //   least(): skill honors and busts first (only one crime moves each, so those attempts are needed anyway), then
+        //   each offense category's shortfall on its cheapest crime per success, then Total offenses' shortfall on the
+        //   cheapest crime per success overall. Each crime gets that many attempts, no more.
+        //   run(): each step picks the stop that costs the least nerve per merit, looking 2 awards ahead, within those
+        //   attempts. Without caps it's the old order: quickest merits, but it can spend nerve twice (theft medals
+        //   filled with Search for Cash, then Pickpocketing's skill-honor attempts overshoot them).
+        // Skill honors use your measured skill gain per attempt (rough: gains usually slow down at higher skill).
+        function leastNerve(acts, pending, cnt) {
+          const n = {}, need = {};
+          Object.keys(acts).forEach(k => { n[k] = 0; });
+          pending.forEach(p => { need[p.counter] = Math.max(need[p.counter] || 0, p.target - cnt[p.counter]); });
+          const got = c => Object.entries(n).reduce((t, [k, v]) => t + v * (acts[k].counters[c] || 0), 0);
+          const movers = c => Object.values(acts).filter(o => o.counters[c] > 0);
+          Object.keys(need).forEach(c => { const m = movers(c); if (m.length === 1 && need[c] > 0) n[m[0].k] = Math.max(n[m[0].k], Math.ceil(need[c] / m[0].counters[c] - 1e-9)); });
+          const fill = c => {
+            const short = need[c] - got(c), m = movers(c); if (short <= 1e-9 || !m.length) return;
+            const o = m.reduce((b, x) => x.per / x.counters[c] < b.per / b.counters[c] ? x : b);
+            n[o.k] += Math.ceil(short / o.counters[c] - 1e-9);
+          };
+          Object.keys(need).filter(c => c !== "criminaloffenses" && movers(c).length > 1).forEach(fill);
+          if (need.criminaloffenses) fill("criminaloffenses");
+          return n;
+        }
         function buildPlan() {
           const ctx = lastCtx; if (!ctx || !ctx.ps || !ctx.rates) return null;
           const all = actions(ctx), skip = new Set(state.skipCrimes || []);
           const acts = Object.fromEntries(Object.entries(all).filter(([k]) => !skip.has(k)));
-          const cnt = {};
-          Object.values(acts).forEach(o => Object.keys(o.counters).forEach(c => { cnt[c] = counterValue(ctx, c); }));
-          let pending = awards.filter(a => !a.have && NERVE[a.key] && a.prog && Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0))
+          const cnt0 = {};
+          Object.values(acts).forEach(o => Object.keys(o.counters).forEach(c => { cnt0[c] = counterValue(ctx, c); }));
+          const pending0 = awards.filter(a => !a.have && NERVE[a.key] && a.prog && Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0))
             .map(a => ({ a, counter: NERVE[a.key].counter, target: a.prog.target }));
-          const steps = [], byAction = {};
-          let cum = 0, merits = 0, guard = 0;
-          while (pending.length && guard++ < 3000) {
-            let best = null;
-            for (const o of Object.values(acts)) {
-              const gaps = pending.filter(p => o.counters[p.counter] > 0).map(p => Math.max(0, Math.ceil((p.target - cnt[p.counter]) / o.counters[p.counter] - 1e-9)));
-              if (!gaps.length) continue;
-              const stops = [...new Set(gaps)].sort((x, y) => x - y).slice(0, 2);
-              for (const s of stops) {
-                const n = gaps.filter(g => g <= s).length;
-                const cost = Math.ceil(s * o.per);
-                const ratio = cost / n;
-                if (!best || ratio < best.ratio - 1e-9 || (Math.abs(ratio - best.ratio) < 1e-9 && cost < best.cost)) best = { o, attempts: s, cost, ratio };
+          function run(caps) {
+            const cnt = Object.assign({}, cnt0), done = {};
+            let pending = pending0.slice();
+            const steps = [], byAction = {};
+            let cum = 0, merits = 0, guard = 0;
+            while (pending.length && guard++ < 3000) {
+              let best = null, spare = null;
+              for (const o of Object.values(acts)) {
+                const room = caps ? (caps[o.k] || 0) - (done[o.k] || 0) : Infinity;
+                if (room <= 0) continue;
+                const gaps = pending.filter(p => o.counters[p.counter] > 0).map(p => Math.max(0, Math.ceil((p.target - cnt[p.counter]) / o.counters[p.counter] - 1e-9)));
+                if (!gaps.length) continue;
+                const stops = [...new Set(gaps)].filter(g => g <= room).sort((x, y) => x - y).slice(0, 2);
+                if (!stops.length) { if (!spare || o.per < spare.o.per) spare = { o, attempts: room, cost: Math.ceil(room * o.per) }; continue; }
+                for (const st0 of stops) {
+                  const n = gaps.filter(g => g <= st0).length, cost = Math.ceil(st0 * o.per), ratio = cost / n;
+                  if (!best || ratio < best.ratio - 1e-9 || (Math.abs(ratio - best.ratio) < 1e-9 && cost < best.cost)) best = { o, attempts: st0, cost, ratio };
+                }
               }
+              // Within the caps nothing finishes an award on its own: use up a crime's share (the others then finish it).
+              if (!best) best = spare;
+              if (!best) break;
+              done[best.o.k] = (done[best.o.k] || 0) + best.attempts;
+              Object.entries(best.o.counters).forEach(([c, g]) => { cnt[c] += best.attempts * g; });
+              const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6).map(p => p.a);
+              pending = pending.filter(p => !earned.includes(p.a));
+              cum += best.cost; merits += earned.length;
+              const x = best.o.x;
+              const ba = byAction[best.o.k] || (byAction[best.o.k] = { name: best.o.name, attempts: 0, cost: 0, merits: 0, per: best.o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
+              ba.attempts += best.attempts; ba.cost += best.cost; ba.merits += earned.length;
+              const last = steps[steps.length - 1];
+              if (last && last.k === best.o.k) { last.attempts += best.attempts; last.cost += best.cost; last.cum = cum; last.merits = merits; last.earned.push(...earned); }
+              else steps.push({ k: best.o.k, action: best.o.name, url: best.o.url, attempts: best.attempts, cost: best.cost, cum, merits, earned });
             }
-            if (!best) break;
-            Object.entries(best.o.counters).forEach(([c, g]) => { cnt[c] += best.attempts * g; });
-            const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6).map(p => p.a);
-            pending = pending.filter(p => !earned.includes(p.a));
-            cum += best.cost; merits += earned.length;
-            const x = best.o.x;
-            const ba = byAction[best.o.k] || (byAction[best.o.k] = { name: best.o.name, attempts: 0, cost: 0, merits: 0, per: best.o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
-            ba.attempts += best.attempts; ba.cost += best.cost; ba.merits += earned.length;
-            const last = steps[steps.length - 1];
-            if (last && last.k === best.o.k) { last.attempts += best.attempts; last.cost += best.cost; last.cum = cum; last.merits = merits; last.earned.push(...earned); }
-            else steps.push({ k: best.o.k, action: best.o.name, url: best.o.url, attempts: best.attempts, cost: best.cost, cum, merits, earned });
+            return { steps, total: cum, merits, byAction, left: pending.length };
           }
+          const quick = run(null), least = run(leastNerve(acts, pending0, cnt0));
+          const use = least.left <= quick.left && least.total <= quick.total ? least : quick;
           const blocked = awards.filter(a => !a.have && NERVE[a.key] && a.prog && !Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0) && Object.values(all).some(o => o.counters[NERVE[a.key].counter] > 0)).length;
-          return { steps, total: cum, merits, byAction, left: pending.length, blocked, all };
+          return Object.assign({}, use, { blocked, all, saved: Math.max(0, quick.total - use.total) });
         }
 
         const segHTML = (f, opts) => `<div class="seg" role="group">${opts.map(([v, label]) => { const on = String(state[f] == null || state[f] === "" ? opts[0][0] : state[f]) === v; return `<button type="button" data-a="set" data-f="${f}" data-v="${v}" class="${on ? "on" : ""}" aria-pressed="${on}">${label}</button>`; }).join("")}</div>`;
@@ -889,7 +921,7 @@
           return `<div class="plan">
             <div class="hero">
               <div class="hero-main"><span class="big">${fmt(totalDays)}</span><span class="unit">days</span></div>
-              <div class="hero-sub">to earn all <b>${plan.merits}</b> nerve merits<br><b>${short(plan.total)}</b> nerve at ${fmt(budget)}/day</div>
+              <div class="hero-sub">to earn all <b>${plan.merits}</b> nerve merits<br><b>${short(plan.total)}</b> nerve at ${fmt(budget)}/day${plan.saved >= 1 ? `<br>Least nerve: ${short(plan.saved)} less than chasing the next merit each step` : ""}</div>
             </div>
             <div class="miles">${miles}</div>
             ${useHTML(budget)}
@@ -4793,7 +4825,7 @@
         }
       }
       const segs = [];
-      ahead.seq.forEach(([x, g], i) => { const l = segs[segs.length - 1]; if (l && l.x === x) l.to = (i + 1) * c; else segs.push({ x, from: i * c, to: (i + 1) * c, d: best(x, g).d }); });
+      ahead.seq.forEach(([x, g], i) => { const l = segs[segs.length - 1]; if (l && l.x === x && l.g === g) l.to = (i + 1) * c; else segs.push({ x, g, from: i * c, to: (i + 1) * c, d: best(x, g).d }); });
       const cut = opens.length ? opens[0][0] : Etot, tally = {};
       ahead.seq.forEach(([x], i) => { if (i * c < cut) tally[x] = (tally[x] || 0) + c; });
       const first = Object.keys(tally).sort((x, y) => tally[y] - tally[x])[0] || ahead.seq[0][0], bf = base.seq[0][0];
@@ -6083,6 +6115,7 @@
         ])],
         ["Tags", gT([["Passive", "Comes with time. Just keep playing"], ["Grind", "Repeat an action until you hit the number"], ["Money", "Mostly spending, buying or holding money"], ["Event", "Only during a yearly event or competition, or no longer available"], ["Legacy", "Old Crimes 1.0 award. Crimes 2.0 doesn't count toward it"]])],
         ["Nerve plan tab", gP("The big number is the days to earn every merit that nerve can buy, at your Nerve / day. Under it: merits by week 1, month 1 and so on.")
+          + gP("The plan uses the least total nerve for every merit. Skill honors need many attempts at one crime anyway, and those count toward its category's medals and Total offenses too, so they're used for them. What's left goes on the cheapest crime per success. Then it orders those attempts so the quickest merits come first.")
           + gT([
             ["Your nerve use", "Nerve a day all time, lately, and natural regen (1 every 5 minutes, 288 a day). Use plans with that number. Busts count as 5 nerve each"],
             ["Where the nerve goes", "Each crime's share of the plan. Off leaves a crime out; awards only that crime counts toward drop out too"],
@@ -6330,7 +6363,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.65.0";
+  const GM_VERSION = "1.66.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
