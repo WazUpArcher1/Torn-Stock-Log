@@ -130,11 +130,15 @@
     // ---------- Best set for a budget (#149) ----------
     const SLOTS = [["helmet", "Helmet"], ["body", "Body"], ["pants", "Pants"], ["gloves", "Gloves"], ["boots", "Boots"]];
     const COV0 = { helmet: 5, body: 30, pants: 24, gloves: 14, boots: 15 }; // typical coverage when Torn's item details have none
-    // Body parts in Torn's coverage, with roughly what share of the body each is (%), worked out from Torn's coverage numbers.
-    const PARTS = [["head", /head/, 6], ["throat", /throat|neck/, 9], ["heart", /heart/, 7], ["chest", /chest/, 12], ["stomach", /stomach/, 8.5],
-      ["arms", /\barms?\b/, 8], ["hands", /\bhands?\b/, 14.3], ["groin", /groin/, 8], ["legs", /\blegs?\b/, 14.5], ["feet", /\bfoot|\bfeet/, 14.2]];
+    // Body parts in Torn's coverage: roughly what share of the body each is (%, worked out from Torn's coverage numbers),
+    // and the damage a hit there does (Torn wiki, from attack data: head, throat and heart are critical hits).
+    const PARTS = [["head", /head/, 6, 3.5], ["throat", /throat|neck/, 9, 3.5], ["heart", /heart/, 7, 3.5], ["chest", /chest/, 12, 2], ["stomach", /stomach/, 8.5, 2],
+      ["arms", /\barms?\b/, 8, 1], ["hands", /\bhands?\b/, 14.3, 0.7], ["groin", /groin/, 8, 2], ["legs", /\blegs?\b/, 14.5, 1], ["feet", /\bfoot|\bfeet/, 14.2, 0.7]];
+    const SLOTX = { helmet: 3.5, body: 2.4, pants: 1.4, gloves: 0.7, boots: 0.7 }; // typical damage per hit for an item without per-part coverage
     const NP = PARTS.length + SLOTS.length; // plus one stand-in part per slot, for items without per-part coverage
-    const WP = PARTS.map(x => x[2]).concat(SLOTS.map(() => 100));
+    const WP = PARTS.map(x => x[2]).concat(SLOTS.map(() => 100)); // share of hits
+    const DMG = PARTS.reduce((t, x) => t + x[2] * x[3], 0), AREA = PARTS.reduce((t, x) => t + x[2], 0);
+    const DW = PARTS.map(x => x[2] * x[3] * 100 / DMG).concat(SLOTS.map(([s]) => 100 * SLOTX[s] * AREA / DMG)); // share of damage
     const parseMoney = v => { const m = String(v || "").replace(/[$,\s]/g, "").match(/^(\d*\.?\d+)([kmb]?)$/i); return m ? Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 0; };
     // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est, pp: { part: % } }], from Torn's item list, kept a day.
     async function armorCat() {
@@ -169,12 +173,12 @@
       return cv;
     }
     // Protection of a set: by body part, the best armor covering it first, the next one only where the better one doesn't.
-    // v = % of hits covered × armor / 100 (added up); cov = % of hits covered.
+    // v = % of damage covered × armor / 100 (added up); cov = % of damage covered.
     const tmp = [];
     function score(ps) {
       tmp.length = 0; ps.forEach(x => x && tmp.push(x)); tmp.sort((x, y) => y.a - x.a);
       let v = 0, cov = 0;
-      for (let p = 0; p < NP; p++) { let rem = 1; for (const x of tmp) { const c = x.cv[p]; if (c > 0) { const s = WP[p] * c * rem; v += s * x.a; cov += s; rem *= 1 - c; } } }
+      for (let p = 0; p < NP; p++) { let rem = 1; for (const x of tmp) { const c = x.cv[p]; if (c > 0) { const s = DW[p] * c * rem; v += s * x.a; cov += s; rem *= 1 - c; } } }
       return { v: v / 100, cov };
     }
     // What pieces xs add on top of piece b (or nothing), over parts gp only; same rule as score, without making arrays.
@@ -183,9 +187,9 @@
       let v = 0;
       for (const p of gp) {
         let n = 0;
-        if (b && b.cv[p] > 0) { gA[0] = b.a; gC[0] = b.cv[p]; n = 1; v -= WP[p] * b.cv[p] * b.a; }
+        if (b && b.cv[p] > 0) { gA[0] = b.a; gC[0] = b.cv[p]; n = 1; v -= DW[p] * b.cv[p] * b.a; }
         for (const x of xs) { const c = x.cv[p]; if (c > 0) { let i = n++; while (i > 0 && gA[i - 1] < x.a) { gA[i] = gA[i - 1]; gC[i] = gC[i - 1]; i--; } gA[i] = x.a; gC[i] = c; } }
-        let rem = 1; for (let i = 0; i < n; i++) { v += WP[p] * gC[i] * rem * gA[i]; rem *= 1 - gC[i]; }
+        let rem = 1; for (let i = 0; i < n; i++) { v += DW[p] * gC[i] * rem * gA[i]; rem *= 1 - gC[i]; }
       }
       return v / 100;
     }
@@ -289,11 +293,11 @@
       const bySlot = Object.fromEntries(B.picks.map(x => [x.slot, x]));
       const url = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
       const rows = SLOTS.map(([sl, lab]) => { const x = bySlot[sl];
-        return x ? `<tr><td>${lab}</td><td>${H.esc(x.it.name)}</td><td>${x.a.toFixed(2)}</td><td>${px2(x.cost)}</td><td>${x.it.est ? "~" : ""}${x.it.cov.toFixed(1)}%</td><td><a class="go" href="${url(x.it)}">Go</a></td></tr>`
+        return x ? `<tr><td>${lab}</td><td>${H.esc(x.it.name)}</td><td>${x.a.toFixed(2)}</td><td>${px2(x.cost)}</td><td>${x.it.est ? "~" : ""}${score([x]).cov.toFixed(1)}%</td><td><a class="go" href="${url(x.it)}">Go</a></td></tr>`
           : `<tr><td>${lab}</td><td class="msg" colspan="5">nothing (spend it elsewhere)</td></tr>`; }).join("");
       const ago = Math.max(0, Math.round((Date.now() - SET.ts) / 60e3));
-      return top + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">for <b>${Math.min(100, Math.round(B.cov))}%</b> of hits covered, average armor <b>${avg.toFixed(1)}</b>${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
-        <div class="card"><b>${cheapOn ? "Cheaper set" : "Best set"}</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Covers</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      return top + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">for <b>${Math.min(100, Math.round(B.cov))}%</b> of damage covered, average armor <b>${avg.toFixed(1)}</b>${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
+        <div class="card"><b>${cheapOn ? "Cheaper set" : "Best set"}</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Damage</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
         ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>`;
     }
 
