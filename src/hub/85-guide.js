@@ -194,7 +194,7 @@
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
         ])],
-        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = each piece's armor × the share of hits it covers, added up; overlap between pieces and set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes), plus Torn's item list once a day.")],
+        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of hits covered, body part by body part. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes), plus Torn's item list once a day.")],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
@@ -278,7 +278,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.68.0";
+  const GM_VERSION = "1.69.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.68.0
+// @version      1.69.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5946,11 +5946,16 @@
     // ---------- Best set for a budget (#149) ----------
     const SLOTS = [["helmet", "Helmet"], ["body", "Body"], ["pants", "Pants"], ["gloves", "Gloves"], ["boots", "Boots"]];
     const COV0 = { helmet: 5, body: 30, pants: 24, gloves: 14, boots: 15 }; // typical coverage when Torn's item details have none
+    // Body parts in Torn's coverage, with roughly what share of the body each is (%), worked out from Torn's coverage numbers.
+    const PARTS = [["head", /head/, 6], ["throat", /throat|neck/, 9], ["heart", /heart/, 7], ["chest", /chest/, 12], ["stomach", /stomach/, 8.5],
+      ["arms", /\barms?\b/, 8], ["hands", /\bhands?\b/, 14.3], ["groin", /groin/, 8], ["legs", /\blegs?\b/, 14.5], ["feet", /\bfoot|\bfeet/, 14.2]];
+    const NP = PARTS.length + SLOTS.length; // plus one stand-in part per slot, for items without per-part coverage
+    const WP = PARTS.map(x => x[2]).concat(SLOTS.map(() => 100));
     const parseMoney = v => { const m = String(v || "").replace(/[$,\s]/g, "").match(/^(\d*\.?\d+)([kmb]?)$/i); return m ? Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 0; };
-    // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est }], from Torn's item list, kept a day.
+    // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est, pp: { part: % } }], from Torn's item list, kept a day.
     async function armorCat() {
       const c0 = H.LS.get("tah_armcat", null);
-      if (c0 && Date.now() - c0.ts < 864e5 && c0.list && c0.list.length) return c0.list;
+      if (c0 && c0.v === 2 && Date.now() - c0.ts < 864e5 && c0.list && c0.list.length) return c0.list;
       const d = await H.api("v2/torn/items", "low");
       const all = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
       const list = [];
@@ -5964,16 +5969,104 @@
           : part(/leg/) >= 50 && part(/chest/) < 50 ? "pants" : ent.length ? "body" : "";
         if (!slot) slot = /helmet|hat\b|mask|respirator|visor|hood|cap\b/i.test(name) ? "helmet" : /glove/i.test(name) ? "gloves" : /boot|shoe/i.test(name) ? "boots"
           : /pants|leggings|trousers|shorts/i.test(name) ? "pants" : "body";
-        list.push({ id: Number(i.id), name, mv: Number((i.value && i.value.market_price) || i.market_value || 0), slot, cov: full || COV0[slot], est: !full });
+        const pp = {};
+        ent.forEach(([n, v]) => { const P = PARTS.find(x => x[1].test(n)); if (P && v > 0 && !/full|overall|^armor/.test(n)) pp[P[0]] = Math.max(pp[P[0]] || 0, Math.min(100, v)); });
+        list.push({ id: Number(i.id), name, mv: Number((i.value && i.value.market_price) || i.market_value || 0), slot, cov: full || COV0[slot], est: !full, pp });
       });
-      H.LS.set("tah_armcat", { ts: Date.now(), list });
+      H.LS.set("tah_armcat", { v: 2, ts: Date.now(), list });
       return list;
     }
-    let SET = null; // { budget, busy, done, total, err, ts, best: { cost, val, picks: [...] }, n }
+    // An item's coverage of each part (0-1), scaled so the piece alone matches Torn's coverage number.
+    function coverOf(it) {
+      const cv = new Float64Array(NP); let s = 0;
+      PARTS.forEach(([n], p) => { cv[p] = ((it.pp || {})[n] || 0) / 100; s += WP[p] * cv[p]; });
+      if (!s) cv[PARTS.length + SLOTS.findIndex(x => x[0] === it.slot)] = it.cov / 100;
+      else if (!it.est) { const k = Math.min(2, Math.max(0.5, it.cov / s)); cv.forEach((c, p) => { cv[p] = Math.min(1, c * k); }); }
+      return cv;
+    }
+    // Protection of a set: by body part, the best armor covering it first, the next one only where the better one doesn't.
+    // v = % of hits covered × armor / 100 (added up); cov = % of hits covered.
+    const tmp = [];
+    function score(ps) {
+      tmp.length = 0; ps.forEach(x => x && tmp.push(x)); tmp.sort((x, y) => y.a - x.a);
+      let v = 0, cov = 0;
+      for (let p = 0; p < NP; p++) { let rem = 1; for (const x of tmp) { const c = x.cv[p]; if (c > 0) { const s = WP[p] * c * rem; v += s * x.a; cov += s; rem *= 1 - c; } } }
+      return { v: v / 100, cov };
+    }
+    // What pieces xs add on top of piece b (or nothing), over parts gp only; same rule as score, without making arrays.
+    const gA = new Float64Array(8), gC = new Float64Array(8);
+    function gain(b, xs, gp) {
+      let v = 0;
+      for (const p of gp) {
+        let n = 0;
+        if (b && b.cv[p] > 0) { gA[0] = b.a; gC[0] = b.cv[p]; n = 1; v -= WP[p] * b.cv[p] * b.a; }
+        for (const x of xs) { const c = x.cv[p]; if (c > 0) { let i = n++; while (i > 0 && gA[i - 1] < x.a) { gA[i] = gA[i - 1]; gC[i] = gC[i - 1]; i--; } gA[i] = x.a; gC[i] = c; } }
+        let rem = 1; for (let i = 0; i < n; i++) { v += WP[p] * gC[i] * rem * gA[i]; rem *= 1 - gC[i]; }
+      }
+      return v / 100;
+    }
+    // Mixes no cheaper mix beats, cheapest first.
+    const front = xs => { const out = []; xs.sort((x, y) => x.cost - y.cost || y.val - x.val).forEach(x => { if (!out.length || x.val > out[out.length - 1].val + 1e-9) out.push(x); }); return out; };
+    // The best set within the budget, exact: one slot (the one that overlaps the others most, usually body) is tried piece by
+    // piece; given that piece, the other slots only overlap within small groups (pants + boots), so their best mixes add up.
+    function bestSets(opts, budget) {
+      const names = SLOTS.map(x => x[0]);
+      // drop any piece another piece beats: no dearer, no less armor, covering at least as much everywhere
+      names.forEach(s => { const keep = []; opts[s].sort((x, y) => x.cost - y.cost || y.a - x.a).forEach(y => {
+        if (!keep.some(x => x.a >= y.a && x.cv.every((c, p) => c >= y.cv[p]))) keep.push(y); }); opts[s] = keep; });
+      const n = s => opts[s].length + 1;
+      let plan;
+      const mkPlan = () => {
+        const mask = {}; names.forEach(s => { mask[s] = new Uint8Array(NP); opts[s].forEach(o => o.cv.forEach((c, p) => { if (c > 0) mask[s][p] = 1; })); });
+        const over = (s, t) => mask[s].some((m, p) => m && mask[t][p]);
+        const groups = rest => { const out = []; rest.forEach(s => { const hit = out.filter(G => G.some(t => over(s, t))); hit.forEach(h => out.splice(out.indexOf(h), 1)); out.push([s].concat(...hit)); }); return out; };
+        plan = null;
+        [null].concat(names).forEach(c => { const G = groups(names.filter(s => s !== c)), work = (c ? n(c) : 1) * G.reduce((t, g) => t + g.reduce((u, s) => u * n(s), 1), 0);
+          if (!plan || work < plan.work) plan = { c, G, work }; });
+      };
+      mkPlan();
+      // too many listings to try every mix (a phone should take well under a second): keep fewer, evenly from cheap to best
+      for (let i = 0; plan.work > 1.5e6 && i < 20; i++) {
+        const s = names.reduce((m, t) => opts[t].length > opts[m].length ? t : m, names[0]), m = Math.max(8, Math.floor(opts[s].length * 0.7));
+        let f = front(opts[s].map(x => ({ cost: x.cost, val: score([x]).v, x })));
+        if (f.length > m) f = f.filter((z, j) => j === f.length - 1 || Math.floor(j * m / f.length) !== Math.floor((j + 1) * m / f.length));
+        opts[s] = f.map(z => z.x); mkPlan();
+      }
+      const prods = plan.G.map(g => { let L = [{ cost: 0, xs: [] }];
+        g.forEach(s => { const nx = []; L.forEach(t => { nx.push(t); opts[s].forEach(o => { const c = t.cost + o.cost; if (c <= budget) nx.push({ cost: c, xs: t.xs.concat([o]) }); }); }); L = nx; });
+        return L.sort((x, y) => x.cost - y.cost); });
+      const GP = plan.G.map(g => { const gp = []; for (let p = 0; p < NP; p++) if (g.some(s => opts[s].some(o => o.cv[p] > 0))) gp.push(p); return gp; });
+      // Per piece in that slot: the other groups' best mixes; the biggest group's list is kept apart and searched, not combined.
+      const lastLE = (F, c) => { let lo = 0, hi = F.length; while (lo < hi) { const m = (lo + hi) >> 1; if (F[m].cost <= c) lo = m + 1; else hi = m; } return lo - 1; };
+      const firstGE = (F, v) => { let lo = 0, hi = F.length; while (lo < hi) { const m = (lo + hi) >> 1; if (F[m].val >= v - 1e-9) hi = m; else lo = m + 1; } return lo; };
+      const per = []; let top = null;
+      [null].concat(plan.c ? opts[plan.c] : []).forEach(b => {
+        const bc = b ? b.cost : 0; if (bc > budget) return;
+        const R = budget - bc, vb = b ? score([b]).v : 0;
+        const frs = prods.map((L, gi) => { const fr = [], gp = GP[gi];
+          for (const t of L) { if (t.cost > R) break; const m = t.xs.length ? gain(b, t.xs, gp) : 0; if (!fr.length || m > fr[fr.length - 1].val + 1e-9) fr.push({ cost: t.cost, val: m, xs: t.xs }); }
+          return fr; });
+        const big = frs.reduce((m, f, i) => f.length > frs[m].length ? i : m, 0), Bf = frs[big];
+        let A = [{ cost: 0, val: 0, prev: null, xs: null }];
+        frs.forEach((fr, i) => { if (i === big) return; const nx = []; A.forEach(m => fr.forEach(f => { if (m.cost + f.cost <= R) nx.push({ cost: m.cost + f.cost, val: m.val + f.val, prev: m, xs: f.xs }); })); A = front(nx); });
+        const P = { b, bc, vb, R, A, Bf }; per.push(P);
+        A.forEach(a => { const j = lastLE(Bf, R - a.cost); if (j < 0) return; const v = vb + a.val + Bf[j].val, c = bc + a.cost + Bf[j].cost;
+          if (!top || v > top.val + 1e-9 || (v > top.val - 1e-9 && c < top.cost)) top = { val: v, cost: c, P, a, f: Bf[j] }; });
+      });
+      if (!top || !top.val) return {};
+      // the cheapest mix with at least 98% of the best one's protection
+      let cheap = null; const T = top.val * 0.98;
+      per.forEach(P => P.A.forEach(a => { const j = firstGE(P.Bf, T - P.vb - a.val); if (j >= P.Bf.length) return; const c = P.bc + a.cost + P.Bf[j].cost;
+        if (c <= budget && (!cheap || c < cheap.cost)) cheap = { cost: c, P, a, f: P.Bf[j] }; }));
+      const set = r => { const picks = r.P.b ? [r.P.b] : []; for (let m = r.a; m; m = m.prev) if (m.xs) picks.push(...m.xs); picks.push(...r.f.xs); const sc = score(picks); return { cost: r.cost, val: sc.v, cov: sc.cov, picks }; };
+      const best = set(top);
+      return { best, cheap: cheap && cheap.cost < best.cost * 0.9 ? set(cheap) : null };
+    }
+    let SET = null; // { budget, busy, done, total, err, ts, best, cheap: { cost, val, cov, picks: [...] }, n }
     const firstPage = {}; // id: { ts, L: [{ p, a }] }
     async function findSet(budget) {
       if (SET && SET.busy) return;
-      SET = { budget, busy: true, done: 0, total: 0 }; H.rerender("armv");
+      SET = { budget, busy: true, done: 0, total: 0 }; st.setv = "best"; save(); H.rerender("armv");
       try {
         const cat = (await armorCat()).filter(x => x.mv > 0 && x.mv <= budget * 1.5).sort((x, y) => x.mv - y.mv).slice(0, 90);
         SET.total = cat.length; H.rerender("armv");
@@ -5988,20 +6081,13 @@
             } catch (e) { L = []; }
           }
           // this item's useful listings: cheapest first, each with more armor than every cheaper one, within the budget
+          const cv = coverOf(it);
           let top = 0;
-          L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, val: it.cov * l.a / 100, it, a: l.a }); } });
+          L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, a: l.a, it, slot: it.slot, cv }); } });
           SET.done++; H.rerender("armv");
         }
-        // Combine slot by slot; keep only mixes no cheaper mix beats (exact for the best within the budget).
-        const prune = xs => { const out = []; xs.sort((x, y) => x.cost - y.cost || y.val - x.val).forEach(x => { if (x.cost <= budget && (!out.length || x.val > out[out.length - 1].val + 1e-9)) out.push(x); }); return out; };
-        let mix = [{ cost: 0, val: 0, picks: [] }];
-        SLOTS.forEach(([sl]) => {
-          const o = prune(opts[sl].slice());
-          const next = mix.slice();
-          mix.forEach(m => o.forEach(x => { if (m.cost + x.cost <= budget) next.push({ cost: m.cost + x.cost, val: m.val + x.val, picks: m.picks.concat([Object.assign({ slot: sl }, x)]) }); }));
-          mix = prune(next);
-        });
-        SET.best = mix[mix.length - 1]; SET.ts = Date.now(); SET.n = Object.values(opts).reduce((t, x) => t + x.length, 0);
+        SET.n = Object.values(opts).reduce((t, x) => t + x.length, 0);
+        Object.assign(SET, bestSets(opts, budget)); SET.ts = Date.now();
       } catch (e) { SET.err = e.message || "Couldn't read the listings."; }
       SET.busy = false; H.rerender("armv");
     }
@@ -6012,17 +6098,18 @@
       if (!SET) return top + `<div class="card"><p class="msg">Picks the helmet, body, pants, gloves and boots that protect you most for your budget, from the Item Market's listings now.</p></div>`;
       if (SET.busy) return top;
       if (SET.err) return top + `<div class="card"><p class="msg err">${H.esc(SET.err)}</p></div>`;
-      const B = SET.best;
-      if (!B || !B.picks.length) return top + `<div class="card"><p class="msg">No armor listed within ${H.money(SET.budget)}.</p></div>`;
-      const covSum = B.picks.reduce((t, x) => t + x.it.cov, 0), avg = covSum ? B.val * 100 / covSum : 0;
+      if (!SET.best || !SET.best.picks.length) return top + `<div class="card"><p class="msg">No armor listed within ${H.money(SET.budget)}.</p></div>`;
+      const C = SET.cheap, cheapOn = C && st.setv === "cheap", B = cheapOn ? C : SET.best, pct = C ? Math.floor(C.val * 100 / SET.best.val) : 0;
+      const pick = C ? `<div class="card">${H.seg("setv", cheapOn ? "cheap" : "best", [["best", `Best · ${H.money(SET.best.cost)}`], ["cheap", `${pct}% · ${H.money(C.cost)}`]])}</div>` : "";
+      const avg = B.cov ? B.val * 100 / B.cov : 0;
       const bySlot = Object.fromEntries(B.picks.map(x => [x.slot, x]));
       const url = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
       const rows = SLOTS.map(([sl, lab]) => { const x = bySlot[sl];
         return x ? `<tr><td>${lab}</td><td>${H.esc(x.it.name)}</td><td>${x.a.toFixed(2)}</td><td>${px2(x.cost)}</td><td>${x.it.est ? "~" : ""}${x.it.cov.toFixed(1)}%</td><td><a class="go" href="${url(x.it)}">Go</a></td></tr>`
           : `<tr><td>${lab}</td><td class="msg" colspan="5">nothing (spend it elsewhere)</td></tr>`; }).join("");
       const ago = Math.max(0, Math.round((Date.now() - SET.ts) / 60e3));
-      return top + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">for <b>${Math.min(100, Math.round(covSum))}%</b> of hits covered${covSum > 100 ? " (pieces overlap)" : ""}, average armor <b>${avg.toFixed(1)}</b><br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
-        <div class="card"><b>Best set</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Covers</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      return top + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">for <b>${Math.min(100, Math.round(B.cov))}%</b> of hits covered, average armor <b>${avg.toFixed(1)}</b>${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
+        <div class="card"><b>${cheapOn ? "Cheaper set" : "Best set"}</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Covers</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
         ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>`;
     }
 
@@ -6429,7 +6516,7 @@
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
         ])],
-        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = each piece's armor × the share of hits it covers, added up; overlap between pieces and set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes), plus Torn's item list once a day.")],
+        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of hits covered, body part by body part. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes), plus Torn's item list once a day.")],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
@@ -6513,7 +6600,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.68.0";
+  const GM_VERSION = "1.69.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
