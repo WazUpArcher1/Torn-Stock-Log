@@ -1,5 +1,8 @@
 # Working on this repo
 
+## How changes ship
+- Push changes straight to main (no pull requests): Torn PDA updates from main's `torn-addons.user.js` / `torn-war-radar.user.js` when the user taps Update.
+
 ## Layout
 - The hub (`torn-addons.user.js`) is **built** from `src/hub/*.js` by `node build.mjs` (plain join in name order). Edit `src/hub`, never the built file. The parts aren't standalone modules: they only parse once joined (the IIFE opens in `10-core.js` and closes in `99-start.js`).
 - Every change to the hub: bump `// @version` in `00-header.js` and `GM_VERSION` in `85-guide.js` (build fails if they differ), run `node build.mjs && node --check torn-addons.user.js`, commit source and built file together.
