@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.66.2
+// @version      1.68.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -601,18 +601,45 @@
             const skill = Number(ps0[c.skill]) || x.skill || 0;
             const per = x.total >= 5 && x.nerve > 0 ? x.nerve / x.total : (c.def || null);
             let rate = x.total >= MIN_ATTEMPTS_FOR_RATE && x.success > 0 ? x.success / x.total : null, rateSrc = rate ? "all-time" : null;
-            let gain = x.total >= MIN_ATTEMPTS_FOR_RATE && skill > 1 ? (skill - 1) / x.total : null, gainSrc = gain ? "all-time" : null;
+            let gain = x.total >= MIN_ATTEMPTS_FOR_RATE && skill > 1 ? (skill - 1) / x.total : null, gainSrc = gain ? "all-time" : null, gainR = null, sMid = null, dS = 0;
             for (let i = hist.length - 1; i >= 0; i--) {
               const b = hist[i].c[id]; if (!b) continue;
               const dT = x.total - b[1];
               if (dT >= MIN_ATTEMPTS_FOR_RATE) {
                 if (x.success - b[0] > 0) { rate = (x.success - b[0]) / dT; rateSrc = "recent"; }
-                if (skill - b[3] > 0) { gain = (skill - b[3]) / dT; gainSrc = "recent"; }
+                if (skill - b[3] > 0) { gain = (skill - b[3]) / dT; gainSrc = "recent"; gainR = gain; sMid = (skill + b[3]) / 2; dS = skill - b[3]; }
                 break;
               }
             }
-            model[c.k] = { id: +id, k: c.k, name: c.name, cat: c.cat, route: c.route, skill, per, measured: x.total >= 5 && x.nerve > 0, rate, rateSrc, gain, gainSrc, total: x.total, success: x.success, nerve: x.nerve };
+            model[c.k] = { id: +id, k: c.k, name: c.name, cat: c.cat, route: c.route, skill, per, measured: x.total >= 5 && x.nerve > 0, rate, rateSrc, gain, gainSrc, gainR, sMid, dS, total: x.total, success: x.success, nerve: x.nerve };
           });
+          // #68 Skill gain slows as skill rises: gain per attempt = g·e^(−k·skill). k from your crimes: the k that makes
+          // your all-time attempts fit both your skill and your recent gain; the median over your crimes.
+          const ks = [];
+          Object.values(model).forEach(m => {
+            if (!m.gainR || m.dS < 1 || m.skill < 10 || m.skill >= 100 || m.total < 100) return;
+            const sk = m.skill, sm = m.sMid, g = m.gainR, T = m.total;
+            const f = k => k < 1e-9 ? (sk - 1) / g : (Math.exp(k * (sk - sm)) - Math.exp(k * (1 - sm))) / (k * g);
+            if (T >= f(0)) { ks.push(0); return; }
+            let lo = 0, hi = 0.3;
+            if (T <= f(hi)) { ks.push(hi); return; }
+            for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (f(mid) > T) lo = mid; else hi = mid; }
+            ks.push((lo + hi) / 2);
+          });
+          ks.sort((p, q) => p - q);
+          const K = ks.length ? (ks[(ks.length - 1) >> 1] + ks[ks.length >> 1]) / 2 : null;
+          Object.values(model).forEach(m => {
+            if (!m.gain || m.skill >= 100) return;
+            m.gainSeen = m.gain;
+            if (K == null) return;
+            const sk = m.skill;
+            // your gain at your skill now, then attempts to 100 along the curve; "gain" becomes the average to 100
+            const gs = m.gainR ? m.gainR * Math.exp(-K * (sk - m.sMid)) : K < 1e-9 ? m.gain : (1 - Math.exp(-K * (sk - 1))) / (K * m.total);
+            if (!(gs > 0)) return;
+            const to = K < 1e-9 ? (100 - sk) / gs : (Math.exp(K * (100 - sk)) - 1) / (K * gs);
+            m.gainNow = gs; m.toMax = to; m.gain = (100 - sk) / to;
+          });
+          ctx.skillK = K; ctx.skillKn = ks.length;
           const bt = (ps0.peoplebusted || 0) + (ps0.failedbusts || 0);
           model.bust = { k: "bust", name: "Jail busts", per: BUST_NERVE, rate: bt >= MIN_ATTEMPTS_FOR_RATE ? (ps0.peoplebusted || 0) / bt : null, rateSrc: bt >= MIN_ATTEMPTS_FOR_RATE ? "all-time" : null, total: bt, success: ps0.peoplebusted || 0, url: JAIL_URL };
           ctx.nerveUse = nerveUse(ctx, crimes, bt, cache.ts);
@@ -818,7 +845,7 @@
             return `<div class="sk">
               <div class="sk-top"><b>${esc(r.c.name)}</b><span class="sk-lv">${fmt(Math.round(sk * 100) / 100)}<small>/100</small></span></div>
               <div class="pb"><span class="bar"><i class="${sk >= 100 ? "full" : ""}" style="width:${sk}%"></i></span></div>
-              <div class="sk-sub">${r.c.cat ? esc(CAT_NAME[r.c.cat]) : "No offense category"} · ${fmt(x.total || 0)} attempts · ${rate}${x.per ? ` · ${fmt(Math.round(x.per * 10) / 10)} nerve each${x.measured ? "" : " (wiki)"}` : ""}${x.gain ? ` · +${x.gain.toFixed(3)} skill/attempt` : ""}</div>
+              <div class="sk-sub">${r.c.cat ? esc(CAT_NAME[r.c.cat]) : "No offense category"} · ${fmt(x.total || 0)} attempts · ${rate}${x.per ? ` · ${fmt(Math.round(x.per * 10) / 10)} nerve each${x.measured ? "" : " (wiki)"}` : ""}${x.gain ? ` · +${(x.gainNow || x.gain).toFixed(3)} skill/attempt` : ""}</div>
               ${honLine}
               <div class="sk-f"><span>${r.feeds ? `Feeds ${r.feeds} missing ${esc(CAT_NAME[r.c.cat])} medal${r.feeds === 1 ? "" : "s"} and Total offenses` : r.c.cat ? `All ${esc(CAT_NAME[r.c.cat])} medals done` : "Counts toward no offense medals yet"}</span>
                 <a class="go" href="${CRIME_URL(r.c.route)}">Go</a></div>
@@ -827,10 +854,14 @@
           return `<div class="plan">
             <div class="hero"><div class="hero-main"><span class="big">${done}</span><span class="unit">/ 13</span></div>
               <div class="hero-sub">crime skill honors earned</div></div>
+            <p class="msg">${ctx.skillK != null ? `Skill gain per attempt: ${slowTxt(ctx.skillK)} (learned from ${ctx.skillKn} of your crimes). Attempts to 100 follow that.` : "Attempts to 100 assume today's skill gain; it learns how much gains slow once a crime has 100+ attempts and a recent gain from your refreshes."}</p>
             <div class="pset"><div class="fld"><span>Sort</span>${segHTML("skillSort", [["merits", "Most merits"], ["nerve", "Least nerve"], ["skill", "Skill"]])}</div></div>
             <div class="sks">${rows.map(card).join("")}</div>
           </div>`;
         }
+
+        // How much gains slow per 10 skill, from k.
+        const slowTxt = K => K < 0.001 ? "barely slowing" : `about ${Math.round((1 - Math.exp(-10 * K)) * 100)}% slower every 10 skill`;
 
         // ---------- Spend merits (#12) ----------
         function meritsHTML() {
@@ -1137,7 +1168,10 @@
           if (n && n.min != null) {
             if (n.skill) {
               const x = n.rateInfo;
-              out.push(`Skill rises only from attempts at ${x.name}. You're at skill ${fmt(x.skill)}, gaining about ${(x.gain || 0).toFixed(3)} per attempt (${x.gainSrc}). At that pace it's about ${fmt(n.attempts)} more attempts, ${fmt(n.real)} nerve. Gains usually slow down at higher skill, so treat this as a rough guide.`);
+              const K = lastCtx && lastCtx.skillK;
+              out.push(x.gainNow && K != null
+                ? `Skill rises only from attempts at ${x.name}. You're at skill ${fmt(x.skill)}, gaining about ${x.gainNow.toFixed(3)} per attempt now. Your gains slow as skill rises (${slowTxt(K)}, learned from your crimes), so it's about ${fmt(n.attempts)} more attempts, ${fmt(n.real)} nerve.`
+                : `Skill rises only from attempts at ${x.name}. You're at skill ${fmt(x.skill)}, gaining about ${(x.gain || 0).toFixed(3)} per attempt (${x.gainSrc}). At that pace it's about ${fmt(n.attempts)} more attempts, ${fmt(n.real)} nerve. Gains usually slow down at higher skill, so treat this as a rough guide (it learns how much once you've done more of your crimes).`);
               out.push("Crime Progression merits add 1% crime experience and skill gain per level.");
             } else if (NERVE[a.key] && CAT_NAME[NERVE[a.key].counter]) {
               out.push(`Only successful attempts count. Your cheapest ${CAT_NAME[NERVE[a.key].counter]} crime right now is ${n.realVia} at about ${fmt(Math.round(n.per * 10) / 10)} nerve per attempt.`);
@@ -5897,7 +5931,7 @@
       if (html === lastHtml && document.getElementById("tah-bn-armv")) return;
       lastHtml = html;
       const el = H.banner("armv", html, { onDismiss: () => { closed.add(id); lastHtml = ""; } });
-      const m = el && el.querySelector("[data-armv]"); if (m) m.onclick = e => { e.preventDefault(); pid = id; open(); };
+      const m = el && el.querySelector("[data-armv]"); if (m) m.onclick = e => { e.preventDefault(); pid = id; st.view = "list"; open(); };
     }
     function run() {
       const id = onMarket() ? hashId() : 0;
@@ -5909,8 +5943,96 @@
       }, () => {});
     }
 
+    // ---------- Best set for a budget (#149) ----------
+    const SLOTS = [["helmet", "Helmet"], ["body", "Body"], ["pants", "Pants"], ["gloves", "Gloves"], ["boots", "Boots"]];
+    const COV0 = { helmet: 5, body: 30, pants: 24, gloves: 14, boots: 15 }; // typical coverage when Torn's item details have none
+    const parseMoney = v => { const m = String(v || "").replace(/[$,\s]/g, "").match(/^(\d*\.?\d+)([kmb]?)$/i); return m ? Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 0; };
+    // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est }], from Torn's item list, kept a day.
+    async function armorCat() {
+      const c0 = H.LS.get("tah_armcat", null);
+      if (c0 && Date.now() - c0.ts < 864e5 && c0.list && c0.list.length) return c0.list;
+      const d = await H.api("v2/torn/items", "low");
+      const all = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
+      const list = [];
+      all.filter(i => kindT(i.type) === "armor").forEach(i => {
+        const det = i.details || {}, cv = det.coverage || i.coverage || [];
+        const ent = (Array.isArray(cv) ? cv.map(x => [x.name, x.value]) : Object.entries(cv)).map(([n, v]) => [String(n || "").toLowerCase(), Number(v) || 0]);
+        const part = re => Math.max(0, ...ent.filter(([n]) => re.test(n)).map(([, v]) => v));
+        const full = part(/full|overall|^armor/);
+        const name = String(i.name || "");
+        let slot = part(/head/) >= 50 ? "helmet" : part(/hand/) >= 50 ? "gloves" : part(/foot|feet/) >= 50 ? "boots"
+          : part(/leg/) >= 50 && part(/chest/) < 50 ? "pants" : ent.length ? "body" : "";
+        if (!slot) slot = /helmet|hat\b|mask|respirator|visor|hood|cap\b/i.test(name) ? "helmet" : /glove/i.test(name) ? "gloves" : /boot|shoe/i.test(name) ? "boots"
+          : /pants|leggings|trousers|shorts/i.test(name) ? "pants" : "body";
+        list.push({ id: Number(i.id), name, mv: Number((i.value && i.value.market_price) || i.market_value || 0), slot, cov: full || COV0[slot], est: !full });
+      });
+      H.LS.set("tah_armcat", { ts: Date.now(), list });
+      return list;
+    }
+    let SET = null; // { budget, busy, done, total, err, ts, best: { cost, val, picks: [...] }, n }
+    const firstPage = {}; // id: { ts, L: [{ p, a }] }
+    async function findSet(budget) {
+      if (SET && SET.busy) return;
+      SET = { budget, busy: true, done: 0, total: 0 }; H.rerender("armv");
+      try {
+        const cat = (await armorCat()).filter(x => x.mv > 0 && x.mv <= budget * 1.5).sort((x, y) => x.mv - y.mv).slice(0, 90);
+        SET.total = cat.length; H.rerender("armv");
+        const opts = { helmet: [], body: [], pants: [], gloves: [], boots: [] };
+        for (const it of cat) {
+          let L = cache[it.id] && Date.now() - cache[it.id].ts < 10 * 60e3 ? cache[it.id].L : firstPage[it.id] && Date.now() - firstPage[it.id].ts < 10 * 60e3 ? firstPage[it.id].L : null;
+          if (!L) {
+            try {
+              const d = await H.api(`v2/market/${it.id}/itemmarket`, "low"), m = d && d.itemmarket;
+              L = ((m && Array.isArray(m.listings)) ? m.listings : []).map(x => ({ p: Number(x.price) || 0, a: Number(((x.item_details || {}).stats || {}).armor) || 0 })).filter(l => l.p > 0 && l.a > 0);
+              firstPage[it.id] = { ts: Date.now(), L };
+            } catch (e) { L = []; }
+          }
+          // this item's useful listings: cheapest first, each with more armor than every cheaper one, within the budget
+          let top = 0;
+          L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, val: it.cov * l.a / 100, it, a: l.a }); } });
+          SET.done++; H.rerender("armv");
+        }
+        // Combine slot by slot; keep only mixes no cheaper mix beats (exact for the best within the budget).
+        const prune = xs => { const out = []; xs.sort((x, y) => x.cost - y.cost || y.val - x.val).forEach(x => { if (x.cost <= budget && (!out.length || x.val > out[out.length - 1].val + 1e-9)) out.push(x); }); return out; };
+        let mix = [{ cost: 0, val: 0, picks: [] }];
+        SLOTS.forEach(([sl]) => {
+          const o = prune(opts[sl].slice());
+          const next = mix.slice();
+          mix.forEach(m => o.forEach(x => { if (m.cost + x.cost <= budget) next.push({ cost: m.cost + x.cost, val: m.val + x.val, picks: m.picks.concat([Object.assign({ slot: sl }, x)]) }); }));
+          mix = prune(next);
+        });
+        SET.best = mix[mix.length - 1]; SET.ts = Date.now(); SET.n = Object.values(opts).reduce((t, x) => t + x.length, 0);
+      } catch (e) { SET.err = e.message || "Couldn't read the listings."; }
+      SET.busy = false; H.rerender("armv");
+    }
+    function setHTML() {
+      const b = Number(st.budget) || 10e6;
+      const top = `<div class="card"><div class="fg"><label for="armv-bud">Budget for the whole set</label><input id="armv-bud" type="text" inputmode="decimal" data-f="budget" value="${H.money(b)}"></div>
+        <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findset"${SET && SET.busy ? " disabled" : ""}>${SET && SET.busy ? `Reading listings ${SET.done}/${SET.total || "…"}` : "Find the best set"}</button></div></div>`;
+      if (!SET) return top + `<div class="card"><p class="msg">Picks the helmet, body, pants, gloves and boots that protect you most for your budget, from the Item Market's listings now.</p></div>`;
+      if (SET.busy) return top;
+      if (SET.err) return top + `<div class="card"><p class="msg err">${H.esc(SET.err)}</p></div>`;
+      const B = SET.best;
+      if (!B || !B.picks.length) return top + `<div class="card"><p class="msg">No armor listed within ${H.money(SET.budget)}.</p></div>`;
+      const covSum = B.picks.reduce((t, x) => t + x.it.cov, 0), avg = covSum ? B.val * 100 / covSum : 0;
+      const bySlot = Object.fromEntries(B.picks.map(x => [x.slot, x]));
+      const url = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
+      const rows = SLOTS.map(([sl, lab]) => { const x = bySlot[sl];
+        return x ? `<tr><td>${lab}</td><td>${H.esc(x.it.name)}</td><td>${x.a.toFixed(2)}</td><td>${px2(x.cost)}</td><td>${x.it.est ? "~" : ""}${x.it.cov.toFixed(1)}%</td><td><a class="go" href="${url(x.it)}">Go</a></td></tr>`
+          : `<tr><td>${lab}</td><td class="msg" colspan="5">nothing (spend it elsewhere)</td></tr>`; }).join("");
+      const ago = Math.max(0, Math.round((Date.now() - SET.ts) / 60e3));
+      return top + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">for <b>${Math.min(100, Math.round(covSum))}%</b> of hits covered${covSum > 100 ? " (pieces overlap)" : ""}, average armor <b>${avg.toFixed(1)}</b><br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
+        <div class="card"><b>Best set</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Covers</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+        ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>`;
+    }
+
     // ---------- Panel ----------
     function render() {
+      const view = `<div class="card">${H.seg("view", st.view === "set" ? "set" : "list", [["list", "Listings"], ["set", "Best set"]])}</div>`;
+      if (st.view === "set") return view + setHTML();
+      return view + listHTML();
+    }
+    function listHTML() {
       const c = cache[pid] || null, k = pid ? kindOf(pid) : "";
       const group = (kd, label) => { const o = items ? Object.entries(items).filter(([, v]) => kindT(v[1]) === kd).sort((x, y) => x[1][0].localeCompare(y[1][0])) : [];
         return o.length ? `<optgroup label="${label}">${o.map(([id, v]) => `<option value="${id}"${pid === +id ? " selected" : ""}>${H.esc(v[0])}</option>`).join("")}</optgroup>` : ""; };
@@ -5930,8 +6052,14 @@
     function open() {
       pid = pid || (kindOf(hashId()) ? hashId() : 0);
       H.panel({ id: "armv", title: "Gear <b>Value</b>", render, guide: "armv", refresh: () => pid && check(pid, true),
-        onAction(act, el) { if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); } },
-        onChange(f, el) { if (f === "item" && el.value) { pid = Number(el.value); H.rerender("armv"); check(pid); } } });
+        onAction(act, el) {
+          if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); }
+          if (act === "findset") { const inp = document.getElementById("armv-bud"); const b = parseMoney(inp && inp.value) || Number(st.budget) || 10e6; st.budget = b; save(); findSet(b); }
+        },
+        onChange(f, el) {
+          if (f === "item" && el.value) { pid = Number(el.value); H.rerender("armv"); check(pid); }
+          if (f === "budget") { const b = parseMoney(el.value); if (b > 0) { st.budget = b; save(); } }
+        } });
       itemsMap().then(() => H.rerender("armv"), () => {});
     }
 
@@ -6143,7 +6271,8 @@
             ["The path", "Steps in order, grouped by week and month: the day you get there, attempts, nerve and running total. Go opens the crime. Tap an award's bubble for what it's for"],
           ])
           + gP("Each step picks the crime that earns merits for the least nerve. One attempt counts toward its offense category, Total offenses and its own skill, so overlapping awards come together. Nerve cost and success rate are your own once you've done 20+ attempts since an earlier refresh. Skill honors use your measured skill gain, which slows as skill rises, so those steps are rough.")],
-        ["Crime skills tab", gP("Each crime's skill out of 100 from your personal stats, with attempts, success rate, nerve per attempt (the wiki's cheapest option until you've done 5) and skill gained per attempt. The honor line estimates attempts, nerve and days to skill 100: rough and usually low, since gains slow down. The last line says which missing medals the crime feeds; Go opens it. Numbers refresh every 6 hours or on Refresh.")],
+        ["Crime skills tab", gP("Skill gain per attempt slows as skill rises. The tracker learns how fast from your own crimes (your all-time attempts against your recent gain) and uses that curve for attempts to skill 100, in skill honors and the Nerve plan.")
+          + gP("Each crime's skill out of 100 from your personal stats, with attempts, success rate, nerve per attempt (the wiki's cheapest option until you've done 5) and skill gained per attempt. The honor line estimates attempts, nerve and days to skill 100: rough and usually low, since gains slow down. The last line says which missing medals the crime feeds; Go opens it. Numbers refresh every 6 hours or on Refresh.")],
         ["Merits tab", gP("Unspent merits come from Torn. When Torn doesn't give them, it's an estimate (awards held + merits bought − merits used): type the real number from Torn's Merits page and it stays corrected.")
           + gT([
             ["Focus", "Balanced, Fight, Crimes or Money: what each upgrade is worth to you. Balanced and Crimes put Nerve Bar first; Fight favours the four battle stat upgrades. Crime Experience only helps Crimes 1.0, so it's never suggested"],
@@ -6300,6 +6429,7 @@
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
         ])],
+        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = each piece's armor × the share of hits it covers, added up; overlap between pieces and set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes), plus Torn's item list once a day.")],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
@@ -6383,7 +6513,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.66.2";
+  const GM_VERSION = "1.68.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
