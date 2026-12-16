@@ -444,7 +444,7 @@
           log.forEach(e => { const act = String(e.action || "").toLowerCase(), onMe = e.defender && Number(e.defender.id) === S.me;
             if (act === "missed" && onMe) { S.m[role]++; return; }
             if (act !== "hit" && act !== "critical hit") return;
-            const m = PARTRE.exec(String(e.text || "")); if (!m) { if (/\bring\b/i.test(String(e.text || ""))) return; S.odd++; // rings = Test Dummy targets, not body parts S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
+            const m = PARTRE.exec(String(e.text || "")); if (!m) { if (/\bring\b/i.test(String(e.text || ""))) return; /* rings = Test Dummy targets */ S.odd++; S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
             const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = onMe ? role : "oth";
             S.c[side][part] = (S.c[side][part] || 0) + 1; });
           const t = Number(x.started);

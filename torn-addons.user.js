@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.75.1
+// @version      1.75.2
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6266,7 +6266,7 @@
           log.forEach(e => { const act = String(e.action || "").toLowerCase(), onMe = e.defender && Number(e.defender.id) === S.me;
             if (act === "missed" && onMe) { S.m[role]++; return; }
             if (act !== "hit" && act !== "critical hit") return;
-            const m = PARTRE.exec(String(e.text || "")); if (!m) { if (/\bring\b/i.test(String(e.text || ""))) return; S.odd++; // rings = Test Dummy targets, not body parts S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
+            const m = PARTRE.exec(String(e.text || "")); if (!m) { if (/\bring\b/i.test(String(e.text || ""))) return; /* rings = Test Dummy targets */ S.odd++; S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
             const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = onMe ? role : "oth";
             S.c[side][part] = (S.c[side][part] || 0) + 1; });
           const t = Number(x.started);
@@ -6790,7 +6790,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.75.1";
+  const GM_VERSION = "1.75.2";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
