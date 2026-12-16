@@ -141,18 +141,20 @@
     const CRIT = 0.12, CRITP = ["head", "throat", "heart"];
     const SLOTPARTS = { helmet: ["head"], body: ["throat", "heart", "chest", "stomach", "arms"], pants: ["groin", "legs"], gloves: ["hands"], boots: ["feet"] };
     const HITS_KEY = "tah_hits";
-    const hitsState = () => { const x = H.LS.get(HITS_KEY, null); return x && x.v === 1 ? x : { v: 1, me: 0, newest: 0, oldest: 0, fights: 0, end: false, c: { in: {}, out: {} }, odd: 0 }; };
-    // Share of hits on each part (%): yours once 200 hits are counted (crit rate from hits on you, once 100), else the model.
+    // c.att / c.def: hits on you in fights you started / were attacked in; c.oth: everyone else's hits; m: misses on you.
+    const hitsState = () => { const x = H.LS.get(HITS_KEY, null); return x && x.v === 2 ? x
+      : { v: 2, me: 0, newest: 0, oldest: 0, fights: 0, end: false, c: { att: {}, def: {}, oth: {} }, m: { att: 0, def: 0 }, odd: 0 }; };
+    const hitSum = (o, ns) => ns.reduce((t, n) => t + ((o || {})[n] || 0), 0);
+    // Share of hits on each part (%): yours once 200 hits are counted (crit rate from hits on you while defending, once 100), else the model.
     function hitShare() {
       const S = hitsState(), names = PARTS.map(x => x[0]), non = names.filter(n => !CRITP.includes(n)), all = {};
-      names.forEach(n => { all[n] = (S.c.in[n] || 0) + (S.c.out[n] || 0); });
-      const sum = (o, ns) => ns.reduce((t, n) => t + (o[n] || 0), 0), area = n => WP[names.indexOf(n)];
-      const nAll = sum(all, names), nIn = sum(S.c.in, names), use = nAll >= 200;
-      const rc = use && nIn >= 100 ? sum(S.c.in, CRITP) / nIn : CRIT;
-      const split = (ns, min) => { const t = use ? sum(all, ns) : 0, o = {}; ns.forEach(n => { o[n] = t >= min ? (all[n] || 0) / t : area(n) / ns.reduce((u, m) => u + area(m), 0); }); return o; };
+      names.forEach(n => { all[n] = (S.c.att[n] || 0) + (S.c.def[n] || 0) + (S.c.oth[n] || 0); });
+      const area = n => WP[names.indexOf(n)], nAll = hitSum(all, names), nDef = hitSum(S.c.def, names), use = nAll >= 200;
+      const rc = use && nDef >= 100 ? hitSum(S.c.def, CRITP) / nDef : CRIT;
+      const split = (ns, min) => { const t = use ? hitSum(all, ns) : 0, o = {}; ns.forEach(n => { o[n] = t >= min ? (all[n] || 0) / t : area(n) / ns.reduce((u, m) => u + area(m), 0); }); return o; };
       const sc = split(CRITP, 30), sn = split(non, 200), P = {};
       CRITP.forEach(n => { P[n] = 100 * rc * sc[n]; }); non.forEach(n => { P[n] = 100 * (1 - rc) * sn[n]; });
-      return { P, src: use ? "yours" : "model", n: nAll, nIn, rc };
+      return { P, src: use ? "yours" : "model", critSrc: use && nDef >= 100 ? "defends" : "wiki", n: nAll, nDef, rc };
     }
     // Share of damage on each part (%) = share of hits × damage per hit; stand-in parts spread a slot's coverage over its usual parts.
     const DW = new Float64Array(NP); let SPREAD = null;
@@ -438,9 +440,12 @@
           try { d = await H.api(`v2/torn/attacklog?log=${encodeURIComponent(x.code)}&striptags=true`); } catch (e) { if (e.code === -1 || e.code === 2 || e.code === 16) throw e; }
           HITS.wait = 0;
           const log = d && d.attacklog && Array.isArray(d.attacklog.log) ? d.attacklog.log : [];
-          log.forEach(e => { if (!/^(hit|critical hit)$/i.test(String(e.action || ""))) return;
+          const role = x.defender && Number(x.defender.id) === S.me ? "def" : "att";
+          log.forEach(e => { const act = String(e.action || "").toLowerCase(), onMe = e.defender && Number(e.defender.id) === S.me;
+            if (act === "missed" && onMe) { S.m[role]++; return; }
+            if (act !== "hit" && act !== "critical hit") return;
             const m = PARTRE.exec(String(e.text || "")); if (!m) { S.odd++; S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
-            const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = e.defender && Number(e.defender.id) === S.me ? "in" : "out";
+            const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = onMe ? role : "oth";
             S.c[side][part] = (S.c[side][part] || 0) + 1; });
           const t = Number(x.started);
           if (isNew || !S.newest) S.newest = Math.max(S.newest, t);
@@ -451,18 +456,21 @@
       clearInterval(tick); HITS.busy = false; HITS.wait = 0; setWeights(); H.rerender("armv");
     }
     function hitsHTML() {
-      const S = hitsState(), h = SPREAD || hitShare(), names = PARTS.map(x => x[0]);
-      const nIn = names.reduce((t, n) => t + (S.c.in[n] || 0), 0), nAll = names.reduce((t, n) => t + (S.c.in[n] || 0) + (S.c.out[n] || 0), 0);
-      const busy = HITS && HITS.busy;
+      const S = hitsState(), h = SPREAD || hitShare(), names = PARTS.map(x => x[0]), busy = HITS && HITS.busy;
       const top = `<div class="card"><div class="acts"><button type="button" class="pri" data-a="counthits"${busy ? " disabled" : ""}>${busy ? `Reading fights ${HITS.done}/${HITS.total || "…"}${HITS.wait > Date.now() ? ` · waiting ${Math.ceil((HITS.wait - Date.now()) / 1000)}s for Torn's call limit` : ""}` : S.fights ? "Count 100 more fights" : "Count my last 100 fights"}</button></div>
         ${HITS && HITS.err ? `<p class="msg err">${H.esc(HITS.err)}</p>` : ""}${S.end && !busy ? `<p class="msg">All your fights are counted; tap again later for new ones.</p>` : ""}</div>`;
-      if (!S.fights && !busy) return top + `<div class="card"><p class="msg">Counts where hits land in your attacks and defends, from Torn's attack logs. Best set and Upgrade use your counts once ${200} hits are in.</p></div>`;
-      const pc = (o, n, t) => t ? (100 * (o[n] || 0) / t).toFixed(1) + "%" : "—";
-      const allC = {}; names.forEach(n => { allC[n] = (S.c.in[n] || 0) + (S.c.out[n] || 0); });
-      const rows = PARTS.map(([n]) => `<tr><td>${n[0].toUpperCase() + n.slice(1)}${CRITP.includes(n) ? " ✦" : ""}</td><td>${pc(allC, n, nAll)}</td><td>${pc(S.c.in, n, nIn)}</td><td>${h.P[n].toFixed(1)}%</td></tr>`).join("");
-      const crit = t => t ? (100 * CRITP.reduce((u, n) => u + ((t === nIn ? S.c.in : allC)[n] || 0), 0) / t).toFixed(1) + "%" : "—";
-      return top + `<div class="hero"><div class="big">${nAll.toLocaleString()} hits</div><div class="sub">from ${S.fights.toLocaleString()} fights · ${nIn.toLocaleString()} on you<br>critical hits: ${crit(nAll)} of all, ${crit(nIn)} on you<br>Best set and Upgrade use ${h.src === "yours" ? "<b>your counts</b>" : `<b>12% critical hits</b>, the rest by body area (your counts from 200 hits)`}</div></div>
-        <div class="card"><b>Where hits land</b><div style="overflow-x:auto"><table><thead><tr><th>Part</th><th>All</th><th>On you</th><th>Used</th></tr></thead><tbody>${rows}</tbody></table></div><p class="msg">✦ critical hit (3.5× damage).</p>${S.odd ? `<p class="msg err">${S.odd} hit${S.odd === 1 ? "" : "s"} had no body part in Torn's text, e.g. “${H.esc((S.oddEx || [])[0] || "")}”</p>` : ""}</div>`;
+      if (!S.fights && !busy) return top + `<div class="card"><p class="msg">Counts where hits land in your attacks and defends, from Torn's attack logs. Best set and Upgrade use your counts once 200 hits are in.</p></div>`;
+      const all = {}; names.forEach(n => { all[n] = (S.c.att[n] || 0) + (S.c.def[n] || 0) + (S.c.oth[n] || 0); });
+      const nAll = hitSum(all, names), nA = hitSum(S.c.att, names), nD = hitSum(S.c.def, names);
+      const pc = (a, b) => b ? (100 * a / b).toFixed(1) + "%" : "—";
+      const crit = (o, t) => pc(hitSum(o, CRITP), t), rate = (n, miss) => pc(n, n + miss);
+      const rows = PARTS.map(([n]) => `<tr><td>${n[0].toUpperCase() + n.slice(1)}${CRITP.includes(n) ? " ✦" : ""}</td><td>${pc(all[n] || 0, nAll)}</td><td>${pc(S.c.att[n] || 0, nA)}</td><td>${pc(S.c.def[n] || 0, nD)}</td><td>${h.P[n].toFixed(1)}%</td></tr>`).join("");
+      const sums = `<tr><td><b>Hits</b></td><td>${nAll.toLocaleString()}</td><td>${nA.toLocaleString()}</td><td>${nD.toLocaleString()}</td><td></td></tr>
+        <tr><td><b>Crits</b></td><td>${crit(all, nAll)}</td><td>${crit(S.c.att, nA)}</td><td>${crit(S.c.def, nD)}</td><td>${(100 * h.rc).toFixed(1)}%</td></tr>
+        <tr><td><b>Land</b></td><td></td><td>${rate(nA, S.m.att)}</td><td>${rate(nD, S.m.def)}</td><td></td></tr>`;
+      return top + `<div class="hero"><div class="big">${nAll.toLocaleString()} hits</div><div class="sub">from ${S.fights.toLocaleString()} fights · on you: ${nA.toLocaleString()} while attacking, ${nD.toLocaleString()} while defending<br>Best set and Upgrade use ${h.src === "yours" ? `<b>your counts</b>, with ${h.critSrc === "defends" ? "the crit rate from your defends" : "12% crits until 100 hits on you while defending"}` : `<b>12% crits</b>, the rest by body area (your counts from 200 hits)`}</div></div>
+        <div class="card"><b>Where hits land</b><div style="overflow-x:auto"><table><thead><tr><th>Part</th><th>All</th><th>Attacking</th><th>Defending</th><th>Used</th></tr></thead><tbody>${rows}${sums}</tbody></table></div>
+        <p class="msg">Attacking / Defending = hits on you in fights you started / were attacked in. Land = their swings that hit you. ✦ critical hit (3.5× damage).</p>${S.odd ? `<p class="msg err">${S.odd} hit${S.odd === 1 ? "" : "s"} had no body part in Torn's text, e.g. “${H.esc((S.oddEx || [])[0] || "")}”</p>` : ""}</div>`;
     }
 
     // ---------- Panel ----------
