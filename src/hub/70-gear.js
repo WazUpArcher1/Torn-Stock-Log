@@ -444,7 +444,7 @@
           log.forEach(e => { const act = String(e.action || "").toLowerCase(), onMe = e.defender && Number(e.defender.id) === S.me;
             if (act === "missed" && onMe) { S.m[role]++; return; }
             if (act !== "hit" && act !== "critical hit") return;
-            const m = PARTRE.exec(String(e.text || "")); if (!m) { S.odd++; S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
+            const m = PARTRE.exec(String(e.text || "")); if (!m) { if (/\bring\b/i.test(String(e.text || ""))) return; S.odd++; // rings = Test Dummy targets, not body parts S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
             const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = onMe ? role : "oth";
             S.c[side][part] = (S.c[side][part] || 0) + 1; });
           const t = Number(x.started);
@@ -470,7 +470,7 @@
         <tr><td><b>Land</b></td><td></td><td>${rate(nA, S.m.att)}</td><td>${rate(nD, S.m.def)}</td><td></td></tr>`;
       return top + `<div class="hero"><div class="big">${nAll.toLocaleString()} hits</div><div class="sub">from ${S.fights.toLocaleString()} fights · on you: ${nA.toLocaleString()} while attacking, ${nD.toLocaleString()} while defending<br>Best set and Upgrade use ${h.src === "yours" ? `<b>your counts</b>, with ${h.critSrc === "defends" ? "the crit rate from your defends" : "12% crits until 100 hits on you while defending"}` : `<b>12% crits</b>, the rest by body area (your counts from 200 hits)`}</div></div>
         <div class="card"><b>Where hits land</b><div style="overflow-x:auto"><table><thead><tr><th>Part</th><th>All</th><th>Attacking</th><th>Defending</th><th>Used</th></tr></thead><tbody>${rows}${sums}</tbody></table></div>
-        <p class="msg">Attacking / Defending = hits on you in fights you started / were attacked in. Land = their swings that hit you. ✦ critical hit (3.5× damage).</p>${S.odd ? `<p class="msg err">${S.odd} hit${S.odd === 1 ? "" : "s"} had no body part in Torn's text, e.g. “${H.esc((S.oddEx || [])[0] || "")}”</p>` : ""}</div>`;
+        <p class="msg">Attacking / Defending = hits on you in fights you started / were attacked in. Land = their swings that hit you. ✦ critical hit (3.5× damage).</p>${S.odd && (S.oddEx || []).some(t => !/\bring\b/i.test(t)) ? `<p class="msg err">${S.odd} hit${S.odd === 1 ? "" : "s"} had no body part in Torn's text, e.g. “${H.esc((S.oddEx || [])[0] || "")}”</p>` : ""}</div>`;
     }
 
     // ---------- Panel ----------
