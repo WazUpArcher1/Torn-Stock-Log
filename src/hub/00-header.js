@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.76.0
+// @version      1.77.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.76.0
+// @version      1.77.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -208,8 +208,19 @@
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
   const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, apiWait, crossGet, esc, fmt, money, dur, clock, attackUrl,
     itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
-  HUB.add = m => mods.push(m);
+  // A tool installed twice (the all-in-one plus its own script) runs once. Tools from separate scripts can arrive
+  // after the start: they start right away and the menu updates.
+  let started = false;
+  HUB.add = m => {
+    if (!m || mods.some(x => x.id === m.id)) return;
+    mods.push(m);
+    if (!started || !enabled(m)) return;
+    try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; console.error("[Torn Addons] " + m.name, e); }
+    HUB.changed && HUB.changed();
+  };
   HUB.mods = mods;
+  // the stored key only (Settings key box); tools from separate scripts use their own Torn PDA key first
+  HUB.lsKey = () => LS.get("tah_key", "") || LS.get("tmt_key", "") || LS.get("ttp_key", "") || LS.get("tmda_key", "");
 
   // =====================================================================
   // Merit tracker (was a separate script)
@@ -6836,7 +6847,7 @@
       ] },
   ];
   const guideBody = g => (g.intro ? gP(g.intro) : "") + g.s.map(([h, t], i) => `<details class="gs" data-k="gs-${g.id}-${i}"><summary>${h}</summary><div class="gb">${t}</div></details>`).join("");
-  const guideList = () => GUIDE.filter(g => g.id !== "radar" || document.documentElement.dataset.twr);
+  const guideList = () => GUIDE.filter(g => g.id === "radar" ? document.documentElement.dataset.twr : g.id === "start" || mods.some(m => m.id === g.id));
   const guideCard = () => `<div class="card"><b>📖 Guide</b>${guideList().map(g => `<details class="gd" data-k="gd-${g.id}"><summary>${g.icon} ${esc(g.name)}</summary>${guideBody(g)}</details>`).join("")}</div>`;
   // One tool's guide over whatever is open; Back returns to it.
   function openGuide(id) {
@@ -6899,7 +6910,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.76.0";
+  const GM_VERSION = "1.77.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
@@ -6944,6 +6955,16 @@
     if (!enabled(m)) return;
     try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; console.error("[Torn Addons] " + m.name, e); }
   });
+  started = true;
   updateHubBtn();
+  HUB.changed = () => { updateHubBtn(); rerender("menu"); };
+  HUB.version = GM_VERSION;
+  // Tools installed as their own scripts (the split build in split/) queue a start function in __tahQ, before or after
+  // this runs. They get the hub without its key (they read their own Torn PDA key, or the stored one).
+  const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+  const shared = Object.create(HUB, { PDA_KEY: { value: "" }, getKey: { value: undefined }, isPda: { value: undefined } });
+  const join = fn => { try { fn(shared); } catch (e) { console.error("[Torn Addons] add-on", e); } };
+  (Array.isArray(W.__tahQ) ? W.__tahQ : []).forEach(join);
+  W.__tahQ = { push: join };
   setTimeout(tokenNag, 3000);
 })();

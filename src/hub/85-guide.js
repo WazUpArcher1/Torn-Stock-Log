@@ -230,7 +230,7 @@
       ] },
   ];
   const guideBody = g => (g.intro ? gP(g.intro) : "") + g.s.map(([h, t], i) => `<details class="gs" data-k="gs-${g.id}-${i}"><summary>${h}</summary><div class="gb">${t}</div></details>`).join("");
-  const guideList = () => GUIDE.filter(g => g.id !== "radar" || document.documentElement.dataset.twr);
+  const guideList = () => GUIDE.filter(g => g.id === "radar" ? document.documentElement.dataset.twr : g.id === "start" || mods.some(m => m.id === g.id));
   const guideCard = () => `<div class="card"><b>📖 Guide</b>${guideList().map(g => `<details class="gd" data-k="gd-${g.id}"><summary>${g.icon} ${esc(g.name)}</summary>${guideBody(g)}</details>`).join("")}</div>`;
   // One tool's guide over whatever is open; Back returns to it.
   function openGuide(id) {
@@ -293,7 +293,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.76.0";
+  const GM_VERSION = "1.77.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

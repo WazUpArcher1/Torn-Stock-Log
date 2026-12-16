@@ -178,6 +178,17 @@
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
   const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, apiWait, crossGet, esc, fmt, money, dur, clock, attackUrl,
     itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
-  HUB.add = m => mods.push(m);
+  // A tool installed twice (the all-in-one plus its own script) runs once. Tools from separate scripts can arrive
+  // after the start: they start right away and the menu updates.
+  let started = false;
+  HUB.add = m => {
+    if (!m || mods.some(x => x.id === m.id)) return;
+    mods.push(m);
+    if (!started || !enabled(m)) return;
+    try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; console.error("[Torn Addons] " + m.name, e); }
+    HUB.changed && HUB.changed();
+  };
   HUB.mods = mods;
+  // the stored key only (Settings key box); tools from separate scripts use their own Torn PDA key first
+  HUB.lsKey = () => LS.get("tah_key", "") || LS.get("tmt_key", "") || LS.get("ttp_key", "") || LS.get("tmda_key", "");
 

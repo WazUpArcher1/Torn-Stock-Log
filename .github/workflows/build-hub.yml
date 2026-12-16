@@ -1,6 +1,7 @@
 name: Build hub
-# When the hub's source (src/hub) changes on main: join it into torn-addons.user.js (the file Torn PDA installs),
-# check it parses, and save it if it changed. Usually the built file is committed with the source and this only checks.
+# When the hub's source (src/hub) changes on main: join it into torn-addons.user.js (the file Torn PDA installs) and the
+# separate scripts in split/, check they parse, and save them if they changed. Usually the built files are committed
+# with the source and this only checks.
 on:
   push:
     branches: [main]
@@ -21,12 +22,12 @@ jobs:
         with:
           node-version: 24
       - run: node build.mjs
-      - run: node --check torn-addons.user.js
+      - run: for f in torn-addons.user.js split/*.user.js; do node --check "$f"; done
       - name: Save the built file
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add torn-addons.user.js
+          git add torn-addons.user.js split
           git diff --cached --quiet && exit 0
           git commit -m "Build hub"
           # The stock log job pushes every 10 minutes too: catch up with it and retry if a push is refused.

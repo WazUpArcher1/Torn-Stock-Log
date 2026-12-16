@@ -7,8 +7,9 @@ Userscripts and an always-on logger for [Torn](https://www.torn.com), used in To
 | Path | What it is |
 |---|---|
 | `torn-addons.user.js` | **The hub** (the file Torn PDA installs): Merit tracker, Travel planner, Gym (train and happy jump), Island lease finder, Bazaar helper, Gear value, and a Guide. **Built from `src/hub`, don't edit it by hand.** |
+| `split/` | **The same hub as separate scripts**, for people who want only some tools: install `torn-addons-core.user.js` plus any of `-merits`, `-travel`, `-gym`, `-island`, `-bazaar`, `-gear` (each `.user.js`). Each tool joins the core's menu, whichever loads first. Built from `src/hub` too. |
 | `src/hub/` | The hub's source, one file per part, joined in name order: `00-header`, `10-core` (API queue, storage, panels, banners), `20-merit`, `30-travel`, `40-gym`, `50-island`, `60-bazaar`, `70-gear`, `80-menu`, `85-guide`, `99-start`. |
-| `build.mjs` | Joins `src/hub` into `torn-addons.user.js`. `node build.mjs` builds it, `node build.mjs --check` checks it's up to date. Both fail if the version in the header and `GM_VERSION` (in the Guide part) don't match. |
+| `build.mjs` | Joins `src/hub` into `torn-addons.user.js`, and writes the separate scripts in `split/`. `node build.mjs` builds it, `node build.mjs --check` checks it's up to date. Both fail if the version in the header and `GM_VERSION` (in the Guide part) don't match. |
 | `torn-war-radar.user.js` | War Radar, a separate userscript (one file). |
 | `log.mjs` | The stock log: foreign shop stock, into `history.json`, `recent.json` and `archive/`. |
 | `war.mjs` | The war log: both factions' online hours, score and early hospital exits during a war, into `war.json`; finished wars go to `wars/`. |
@@ -19,8 +20,15 @@ Userscripts and an always-on logger for [Torn](https://www.torn.com), used in To
 
 1. Edit the files in `src/hub`.
 2. Bump the version in **both** `src/hub/00-header.js` (`// @version`) and `src/hub/85-guide.js` (`GM_VERSION`).
-3. `node build.mjs && node --check torn-addons.user.js`, and commit the source with the built file.
+3. `node build.mjs && node --check torn-addons.user.js`, and commit the source with the built files (`torn-addons.user.js` and `split/`).
 4. Torn PDA picks up the new version when you tap Update.
+
+## Giving someone only some tools
+
+Send them the raw links of `split/torn-addons-core.user.js` and the tools they want, for example
+`https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gym.user.js`. In Torn PDA they add each
+as a userscript from that URL (it updates from there). They use their own API key. Don't install the all-in-one and the core
+together; a tool installed both ways runs once.
 
 ## Keys
 

@@ -5,7 +5,8 @@
 
 ## Layout
 - The hub (`torn-addons.user.js`) is **built** from `src/hub/*.js` by `node build.mjs` (plain join in name order). Edit `src/hub`, never the built file. The parts aren't standalone modules: they only parse once joined (the IIFE opens in `10-core.js` and closes in `99-start.js`).
-- Every change to the hub: bump `// @version` in `00-header.js` and `GM_VERSION` in `85-guide.js` (build fails if they differ), run `node build.mjs && node --check torn-addons.user.js`, commit source and built file together.
+- `node build.mjs` also writes `split/`: the same hub as separate scripts (`torn-addons-core.user.js` plus one per tool, for people who want only some tools). Tool files only use `HUB`, which is what lets them run on their own; keep it that way (shared data goes through `HUB.share`). Alan uses the all-in-one.
+- Every change to the hub: bump `// @version` in `00-header.js` and `GM_VERSION` in `85-guide.js` (build fails if they differ), run `node build.mjs && node --check torn-addons.user.js`, commit source and built files (`torn-addons.user.js` and `split/`) together.
 - War Radar (`torn-war-radar.user.js`) is still one hand-edited file: bump `// @version` and `document.documentElement.dataset.twr` together.
 - `log.mjs` / `war.mjs` run in GitHub Actions (`stock-log.yml`); they commit data files every 10 minutes, so pull/rebase before pushing.
 - New tools register with `HUB.add({ id, name, icon, desc, init, open, status })`; add their Guide entry in `85-guide.js`.
