@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.12.3
+// @version      1.12.4
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -52,13 +52,14 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.12.3"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.12.4"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    // Storage full: clear out old wars and factions (tidy), then try once more.
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { if (!LS.busy) { LS.busy = true; try { tidy(true); localStorage.setItem(k, JSON.stringify(v)); } catch (e2) { LS.full = Date.now(); } LS.busy = false; } } },
     del(k) { try { localStorage.removeItem(k); } catch (e) {} },
   };
   const isPda = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
@@ -1378,6 +1379,29 @@
   setInterval(() => { if (location.href !== lastHref) { lastHref = location.href; cycle(); } }, 1000);
 
   document.addEventListener("twr-mode", () => { syncLS(); paint(); cycle(); });
+
+  // Per-war and per-faction logs would otherwise pile up war after war until the browser's storage (about 5 MB, shared
+  // with Torn and the other scripts) is full and nothing saves. Once a day (or when storage is full): keep the newest 10
+  // wars, plus any from the last 60 days; drop factions not checked for 60 days (never yours or today's enemy); keep the
+  // newest 15 war reports. Finished wars stay in the GitHub log too.
+  function tidy(force) {
+    try {
+      if (!force && Date.now() - LS.get("twr_gc", 0) < 864e5) return;
+      // only stored values here: this can run while the script is still starting (from LS.set)
+      const kw = w => w && w.enemy ? w.enemy.id + ":" + (w.start || 0) : "", cw = LS.get("twr_war", null);
+      const keys = Object.keys(localStorage), nowS = Date.now() / 1000, keepW = new Set([kw(cw), kw(LS.get("twr_lastwar", null))]);
+      const wars = {}; keys.forEach(k => { const m = /^twr_(?:score|att)_(\d+:\d+)$/.exec(k); if (m) (wars[m[1]] = wars[m[1]] || []).push(k); });
+      Object.keys(wars).sort((x, y) => Number(y.split(":")[1]) - Number(x.split(":")[1])).forEach((w, i) => {
+        if (keepW.has(w) || i < (force ? 5 : 10) || (!force && nowS - Number(w.split(":")[1]) < 60 * 86400)) return;
+        wars[w].forEach(k => localStorage.removeItem(k)); });
+      const keepF = new Set([String((LS.get("twr_mine", null) || {}).fid || ""), String(Number((LS.get("twr_cfg", {}) || {}).fid) || (cw && cw.enemy && cw.enemy.id) || "")]);
+      keys.forEach(k => { const m = /^twr_last_(\d+)$/.exec(k); if (!m || keepF.has(m[1])) return;
+        if (Date.now() - (Number(localStorage.getItem(k)) || 0) > (force ? 14 : 60) * 864e5) ["act", "ser", "meds", "ffat", "last"].forEach(p => localStorage.removeItem(`twr_${p}_${m[1]}`)); });
+      keys.filter(k => /^twr_rwr_\d+$/.test(k)).sort((x, y) => Number(y.slice(8)) - Number(x.slice(8))).slice(force ? 8 : 15).forEach(k => localStorage.removeItem(k));
+      localStorage.setItem("twr_gc", String(Date.now()));
+    } catch (e) { /* storage not available or still full: nothing more to do */ }
+  }
+  setTimeout(() => tidy(false), 15e3);
 
   paint();
   cycle();

@@ -276,11 +276,11 @@
       <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
       ${showSettings ? `${guideCard()}<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div></div>
       ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">A banner when your nerve bar is full</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
-      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>
+      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>${LS.full ? `<p class="msg err">This browser's storage for Torn is full, so some settings and saved data aren't being kept.</p>` : ""}
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.75.3";
+  const GM_VERSION = "1.75.4";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

@@ -23,4 +23,5 @@
 - No price history; exports off.
 
 ## Testing
+- Build, check and push in one `&&` chain (or `set -e`), so a failed `node --check` never reaches main. Don't put `//` comments inside one-line statements: in the joined file they swallow the rest of the line.
 - At least `node --check` on the built file. UI changes were tested with Playwright against mock Torn pages and mocked API responses (route `api.torn.com`, serve a minimal page for `www.torn.com`, inject the built script).

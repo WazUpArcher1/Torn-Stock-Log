@@ -13,7 +13,7 @@
         const PDA_KEY = HUB.PDA_KEY;
         const LS = {
           get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { HUB.LS.full = Date.now(); } },
           del(k) { try { localStorage.removeItem(k); } catch (e) {} },
         };
         const pdaKey = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");

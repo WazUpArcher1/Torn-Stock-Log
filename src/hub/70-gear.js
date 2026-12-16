@@ -281,7 +281,7 @@
     // Each armor item's useful listings (cheapest first, each with more armor than every cheaper one), kept 10 minutes,
     // also across page loads. One call per item.
     const FP_KEY = "tah_armfp", FP_TTL = 10 * 60e3;
-    const fpGet = id => { const c = cache[id]; if (c && Date.now() - c.ts < FP_TTL) return c.L;
+    const fpGet = id => { const c = cache[id]; if (c && !c.err && Date.now() - c.ts < FP_TTL) return c.L; // a failed read isn't "no listings"
       const f = H.LS.get(FP_KEY, {})[id]; return f && Date.now() - f[0] < FP_TTL ? f[1].map(([p, a]) => ({ p, a })) : null; };
     const fpSet = (id, L) => { let top = 0; const fr = L.slice().sort((x, y) => x.p - y.p || y.a - x.a).filter(l => l.a > top + 1e-9 && (top = l.a));
       const all = H.LS.get(FP_KEY, {}), now = Date.now(); Object.keys(all).forEach(k => { if (now - all[k][0] > FP_TTL) delete all[k]; });

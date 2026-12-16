@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.75.3
+// @version      1.75.4
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -36,7 +36,7 @@
   const PDA_KEY = "###PDA-APIKEY###";
   const LS = {
     get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { LS.full = Date.now(); } }, // full: shown in Settings
     del(k) { try { localStorage.removeItem(k); } catch (e) {} },
   };
   const isPda = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
@@ -226,7 +226,7 @@
         const PDA_KEY = HUB.PDA_KEY;
         const LS = {
           get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { HUB.LS.full = Date.now(); } },
           del(k) { try { localStorage.removeItem(k); } catch (e) {} },
         };
         const getKey = HUB.getKey;
@@ -2070,7 +2070,7 @@
         const PDA_KEY = HUB.PDA_KEY;
         const LS = {
           get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+          set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { HUB.LS.full = Date.now(); } },
           del(k) { try { localStorage.removeItem(k); } catch (e) {} },
         };
         const pdaKey = () => PDA_KEY.length === 16 && !PDA_KEY.includes("#");
@@ -6108,7 +6108,7 @@
     // Each armor item's useful listings (cheapest first, each with more armor than every cheaper one), kept 10 minutes,
     // also across page loads. One call per item.
     const FP_KEY = "tah_armfp", FP_TTL = 10 * 60e3;
-    const fpGet = id => { const c = cache[id]; if (c && Date.now() - c.ts < FP_TTL) return c.L;
+    const fpGet = id => { const c = cache[id]; if (c && !c.err && Date.now() - c.ts < FP_TTL) return c.L; // a failed read isn't "no listings"
       const f = H.LS.get(FP_KEY, {})[id]; return f && Date.now() - f[0] < FP_TTL ? f[1].map(([p, a]) => ({ p, a })) : null; };
     const fpSet = (id, L) => { let top = 0; const fr = L.slice().sort((x, y) => x.p - y.p || y.a - x.a).filter(l => l.a > top + 1e-9 && (top = l.a));
       const all = H.LS.get(FP_KEY, {}), now = Date.now(); Object.keys(all).forEach(k => { if (now - all[k][0] > FP_TTL) delete all[k]; });
@@ -6791,11 +6791,11 @@
       <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
       ${showSettings ? `${guideCard()}<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div></div>
       ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">A banner when your nerve bar is full</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
-      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>
+      <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>${LS.full ? `<p class="msg err">This browser's storage for Torn is full, so some settings and saved data aren't being kept.</p>` : ""}
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.75.3";
+  const GM_VERSION = "1.75.4";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
