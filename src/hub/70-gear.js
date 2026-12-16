@@ -134,11 +134,35 @@
     // and the damage a hit there does (Torn wiki, from attack data: head, throat and heart are critical hits).
     const PARTS = [["head", /head/, 6, 3.5], ["throat", /throat|neck/, 9, 3.5], ["heart", /heart/, 7, 3.5], ["chest", /chest/, 12, 2], ["stomach", /stomach/, 8.5, 2],
       ["arms", /\barms?\b/, 8, 1], ["hands", /\bhands?\b/, 14.3, 0.7], ["groin", /groin/, 8, 2], ["legs", /\blegs?\b/, 14.5, 1], ["feet", /\bfoot|\bfeet/, 14.2, 0.7]];
-    const SLOTX = { helmet: 3.5, body: 2.4, pants: 1.4, gloves: 0.7, boots: 0.7 }; // typical damage per hit for an item without per-part coverage
     const NP = PARTS.length + SLOTS.length; // plus one stand-in part per slot, for items without per-part coverage
     const WP = PARTS.map(x => x[2]).concat(SLOTS.map(() => 100)); // share of hits
-    const DMG = PARTS.reduce((t, x) => t + x[2] * x[3], 0), AREA = PARTS.reduce((t, x) => t + x[2], 0);
-    const DW = PARTS.map(x => x[2] * x[3] * 100 / DMG).concat(SLOTS.map(([s]) => 100 * SLOTX[s] * AREA / DMG)); // share of damage
+    // Where hits land. Torn wiki: 12% of hits are critical (head, throat, heart) before the attacker's bonuses; the rest are
+    // spread by body area here, until the Hits tab has counted enough of your own fights.
+    const CRIT = 0.12, CRITP = ["head", "throat", "heart"];
+    const SLOTPARTS = { helmet: ["head"], body: ["throat", "heart", "chest", "stomach", "arms"], pants: ["groin", "legs"], gloves: ["hands"], boots: ["feet"] };
+    const HITS_KEY = "tah_hits";
+    const hitsState = () => { const x = H.LS.get(HITS_KEY, null); return x && x.v === 1 ? x : { v: 1, me: 0, newest: 0, oldest: 0, fights: 0, end: false, c: { in: {}, out: {} }, odd: 0 }; };
+    // Share of hits on each part (%): yours once 200 hits are counted (crit rate from hits on you, once 100), else the model.
+    function hitShare() {
+      const S = hitsState(), names = PARTS.map(x => x[0]), non = names.filter(n => !CRITP.includes(n)), all = {};
+      names.forEach(n => { all[n] = (S.c.in[n] || 0) + (S.c.out[n] || 0); });
+      const sum = (o, ns) => ns.reduce((t, n) => t + (o[n] || 0), 0), area = n => WP[names.indexOf(n)];
+      const nAll = sum(all, names), nIn = sum(S.c.in, names), use = nAll >= 200;
+      const rc = use && nIn >= 100 ? sum(S.c.in, CRITP) / nIn : CRIT;
+      const split = (ns, min) => { const t = use ? sum(all, ns) : 0, o = {}; ns.forEach(n => { o[n] = t >= min ? (all[n] || 0) / t : area(n) / ns.reduce((u, m) => u + area(m), 0); }); return o; };
+      const sc = split(CRITP, 30), sn = split(non, 200), P = {};
+      CRITP.forEach(n => { P[n] = 100 * rc * sc[n]; }); non.forEach(n => { P[n] = 100 * (1 - rc) * sn[n]; });
+      return { P, src: use ? "yours" : "model", n: nAll, nIn, rc };
+    }
+    // Share of damage on each part (%) = share of hits × damage per hit; stand-in parts spread a slot's coverage over its usual parts.
+    const DW = new Float64Array(NP); let SPREAD = null;
+    function setWeights() {
+      const h = SPREAD = hitShare(), D = PARTS.map(([n, , , m]) => h.P[n] * m), TD = D.reduce((t, x) => t + x, 0) || 1;
+      PARTS.forEach((x, p) => { DW[p] = D[p] * 100 / TD; });
+      SLOTS.forEach(([sl], i) => { const ix = SLOTPARTS[sl].map(n => PARTS.findIndex(x => x[0] === n));
+        DW[PARTS.length + i] = 100 * ix.reduce((t, p) => t + DW[p], 0) / ix.reduce((t, p) => t + WP[p], 0); });
+    }
+    setWeights();
     const parseMoney = v => { const m = String(v || "").replace(/[$,\s]/g, "").match(/^(\d*\.?\d+)([kmb]?)$/i); return m ? Number(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1) : 0; };
     // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est, pp: { part: % } }], from Torn's item list, kept a day.
     async function armorCat() {
@@ -303,7 +327,7 @@
     }
     async function findSet(budget) {
       if (SET && SET.busy) return;
-      SET = { budget, busy: true, done: 0, total: 0 }; st.setv = "best"; save(); H.rerender("armv");
+      SET = { budget, busy: true, done: 0, total: 0 }; st.setv = "best"; save(); H.rerender("armv"); setWeights();
       try { const opts = await gather(budget, SET); Object.assign(SET, bestSets(opts, budget)); if (SET.best) SET.next = nextUp(SET.best, SET.alls, budget); SET.ts = Date.now(); }
       catch (e) { SET.err = e.message || "Couldn't read the listings."; }
       SET.busy = false; H.rerender("armv");
@@ -326,7 +350,7 @@
     }
     async function findUp(budget) {
       if (UP && UP.busy) return;
-      UP = { budget, busy: true, done: 0, total: 0 }; H.rerender("armv");
+      UP = { budget, busy: true, done: 0, total: 0 }; H.rerender("armv"); setWeights();
       try {
         let w;
         try { w = await readWorn(); } catch (e) { throw new Error(`Couldn't read what you're wearing: ${e.message || e}`); }
@@ -392,12 +416,62 @@
         `<tr><td>${slotName(r.x.slot)}</td><td>${H.esc(r.x.it.name)}</td><td>${r.x.a.toFixed(2)}</td><td>${px2(r.x.cost)}</td><td>+${r.gain.toFixed(1)}%</td><td>+${H.money(r.need)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
 
+    // ---------- Hits: where hits land in your fights, from Torn's attack logs ----------
+    let HITS = null; // { busy, done, total, wait, err }
+    const PARTRE = /\bin (?:the |his |her |their |its )?(?:left |right )?(head|throat|heart|chest|stomach|groin|arm|hand|leg|foot)\b/i;
+    const PARTMAP = { arm: "arms", hand: "hands", leg: "legs", foot: "feet" };
+    async function countHits(max) {
+      if (HITS && HITS.busy) return;
+      HITS = { busy: true, done: 0, total: 0 }; H.rerender("armv");
+      const tick = setInterval(() => { if (HITS.wait) H.rerender("armv"); }, 1000);
+      try {
+        const S = hitsState();
+        if (!S.me) { const u = await H.api("user/?selections=basic"); S.me = Number(u.player_id) || 0; }
+        const list = async q => { const d = await H.api(`v2/user/attacks?limit=100&${q}`); const A = d && d.attacks; return (Array.isArray(A) ? A : Object.values(A || {})).filter(x => x && x.code && x.started); };
+        // fights newer than any counted first, then older ones
+        let todo = S.newest ? (await list(`sort=ASC&from=${S.newest + 1}`)).map(x => [x, 1]) : [];
+        if (todo.length < max && !S.end) { const old = await list(`sort=DESC${S.oldest ? `&to=${S.oldest - 1}` : ""}`); if (!old.length) S.end = true; todo = todo.concat(old.map(x => [x, 0])); }
+        todo = todo.slice(0, max); HITS.total = todo.length; H.LS.set(HITS_KEY, S); H.rerender("armv");
+        for (const [x, isNew] of todo) {
+          const w = H.apiWait("normal"); HITS.wait = w > 1500 ? Date.now() + w : 0; if (HITS.wait) H.rerender("armv");
+          let d = null;
+          try { d = await H.api(`v2/torn/attacklog?log=${encodeURIComponent(x.code)}&striptags=true`); } catch (e) { if (e.code === -1 || e.code === 2 || e.code === 16) throw e; }
+          HITS.wait = 0;
+          const log = d && d.attacklog && Array.isArray(d.attacklog.log) ? d.attacklog.log : [];
+          log.forEach(e => { if (!/^(hit|critical hit)$/i.test(String(e.action || ""))) return;
+            const m = PARTRE.exec(String(e.text || "")); if (!m) { S.odd++; S.oddEx = (S.oddEx || []).concat([String(e.text || "").slice(0, 140)]).slice(-2); return; }
+            const part = PARTMAP[m[1].toLowerCase()] || m[1].toLowerCase(), side = e.defender && Number(e.defender.id) === S.me ? "in" : "out";
+            S.c[side][part] = (S.c[side][part] || 0) + 1; });
+          const t = Number(x.started);
+          if (isNew || !S.newest) S.newest = Math.max(S.newest, t);
+          if (!isNew || !S.oldest) S.oldest = S.oldest ? Math.min(S.oldest, t) : t;
+          S.fights++; HITS.done++; H.LS.set(HITS_KEY, S); H.rerender("armv");
+        }
+      } catch (e) { HITS.err = e.message || "Couldn't read your fights."; }
+      clearInterval(tick); HITS.busy = false; HITS.wait = 0; setWeights(); H.rerender("armv");
+    }
+    function hitsHTML() {
+      const S = hitsState(), h = SPREAD || hitShare(), names = PARTS.map(x => x[0]);
+      const nIn = names.reduce((t, n) => t + (S.c.in[n] || 0), 0), nAll = names.reduce((t, n) => t + (S.c.in[n] || 0) + (S.c.out[n] || 0), 0);
+      const busy = HITS && HITS.busy;
+      const top = `<div class="card"><div class="acts"><button type="button" class="pri" data-a="counthits"${busy ? " disabled" : ""}>${busy ? `Reading fights ${HITS.done}/${HITS.total || "…"}${HITS.wait > Date.now() ? ` · waiting ${Math.ceil((HITS.wait - Date.now()) / 1000)}s for Torn's call limit` : ""}` : S.fights ? "Count 100 more fights" : "Count my last 100 fights"}</button></div>
+        ${HITS && HITS.err ? `<p class="msg err">${H.esc(HITS.err)}</p>` : ""}${S.end && !busy ? `<p class="msg">All your fights are counted; tap again later for new ones.</p>` : ""}</div>`;
+      if (!S.fights && !busy) return top + `<div class="card"><p class="msg">Counts where hits land in your attacks and defends, from Torn's attack logs. Best set and Upgrade use your counts once ${200} hits are in.</p></div>`;
+      const pc = (o, n, t) => t ? (100 * (o[n] || 0) / t).toFixed(1) + "%" : "—";
+      const allC = {}; names.forEach(n => { allC[n] = (S.c.in[n] || 0) + (S.c.out[n] || 0); });
+      const rows = PARTS.map(([n]) => `<tr><td>${n[0].toUpperCase() + n.slice(1)}${CRITP.includes(n) ? " ✦" : ""}</td><td>${pc(allC, n, nAll)}</td><td>${pc(S.c.in, n, nIn)}</td><td>${h.P[n].toFixed(1)}%</td></tr>`).join("");
+      const crit = t => t ? (100 * CRITP.reduce((u, n) => u + ((t === nIn ? S.c.in : allC)[n] || 0), 0) / t).toFixed(1) + "%" : "—";
+      return top + `<div class="hero"><div class="big">${nAll.toLocaleString()} hits</div><div class="sub">from ${S.fights.toLocaleString()} fights · ${nIn.toLocaleString()} on you<br>critical hits: ${crit(nAll)} of all, ${crit(nIn)} on you<br>Best set and Upgrade use ${h.src === "yours" ? "<b>your counts</b>" : `<b>12% critical hits</b>, the rest by body area (your counts from 200 hits)`}</div></div>
+        <div class="card"><b>Where hits land</b><div style="overflow-x:auto"><table><thead><tr><th>Part</th><th>All</th><th>On you</th><th>Used</th></tr></thead><tbody>${rows}</tbody></table></div><p class="msg">✦ critical hit (3.5× damage).</p>${S.odd ? `<p class="msg err">${S.odd} hit${S.odd === 1 ? "" : "s"} had no body part in Torn's text, e.g. “${H.esc((S.oddEx || [])[0] || "")}”</p>` : ""}</div>`;
+    }
+
     // ---------- Panel ----------
     function render() {
-      const v = st.view === "set" || st.view === "up" ? st.view : "list";
-      const view = `<div class="card">${H.seg("view", v, [["list", "Listings"], ["set", "Best set"], ["up", "Best upgrade"]])}</div>`;
+      const v = ["set", "up", "hits"].includes(st.view) ? st.view : "list";
+      const view = `<div class="card">${H.seg("view", v, [["list", "Listings"], ["set", "Best set"], ["up", "Upgrade"], ["hits", "Hits"]])}</div>`;
       if (v === "set") return view + setHTML();
       if (v === "up") return view + upHTML();
+      if (v === "hits") return view + hitsHTML();
       return view + listHTML();
     }
     function listHTML() {
@@ -422,6 +496,7 @@
       H.panel({ id: "armv", title: "Gear <b>Value</b>", render, guide: "armv", refresh: () => pid && check(pid, true),
         onAction(act, el) {
           if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); }
+          if (act === "counthits") countHits(100);
           if (act === "findup") { const inp = document.getElementById("armv-up"); const b = parseMoney(inp && inp.value) || Number(st.upbud) || 10e6; st.upbud = b; save(); findUp(b); }
           if (act === "findset") { const inp = document.getElementById("armv-bud"); const b = parseMoney(inp && inp.value) || Number(st.budget) || 10e6; st.budget = b; save(); findSet(b); }
         },
