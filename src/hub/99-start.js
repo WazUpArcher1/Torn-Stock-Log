@@ -4,4 +4,5 @@
     try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; console.error("[Torn Addons] " + m.name, e); }
   });
   updateHubBtn();
+  setTimeout(tokenNag, 3000);
 })();

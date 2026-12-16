@@ -35,6 +35,7 @@
   .tah-best{outline:2px solid #e2b04a!important;outline-offset:-2px;border-radius:6px}
   .tah-pt{display:block!important;margin-top:2px;font:700 11.5px/1.3 ${FONT}!important;color:#9fd3ff!important;text-align:center}
   .tah-pt.b{color:#e2b04a!important}
+  .tah-pt .dl{color:#5fd38d!important}
   .tah tr.hi td{color:var(--ac)!important;font-weight:700}
   .tah{--bg:#131516;--sf:#1d2023;--sf2:#262a2e;--ln:#32373c;--ink:#eceae6;--mu:#99a0a8;--ac:#e2b04a;--acd:#2e2716;--ok:#6cc28e;--warn:#e2b04a;--bad:#ff7b6b;--bl:#6db8ea;
     position:fixed;inset:0;z-index:999995;background:var(--bg);color:var(--ink);font:14px/1.45 ${FONT};display:flex;flex-direction:column;text-align:left;-webkit-text-size-adjust:100%;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.12.4
+// @version      1.13.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -52,7 +52,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.12.4"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.13.0"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -230,7 +230,7 @@
     const arr = Array.isArray(d.members) ? d.members : Object.entries(d.members || {}).map(([k, v]) => Object.assign({ id: +k }, v));
     const members = {}, prev = facs[fid], t = now();
     arr.forEach(m => { members[m.id] = { id: m.id, name: m.name, level: m.level, state: (m.status && m.status.state) || "", desc: (m.status && m.status.description) || "",
-      until: (m.status && Number(m.status.until)) || 0, rev: !!m.is_revivable, early: !!m.has_early_discharge, on: (m.last_action && m.last_action.status) || "", la: Number(m.last_action && m.last_action.timestamp) || 0 }; });
+      until: (m.status && Number(m.status.until)) || 0, det: String((m.status && m.status.details) || "").replace(/<[^>]*>/g, "").slice(0, 60), rev: !!m.is_revivable, early: !!m.has_early_discharge, on: (m.last_action && m.last_action.status) || "", la: Number(m.last_action && m.last_action.timestamp) || 0 }; });
     // Catch take-offs: someone who wasn't on this flight at the last check (30 s ago) took off in between.
     Object.values(members).forEach(m => {
       const pm = prev && prev.members[m.id], gap = prev ? t - prev.at : Infinity;
@@ -301,11 +301,12 @@
     const S = serFor(fid), tm = Math.round(t / 60), last = S[S.length - 1];
     if (last && tm - last[0] < 2) return;
     const n = arr.filter(m => { const la = Number(m.last_action && m.last_action.timestamp) || 0; return la && la <= t + 120 && t - la <= 360; }).length;
-    S.push([tm, n]);
+    const st0 = m => (m.status && m.status.state) || "";
+    S.push([tm, n, arr.filter(m => st0(m) === "Hospital").length, arr.filter(m => /^(Traveling|Abroad)$/.test(st0(m))).length]); // online, in hospital, away
     LS.set("twr_ser_" + fid, S.length % 50 ? S.filter(p => p[0] >= tm - SER_DAYS * 1440) : thinSer(S, tm));
   }
   function mergeSeries(fid, pts) {
-    const all = serFor(fid).concat(pts.filter(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])).map(p => [Math.round(p[0]), Number(p[1])])).sort((a, b) => a[0] - b[0]);
+    const all = serFor(fid).concat(pts.filter(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])).map(p => [Math.round(p[0]), Number(p[1])].concat(p.length > 3 ? [Number(p[2]) || 0, Number(p[3]) || 0] : []))).sort((a, b) => a[0] - b[0]);
     LS.set("twr_ser_" + fid, thinSer(all, Math.round(now() / 60)));
   }
   function logActivity(fid, arr, t) {
@@ -499,7 +500,9 @@
   }
   function warTab(e, me) {
     const act = st.wMetric === "active", tm = Math.round(now() / 60);
-    const S = [[me, me && (act ? hourSeries(actFor(me)) : serFor(me)), "#ffa726"], [e, act ? hourSeries(actFor(e)) : serFor(e), "#ef6f6c"]].filter(x => x[0]);
+    // #144 In hospital / Away: the 3rd and 4th numbers of each check (checks before 1.13.0 don't have them)
+    const col = st.wMetric === "hosp" ? 2 : st.wMetric === "away" ? 3 : 1, pick = P => col === 1 ? P : P.filter(p => p.length > col).map(p => [p[0], p[col]]);
+    const S = [[me, me && (act ? hourSeries(actFor(me)) : pick(serFor(me))), "#ffa726"], [e, act ? hourSeries(actFor(e)) : pick(serFor(e)), "#ef6f6c"]].filter(x => x[0]);
     const first = Math.min(...S.map(x => x[1].length ? x[1][0][0] : tm));
     const all = st.wRange === "all", from = all ? Math.min(first, tm - 60) : tm - 1440;
     const W = 336, L = 18, H = 96, top = 6;
@@ -525,12 +528,13 @@
     const avg = P => P.length ? P.reduce((x, p) => x + p[1], 0) / P.length : null;
     const raw = S.map(([fid, P]) => P.filter(p => p[0] >= from));
     const has = raw.some(P => P.length);
-    return `<div class="hs">${tabBtn("wm", "online", "Online now", act ? "active" : "online")}${tabBtn("wm", "active", "Active per hour", act ? "active" : "online")}</div>
+    const wm = ["active", "hosp", "away"].includes(st.wMetric) ? st.wMetric : "online";
+    return `<div class="hs">${tabBtn("wm", "online", "Online now", wm)}${tabBtn("wm", "active", "Active per hour", wm)}${tabBtn("wm", "hosp", "In hospital", wm)}${tabBtn("wm", "away", "Away", wm)}</div>
       <div class="hs">${tabBtn("wr", "24h", "24h", all ? "all" : "24h")}${tabBtn("wr", "all", "Everything logged", all ? "all" : "24h")}${act ? "" : `<span style="width:6px"></span>${tabBtn("wa", "avg", "30-min avg", st.wAvg === "raw" ? "raw" : "avg")}${tabBtn("wa", "raw", "Every check", st.wAvg === "raw" ? "raw" : "avg")}`}</div>
       <div class="lg">${S.map(([fid, , c]) => `<span><i style="background:${c}"></i>${esc(fname(fid))}</span>`).join("")}</div>
-      ${has ? `<div class="m">${act ? "Members active in each hour (from the hourly log)" : "Members online (any action in the last 6 minutes)"}${S.length > 1 ? ` · average ${all ? "over everything logged" : "last 24h"}: <b>${f1(avg(raw[0]))}</b> v <b>${f1(avg(raw[1]))}</b>` : ""}</div>
+      ${has ? `<div class="m">${act ? "Members active in each hour (from the hourly log)" : col === 2 ? "Members in hospital at each check" : col === 3 ? "Members traveling or abroad at each check" : "Members online (any action in the last 6 minutes)"}${S.length > 1 ? ` · average ${all ? "over everything logged" : "last 24h"}: <b>${f1(avg(raw[0]))}</b> v <b>${f1(avg(raw[1]))}</b>` : ""}</div>
       <svg viewBox="0 0 ${W} ${top + H + 15}" width="100%" style="max-width:${W}px;display:block;margin:4px 0">${svg}</svg>`
-        : need("No online counts yet: they're taken every 2 minutes during a war, here while Torn is open and around the clock by the always-on log.")}
+        : need(col > 1 ? "No counts yet: hospital and away counts are taken from this version on, every 2 minutes during a war." : "No online counts yet: they're taken every 2 minutes during a war, here while Torn is open and around the clock by the always-on log.")}
       ${remoteLine(actFor(e))}`;
   }
 
@@ -593,10 +597,20 @@
       ${memberRows(A, e, by, false)}`;
   }
 
+  // #115 Revive list: your members in hospital with revives turned on, soonest out first (from the last check of your
+  // faction). Each links to their profile, where you press Revive yourself.
+  function reviveCard(me) {
+    const f = facs[me]; if (!f) return "";
+    const t = now(), H0 = Object.values(f.members).filter(m => m.state === "Hospital" && m.until > t), R = H0.filter(m => m.rev).sort((a, b) => a.until - b.until);
+    const ago = Math.max(0, Math.round((t - f.at) / 60));
+    const rows = R.map(m => `<tr><td>${esc(m.name)} [${m.level}]</td><td>${short(m.until - t)}</td><td class="m">${esc(String(m.det || "").slice(0, 40))}</td><td><a href="https://www.torn.com/profiles.php?XID=${m.id}">Profile</a></td></tr>`).join("");
+    return `<div class="pc"><b>Revive list</b> <span class="m">· ${R.length} of ${H0.length} in hospital can be revived · checked ${ago < 1 ? "just now" : ago + " min ago"}</span>
+      ${R.length ? `<table class="st"><tr><th>Member</th><th>Out in</th><th>Why</th><th></th></tr>${rows}</table>` : `<div class="m">Nobody to revive right now.</div>`}</div>`;
+  }
   function oursTab(me) {
-    const A = actFor(me); if (!A.polls && !A.rpolls) return need("Your faction is checked every 2 minutes during a war (or while one is coming), here while Torn is open and around the clock by the always-on log. Its hours fill in from there.");
+    const A = actFor(me); if (!A.polls && !A.rpolls) return reviveCard(me) + need("Your faction is checked every 2 minutes during a war (or while one is coming), here while Torn is open and around the clock by the always-on log. Its hours fill in from there.");
     const by = st.ourSort === "level" ? "level" : "now";
-    return `<div class="m">${esc(fname(me))} · ${Object.keys(A.m).length} members · ${daysOf(A)} days logged · ${A.polls + (A.rpolls || 0)} checks</div>
+    return `${reviveCard(me)}<div class="m">${esc(fname(me))} · ${Object.keys(A.m).length} members · ${daysOf(A)} days logged · ${A.polls + (A.rpolls || 0)} checks</div>
       <div class="hs"><span class="m">Sort:</span>${tabBtn("osort", "now", "Active now", by)}${tabBtn("osort", "level", "Level", by)}</div>
       ${memberRows(A, me, by, true)}`;
   }
@@ -1337,7 +1351,7 @@
     if (b.dataset.twr === "osort") pick("ourSort", ["now", "level"], "now");
     if (b.dataset.twr === "wr") pick("wRange", ["24h", "all"], "24h");
     if (b.dataset.twr === "wa") pick("wAvg", ["avg", "raw"], "avg");
-    if (b.dataset.twr === "wm") pick("wMetric", ["online", "active"], "online");
+    if (b.dataset.twr === "wm") pick("wMetric", ["online", "active", "hosp", "away"], "online");
     if (b.dataset.twr === "nxx") { st.nxClosed = nxKey(); save(); nextOut(); }
     if (b.dataset.twr === "nx") { st.nxClosed = ""; save(); nextOut(); bar(); cycle(); }
     if (b.dataset.twr === "hsort") { st.hrsSort = ["stats", "level", "off"].includes(b.dataset.v) ? b.dataset.v : "stats"; save(); bar(); }

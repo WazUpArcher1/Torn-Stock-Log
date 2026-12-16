@@ -8,7 +8,8 @@
 // Writes war.json (public, like the stock log), after every check:
 //   act / us   the enemy's / your faction's log in War Radar's shape: per member and UTC day, [hours active, hours seen]
 //              as 24-bit masks, kept 14 days
-//   ser / serUs  members online at each check (any action in the last 6 minutes): [minute, count]; every check for the
+//   ser / serUs  members online at each check (any action in the last 6 minutes), in hospital and away (traveling or
+//                abroad): [minute, online, hospital, away]; every check for the
 //              last 2 days, one per 10 minutes before that, 14 days
 //   score      ranked war score at each check: { key: "enemy:start", p: [[minute, ours, theirs, target]] }
 //   meds       the enemy's early hospital exits (meds or revives): { fid, m: { id: [minute, ...] } }, 14 days
@@ -72,7 +73,8 @@ function logFaction(L, S, arr, t) {
   L.polls++; L.first = L.first || t; L.last = t;
   // Online counts: every check for 2 days, then one per 10 minutes, 14 days.
   const tm = Math.round(t / 60);
-  S.p.push([tm, online]);
+  const st0 = m => (m.status && m.status.state) || "";
+  S.p.push([tm, online, arr.filter(m => st0(m) === "Hospital").length, arr.filter(m => /^(Traveling|Abroad)$/.test(st0(m))).length]); // online, in hospital, away
   const out = [];
   S.p.forEach(p => { if (p[0] < tm - DAYS * 1440) return; const l = out[out.length - 1]; if (l && p[0] < tm - 2 * 1440 && p[0] - l[0] < 10) return; out.push(p); });
   S.p = out;

@@ -11,7 +11,7 @@
         ["What the tools never do", gP("No tool clicks, buys, attacks, travels, leases or lists anything for you. The shop and bazaar helpers only type a number into Torn's box; you press Torn's button.")],
         ["Reading the numbers", gT([["$900k", "$900,000. Money is rounded to keep it short; amounts under $10k are exact"], ["$1.1m", "$1,100,000"], ["Times", "Your phone's time, unless a tool says TCT (Torn time)"], ["—", "Not known, or doesn't apply"]])],
         ["API calls", gP("All tools share one queue and stay under 75 calls a minute. Torn allows 100 a minute per player, shared with Torn PDA. Settings → API use shows the last minute.")],
-        ["Settings", gT([["Tools", "Switch a tool off. It stops completely after the page reloads"], ["Pop-ups", "⚡ Nerve full reminder: a banner when your nerve bar is full, checked at most every 5 minutes. Never in hospital, jail, flying or abroad"], ["ⓘ", "In a tool's header: opens that tool's part of this guide"]])],
+        ["Settings", gT([["Tools", "Switch a tool off. It stops completely after the page reloads"], ["Pop-ups", "⚡ Nerve full reminder: a banner when your nerve bar is full, checked at most every 5 minutes. Never in hospital, jail, flying or abroad"], ["Reminders", "🔑 GitHub token expires: the date your token for the stock and war logs runs out (GitHub → Settings → Developer settings → Personal access tokens). From a week before, one banner until you close it; set the new date after renewing"], ["ⓘ", "In a tool's header: opens that tool's part of this guide"]])],
       ] },
     { id: "merits", icon: "🏅", name: "Merit tracker",
       intro: "Finds the honors and medals you can still earn for merits, plans your nerve around them, tracks crime skills and suggests what to spend merits on. It also shows up on Torn's Awards page.",
@@ -193,7 +193,9 @@
           ["Cheapest at each level", "Each row is the cheapest listing with more points than the row above. Listings that cost more for less are left out"],
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
+          ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Needs 9+ comparable listings"],
         ])],
+        ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (weapons) and an optional top price, then Find. It reads that bonus's listings for every item of the type (Torn's API filters weapons by bonus; armor worth $5m+ is read whole and any bonus counts), one call per item, kept 10 minutes, and ranks them by price ÷ bonus %. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
         ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data). About 12% of hits are critical (more if the attacker has crit merits, education or an Expose weapon); the rest are spread by body area, or by your own counts from the Hits tab. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
         ["Upgrade", gP("Reads the armor you're wearing from Torn and finds the one purchase within your limit that blocks the most extra damage, scored like Best set (damage by body part, the better armor where pieces overlap). Blocks = how much more of all damage you'd block, in % (an armor of 40 stops 40% of a hit it covers). Each step up is the cheapest purchase that beats every cheaper one; the orange row is the most extra blocking per $. Reading your gear is one call (v2/user/equipment), plus the same listing calls as Best set, skipping items that couldn't beat what you wear.")],
         ["Hits", gP("Counts where hits land in your fights, from Torn's attack logs: your attacks and defends, and anyone else's hits in them. One call per fight, 100 fights per tap (newest first, then older ones), counts kept on this device; needs a Limited key. Attacking / Defending = hits on you in fights you started / were attacked in; Land = how many of their swings hit you. Best set and Upgrade use your counts once 200 hits are in: your crit rate from hits on you while defending (once 100; the players you pick to attack are usually weaker), and where hits land from all of them. Used = the share of hits each part gets in those tools now.")],
@@ -210,12 +212,12 @@
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")
           + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")],
-        ["War plan", gT([["War", "Online now: members online (any action in the last 6 minutes) at each check, as a 30-minute average or every check. Active per hour: members active in each past hour, from the hourly log, which goes back to the first day logged. Both factions, over the last 24 hours or everything logged"],
+        ["War plan", gT([["War", "Online now: members online (any action in the last 6 minutes) at each check, as a 30-minute average or every check. Active per hour: members active in each past hour, from the hourly log, which goes back to the first day logged. In hospital / Away: how many members were in hospital, or traveling or abroad, at each check (from 1.13.0 on), to see their waves. Both factions, over the last 24 hours or everything logged"],
             ["Score", "Ranked wars: the score, your lead and the lead needed to win now. The needed lead starts at the war's target and, after 24 hours, drops 1% of that target every hour. Each side's score per hour over the last 3 hours, and at that pace who wins and about when. Chart: your lead (orange) against the lead needed either way (dashed); dotted = this pace ahead"],
             ["Plan", "Each faction's most and least active hours; best push time (the 3 hours with the most of us v the fewest of them); best turtle time (the 3 hours when we're most outnumbered: a time to sit in hospital so hits on you give them little); the next 12 hours, hour by hour"],
             ["Hit list", "Enemies in Torn and attackable now. Coming online: the ones most likely to come online in the next 2 hours first (% = share of logged days they were active then; ~17:00 = the next hour they're usually on), so a hit now has them come online in hospital. Fair fight: highest FF first (more respect per hit). Online ones last, greyed"],
             ["Enemy", "Their hours by member; sort by Stats, Level or Offline now"],
-            ["Ours", "The same for your own faction; sort by Active now or Level"],
+            ["Ours", "The same for your own faction; sort by Active now or Level. On top, the Revive list: your members in hospital who have revives turned on, soonest out first, with why and a link to their profile (you press Revive there). From the last check of your faction (every 2 minutes in a war)"],
             ["Coverage", "Both sides hour by hour, your thinnest hours, and who of yours is usually on then and in the push window"],
             ["Summary", "This war, or a finished one with data: saved in your repo, or one this phone logged (online hours, attacks or score). Older wars with no data aren't listed. Result, score and length. Yours: On h (hours active during the war), Hits, Chain (hits that counted toward a chain), +Resp (respect from your attacks), −Resp (respect lost when you were hit) and Net. Theirs: On h, and 💊 early exits. Score = each member's war score from Torn's war report, added once the war ends"],
             ["⚙ Settings", "The radar's settings, also opened by ⚙ in the bar"]])
@@ -276,11 +278,22 @@
       <button type="button" class="setbtn" data-a="settings" aria-expanded="${showSettings}">${showSettings ? "Hide settings" : "Settings"}</button>
       ${showSettings ? `${guideCard()}<div class="card"><b>Tools</b><div class="fg">${mods.map(m => `<label for="tah-m-${m.id}">${m.icon} ${esc(m.name)}<span class="h">${esc(m.desc)}</span></label><input id="tah-m-${m.id}" type="checkbox" data-f="mod" data-id="${m.id}"${enabled(m) ? " checked" : ""}>`).join("")}</div></div>
       ${mods.some(m => m.id === "merits" && enabled(m)) ? `<div class="card"><b>Pop-ups</b><div class="fg"><label for="tah-nb">⚡ Nerve full reminder<span class="h">A banner when your nerve bar is full</span></label><input id="tah-nb" type="checkbox" data-f="nervebanner"${(LS.get("tmt_filters", {}) || {}).nerveBanner !== false ? " checked" : ""}></div></div>` : ""}
+      <div class="card"><b>Reminders</b><div class="fg"><label for="tah-tok">🔑 GitHub token expires<span class="h">The token cron-job.org uses for the stock and war logs. One banner a week before.</span></label><input id="tah-tok" type="date" data-f="tokexp" value="${esc(LS.get("tah_tokexp", ""))}"></div></div>
       <div class="card"><b>API use</b><p class="msg">${HUB.usage()} calls in the last minute (these tools stay under 75 of Torn's 100).</p>${LS.full ? `<p class="msg err">This browser's storage for Torn is full, so some settings and saved data aren't being kept.</p>` : ""}
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.75.4";
+  // #106 The GitHub token on cron-job.org runs the stock and war logs; when it expires they stop. From a week before:
+  // one banner, closed for good once closed (for that date).
+  function tokenNag() {
+    const d = String(LS.get("tah_tokexp", "") || ""), m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(d);
+    if (!m || LS.get("tah_tokexp_shut", "") === d) return banner("tokexp", null);
+    const days = Math.ceil((Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.now()) / 864e5);
+    if (days > 7) return banner("tokexp", null);
+    banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
+      { onDismiss: () => LS.set("tah_tokexp_shut", d) });
+  }
+  const GM_VERSION = "1.76.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
@@ -295,7 +308,8 @@
         }
       },
       onChange(f, el) { if (f === "nervebanner") { const fl = LS.get("tmt_filters", {}) || {}; fl.nerveBanner = el.checked; LS.set("tmt_filters", fl); window.dispatchEvent(new CustomEvent("tah-nerve-banner", { detail: el.checked })); }
-        else if (f === "mod") { modOn[el.dataset.id] = el.checked; LS.set("tah_mods", modOn); rerender("menu"); } },
+        else if (f === "mod") { modOn[el.dataset.id] = el.checked; LS.set("tah_mods", modOn); rerender("menu"); }
+        else if (f === "tokexp") { LS.set("tah_tokexp", el.value); tokenNag(); } },
     });
   }
   // Open a tool from the menu (or the daily plan); its Back button returns to the menu.
