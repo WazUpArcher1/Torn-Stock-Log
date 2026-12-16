@@ -143,7 +143,7 @@
     // Armor items with their slot and coverage: [{ id, name, mv, slot, cov, est, pp: { part: % } }], from Torn's item list, kept a day.
     async function armorCat() {
       const c0 = H.LS.get("tah_armcat", null);
-      if (c0 && c0.v === 2 && Date.now() - c0.ts < 864e5 && c0.list && c0.list.length) return c0.list;
+      if (c0 && c0.v === 3 && Date.now() - c0.ts < 864e5 && c0.list && c0.list.length) return c0.list;
       const d = await H.api("v2/torn/items", "low");
       const all = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
       const list = [];
@@ -159,9 +159,10 @@
           : /pants|leggings|trousers|shorts/i.test(name) ? "pants" : "body";
         const pp = {};
         ent.forEach(([n, v]) => { const P = PARTS.find(x => x[1].test(n)); if (P && v > 0 && !/full|overall|^armor/.test(n)) pp[P[0]] = Math.max(pp[P[0]] || 0, Math.min(100, v)); });
-        list.push({ id: Number(i.id), name, mv: Number((i.value && i.value.market_price) || i.market_value || 0), slot, cov: full || COV0[slot], est: !full, pp });
+        list.push({ id: Number(i.id), name, mv: Number((i.value && i.value.market_price) || i.market_value || 0), slot, cov: full || COV0[slot], est: !full, pp,
+          base: Number((det.base_stats || {}).armor) || 0 });
       });
-      H.LS.set("tah_armcat", { v: 2, ts: Date.now(), list });
+      H.LS.set("tah_armcat", { v: 3, ts: Date.now(), list });
       return list;
     }
     // An item's coverage of each part (0-1), scaled so the piece alone matches Torn's coverage number.
@@ -251,30 +252,42 @@
       return { best, cheap: cheap && cheap.cost < best.cost * 0.9 ? set(cheap) : null };
     }
     let SET = null; // { budget, busy, done, total, err, ts, best, cheap: { cost, val, cov, picks: [...] }, n }
-    const firstPage = {}; // id: { ts, L: [{ p, a }] }
-    // Each armor item's useful listings within the budget (cheapest first, each with more armor than every cheaper one), by slot.
-    // S gets done/total for the progress button.
-    async function gather(budget, S) {
-      const cat = (await armorCat()).filter(x => x.mv > 0 && x.mv <= budget * 1.5).sort((x, y) => x.mv - y.mv).slice(0, 90);
-      S.total = cat.length; H.rerender("armv");
+    // Each armor item's useful listings (cheapest first, each with more armor than every cheaper one), kept 10 minutes,
+    // also across page loads. One call per item.
+    const FP_KEY = "tah_armfp", FP_TTL = 10 * 60e3;
+    const fpGet = id => { const c = cache[id]; if (c && Date.now() - c.ts < FP_TTL) return c.L;
+      const f = H.LS.get(FP_KEY, {})[id]; return f && Date.now() - f[0] < FP_TTL ? f[1].map(([p, a]) => ({ p, a })) : null; };
+    const fpSet = (id, L) => { let top = 0; const fr = L.slice().sort((x, y) => x.p - y.p || y.a - x.a).filter(l => l.a > top + 1e-9 && (top = l.a));
+      const all = H.LS.get(FP_KEY, {}), now = Date.now(); Object.keys(all).forEach(k => { if (now - all[k][0] > FP_TTL) delete all[k]; });
+      all[id] = [now, fr.map(l => [l.p, l.a])]; H.LS.set(FP_KEY, all); return fr; };
+    // keep(it) can skip items that can't help. S gets done/total/wait for the progress button. An item whose call fails is
+    // tried again at the end (after Torn's call limit has had time to clear); any still unread are named in S.failed.
+    async function gather(budget, S, keep) {
+      const tick = setInterval(() => { if (S.wait) H.rerender("armv"); }, 1000), later = [];
+      try {
+      const w0 = H.apiWait("low"); S.wait = w0 > 1500 ? Date.now() + w0 : 0; // Torn's item list (kept a day) may have to wait too
+      const cat = (await armorCat()).filter(x => x.mv > 0 && x.mv <= budget * 1.5 && (!keep || keep(x))).sort((x, y) => x.mv - y.mv).slice(0, 90);
+      S.wait = 0; S.total = cat.length; S.failed = []; S.retry = 0; H.rerender("armv");
       const opts = { helmet: [], body: [], pants: [], gloves: [], boots: [] };
-      for (const it of cat) {
-        let L = cache[it.id] && Date.now() - cache[it.id].ts < 10 * 60e3 ? cache[it.id].L : firstPage[it.id] && Date.now() - firstPage[it.id].ts < 10 * 60e3 ? firstPage[it.id].L : null;
-        if (!L) {
-          try {
-            const d = await H.api(`v2/market/${it.id}/itemmarket`, "low"), m = d && d.itemmarket;
-            L = ((m && Array.isArray(m.listings)) ? m.listings : []).map(x => ({ p: Number(x.price) || 0, a: Number(((x.item_details || {}).stats || {}).armor) || 0 })).filter(l => l.p > 0 && l.a > 0);
-            firstPage[it.id] = { ts: Date.now(), L };
-          } catch (e) { L = []; }
-        }
-        const cv = coverOf(it);
-        let top = 0;
-        L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, a: l.a, it, slot: it.slot, cv }); } });
-        S.done++; H.rerender("armv");
-      }
+      const read = async it => {
+        const w = H.apiWait("normal"); S.wait = w > 1500 ? Date.now() + w : 0; if (S.wait) H.rerender("armv");
+        try {
+          const d = await H.api(`v2/market/${it.id}/itemmarket`, "normal"), m = d && d.itemmarket;
+          return fpSet(it.id, ((m && Array.isArray(m.listings)) ? m.listings : []).map(x => ({ p: Number(x.price) || 0, a: Number(((x.item_details || {}).stats || {}).armor) || 0 })).filter(l => l.p > 0 && l.a > 0));
+        } catch (e) { return null; } finally { S.wait = 0; }
+      };
+      const add = (it, L) => { const cv = coverOf(it); let top = 0;
+        L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, a: l.a, it, slot: it.slot, cv }); } }); };
+        for (const it of cat) { const L = fpGet(it.id) || await read(it); if (L) add(it, L); else later.push(it); S.done++; H.rerender("armv"); }
+        S.retry = later.length;
+        for (const it of later) { const L = await read(it); if (L) add(it, L); else S.failed.push(it.name); S.retry--; H.rerender("armv"); }
       S.n = Object.values(opts).reduce((t, x) => t + x.length, 0);
       return opts;
+      } finally { clearInterval(tick); S.wait = 0; S.retry = 0; }
     }
+    const warn = S => S.failed && S.failed.length ? `<div class="card">${failTxt(S)}</div>` : "";
+    const progress = S => `Reading listings ${S.done}/${S.total || "…"}${S.retry ? ` · retrying ${S.retry}` : ""}${S.wait > Date.now() ? ` · waiting ${Math.ceil((S.wait - Date.now()) / 1000)}s for Torn's call limit` : ""}`;
+    const failTxt = S => S.failed && S.failed.length ? `<p class="msg err">Couldn't read ${H.esc(S.failed.slice(0, 8).join(", "))}${S.failed.length > 8 ? ` and ${S.failed.length - 8} more` : ""}, so ${S.failed.length === 1 ? "it isn't" : "they aren't"} in this answer. Try again in a minute.</p>` : "";
     async function findSet(budget) {
       if (SET && SET.busy) return;
       SET = { budget, busy: true, done: 0, total: 0 }; st.setv = "best"; save(); H.rerender("armv");
@@ -304,7 +317,10 @@
       try {
         let w;
         try { w = await readWorn(); } catch (e) { throw new Error(`Couldn't read what you're wearing: ${e.message || e}`); }
-        const opts = await gather(budget, UP), cur = score(w.worn).v, all = [];
+        const cur = score(w.worn).v, all = [];
+        // skip items that couldn't beat what you wear even with their best armor (Torn's base armor + 8, to be safe)
+        const opts = await gather(budget, UP, it => { if (!it.base) return true; const rest = w.worn.filter(x => x.slot !== it.slot);
+          return score(rest.concat([{ a: it.base + 8, cv: coverOf(it) }])).v > cur + 1e-6; });
         SLOTS.forEach(([sl]) => { const rest = w.worn.filter(x => x.slot !== sl);
           opts[sl].forEach(o => { const now = score(rest.concat([o])).v; if (now > cur + 1e-6) all.push({ x: o, gain: now - cur, now }); }); });
         // each step: the cheapest purchase that blocks more than every cheaper one
@@ -318,7 +334,7 @@
     function upHTML() {
       const b = Number(st.upbud) || 10e6;
       const top = `<div class="card"><div class="fg"><label for="armv-up">Spend up to</label><input id="armv-up" type="text" inputmode="decimal" data-f="upbud" value="${H.money(b)}"></div>
-        <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findup"${UP && UP.busy ? " disabled" : ""}>${UP && UP.busy ? `Reading listings ${UP.done}/${UP.total || "…"}` : "Find the best upgrade"}</button></div></div>`;
+        <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findup"${UP && UP.busy ? " disabled" : ""}>${UP && UP.busy ? progress(UP) : "Find the best upgrade"}</button></div></div>`;
       if (!UP) return top + `<div class="card"><p class="msg">Reads the armor you're wearing and finds the one purchase that blocks the most extra damage, from the Item Market's listings now.</p></div>`;
       if (UP.busy) return top;
       if (UP.err) return top + `<div class="card"><p class="msg err">${H.esc(UP.err)}</p></div>`;
@@ -328,20 +344,20 @@
         ${UP.skipped.length ? `<p class="msg">No armor number from Torn for: ${H.esc(UP.skipped.join(", "))}.</p>` : ""}</div>`;
       const ago = Math.max(0, Math.round((Date.now() - UP.ts) / 60e3)), info = `${H.money(UP.budget)} · ${UP.total} armor item${UP.total === 1 ? "" : "s"}, ${UP.n} listing${UP.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}`;
       const T = UP.top;
-      if (!T) return top + `<div class="card"><p class="msg">Nothing within ${H.money(UP.budget)} blocks more than what you wear. ${info}</p></div>` + wearing;
+      if (!T) return top + warn(UP) + `<div class="card"><p class="msg">Nothing within ${H.money(UP.budget)} blocks more than what you wear. ${info}</p></div>` + wearing;
       const V = UP.value, slotName = sl => (SLOTS.find(x => x[0] === sl) || [, sl])[1];
       const hero = `<div class="hero"><div class="big">+${T.gain.toFixed(1)}%</div><div class="sub"><b>${H.esc(T.x.it.name)}</b> ${T.x.a.toFixed(2)} for <b>${px2(T.x.cost)}</b>: blocks <b>${T.now.toFixed(1)}%</b> of damage, up from ${UP.cur.toFixed(1)}%${V && V !== T ? `<br>Best value: <b>${H.esc(V.x.it.name)}</b> ${V.x.a.toFixed(2)} for <b>${px2(V.x.cost)}</b>, +${V.gain.toFixed(1)}%` : ""}<br>${info}</div></div>`;
       const rows = UP.steps.slice().reverse().map(r => `<tr${r === V ? ' class="hi"' : ""}><td>${slotName(r.x.slot)}</td><td>${H.esc(r.x.it.name)}</td><td>${r.x.a.toFixed(2)}</td><td>${px2(r.x.cost)}</td><td>${r.x.it.est ? "~" : ""}+${r.gain.toFixed(1)}%</td><td><a class="go" href="${mktUrl(r.x.it)}">Go</a></td></tr>`).join("");
-      return top + hero + `<div class="card"><b>Each step up</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Blocks</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${UP.steps.some(r => r.x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>` + wearing;
+      return top + warn(UP) + hero + `<div class="card"><b>Each step up</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Blocks</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>${UP.steps.some(r => r.x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>` + wearing;
     }
     function setHTML() {
       const b = Number(st.budget) || 10e6;
       const top = `<div class="card"><div class="fg"><label for="armv-bud">Budget for the whole set</label><input id="armv-bud" type="text" inputmode="decimal" data-f="budget" value="${H.money(b)}"></div>
-        <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findset"${SET && SET.busy ? " disabled" : ""}>${SET && SET.busy ? `Reading listings ${SET.done}/${SET.total || "…"}` : "Find the best set"}</button></div></div>`;
+        <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findset"${SET && SET.busy ? " disabled" : ""}>${SET && SET.busy ? progress(SET) : "Find the best set"}</button></div></div>`;
       if (!SET) return top + `<div class="card"><p class="msg">Picks the helmet, body, pants, gloves and boots that protect you most for your budget, from the Item Market's listings now.</p></div>`;
       if (SET.busy) return top;
       if (SET.err) return top + `<div class="card"><p class="msg err">${H.esc(SET.err)}</p></div>`;
-      if (!SET.best || !SET.best.picks.length) return top + `<div class="card"><p class="msg">No armor listed within ${H.money(SET.budget)}.</p></div>`;
+      if (!SET.best || !SET.best.picks.length) return top + warn(SET) + `<div class="card"><p class="msg">No armor listed within ${H.money(SET.budget)}.</p></div>`;
       const C = SET.cheap, cheapOn = C && st.setv === "cheap", B = cheapOn ? C : SET.best, pct = C ? Math.floor(C.val * 100 / SET.best.val) : 0;
       const pick = C ? `<div class="card">${H.seg("setv", cheapOn ? "cheap" : "best", [["best", `Best · ${H.money(SET.best.cost)}`], ["cheap", `${pct}% · ${H.money(C.cost)}`]])}</div>` : "";
       const avg = B.cov ? B.val * 100 / B.cov : 0;
@@ -351,7 +367,7 @@
         return x ? `<tr><td>${lab}</td><td>${H.esc(x.it.name)}</td><td>${x.a.toFixed(2)}</td><td>${px2(x.cost)}</td><td>${x.it.est ? "~" : ""}${score([x]).cov.toFixed(1)}%</td><td><a class="go" href="${url(x.it)}">Go</a></td></tr>`
           : `<tr><td>${lab}</td><td class="msg" colspan="5">nothing (spend it elsewhere)</td></tr>`; }).join("");
       const ago = Math.max(0, Math.round((Date.now() - SET.ts) / 60e3));
-      return top + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">blocks <b>${B.val.toFixed(1)}%</b> of damage: covers ${Math.min(100, Math.round(B.cov))}%, average armor ${avg.toFixed(1)}${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
+      return top + warn(SET) + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">blocks <b>${B.val.toFixed(1)}%</b> of damage: covers ${Math.min(100, Math.round(B.cov))}%, average armor ${avg.toFixed(1)}${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
         <div class="card"><b>${cheapOn ? "Cheaper set" : "Best set"}</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Damage</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
         ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>`;
     }

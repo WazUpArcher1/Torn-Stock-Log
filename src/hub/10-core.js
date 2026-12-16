@@ -30,6 +30,12 @@
       await sleep(Math.max(300, 60000 - (now - ts[0]) + 50));
     }
   }
+  // How long a call of this priority would wait for the queue now (ms), so tools can say they're waiting.
+  function apiWait(prio) {
+    const now = Date.now(); if (pausedUntil > now) return pausedUntil - now;
+    const ts = recent(), cap = BUDGET[prio] || BUDGET.normal;
+    return ts.length < cap ? 0 : Math.max(0, 60000 - (now - ts[ts.length - cap]) + 50);
+  }
   async function fetchTorn(url, prio) {
     await slot(prio || "normal");
     let d;
@@ -170,7 +176,7 @@
   const mods = [];
   const modOn = LS.get("tah_mods", {});
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
-  const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, crossGet, esc, fmt, money, dur, clock, attackUrl,
+  const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, apiWait, crossGet, esc, fmt, money, dur, clock, attackUrl,
     itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
   HUB.add = m => mods.push(m);
   HUB.mods = mods;
