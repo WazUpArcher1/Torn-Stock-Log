@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.72.0
+// @version      1.73.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6089,7 +6089,7 @@
       try {
       const w0 = H.apiWait("low"); S.wait = w0 > 1500 ? Date.now() + w0 : 0; // Torn's item list (kept a day) may have to wait too
       const cat = (await armorCat()).filter(x => x.mv > 0 && x.mv <= budget * 1.5 && (!keep || keep(x))).sort((x, y) => x.mv - y.mv).slice(0, 90);
-      S.wait = 0; S.total = cat.length; S.failed = []; S.retry = 0; H.rerender("armv");
+      S.wait = 0; S.total = cat.length; S.failed = []; S.retry = 0; S.alls = { helmet: [], body: [], pants: [], gloves: [], boots: [] }; H.rerender("armv");
       const opts = { helmet: [], body: [], pants: [], gloves: [], boots: [] };
       const read = async it => {
         const w = H.apiWait("normal"); S.wait = w > 1500 ? Date.now() + w : 0; if (S.wait) H.rerender("armv");
@@ -6098,8 +6098,10 @@
           return fpSet(it.id, ((m && Array.isArray(m.listings)) ? m.listings : []).map(x => ({ p: Number(x.price) || 0, a: Number(((x.item_details || {}).stats || {}).armor) || 0 })).filter(l => l.p > 0 && l.a > 0));
         } catch (e) { return null; } finally { S.wait = 0; }
       };
+      // within the budget → opts; every useful listing, also dearer ones (up to 3× the budget) → S.alls, for "More money buys"
       const add = (it, L) => { const cv = coverOf(it); let top = 0;
-        L.filter(l => l.p <= budget).sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9) { top = l.a; opts[it.slot].push({ cost: l.p, a: l.a, it, slot: it.slot, cv }); } }); };
+        L.slice().sort((x, y) => x.p - y.p || y.a - x.a).forEach(l => { if (l.a > top + 1e-9 && l.p <= budget * 3) { top = l.a; const o = { cost: l.p, a: l.a, it, slot: it.slot, cv };
+          S.alls[it.slot].push(o); if (l.p <= budget) opts[it.slot].push(o); } }); };
         for (const it of cat) { const L = fpGet(it.id) || await read(it); if (L) add(it, L); else later.push(it); S.done++; H.rerender("armv"); }
         S.retry = later.length;
         for (const it of later) { const L = await read(it); if (L) add(it, L); else S.failed.push(it.name); S.retry--; H.rerender("armv"); }
@@ -6110,10 +6112,21 @@
     const warn = S => S.failed && S.failed.length ? `<div class="card">${failTxt(S)}</div>` : "";
     const progress = S => `Reading listings ${S.done}/${S.total || "…"}${S.retry ? ` · retrying ${S.retry}` : ""}${S.wait > Date.now() ? ` · waiting ${Math.ceil((S.wait - Date.now()) / 1000)}s for Torn's call limit` : ""}`;
     const failTxt = S => S.failed && S.failed.length ? `<p class="msg err">Couldn't read ${H.esc(S.failed.slice(0, 8).join(", "))}${S.failed.length > 8 ? ` and ${S.failed.length - 8} more` : ""}, so ${S.failed.length === 1 ? "it isn't" : "they aren't"} in this answer. Try again in a minute.</p>` : "";
+    // For each slot, the cheapest listing read that would block more than the set's piece there, and how much more money
+    // it needs (none can fit the budget, or the set would have it).
+    function nextUp(B, alls, budget) {
+      const out = [];
+      SLOTS.forEach(([sl]) => { const cur = B.picks.find(x => x.slot === sl), rest = B.picks.filter(x => x !== cur), base = B.cost - (cur ? cur.cost : 0);
+        let pick = null;
+        (alls[sl] || []).forEach(o => { const v = score(rest.concat([o])).v;
+          if (v > B.val + 0.05 && (!pick || o.cost < pick.x.cost)) pick = { x: o, gain: v - B.val, need: base + o.cost - budget }; });
+        if (pick) out.push(pick); });
+      return out.sort((p, q) => p.need - q.need);
+    }
     async function findSet(budget) {
       if (SET && SET.busy) return;
       SET = { budget, busy: true, done: 0, total: 0 }; st.setv = "best"; save(); H.rerender("armv");
-      try { const opts = await gather(budget, SET); Object.assign(SET, bestSets(opts, budget)); SET.ts = Date.now(); }
+      try { const opts = await gather(budget, SET); Object.assign(SET, bestSets(opts, budget)); if (SET.best) SET.next = nextUp(SET.best, SET.alls, budget); SET.ts = Date.now(); }
       catch (e) { SET.err = e.message || "Couldn't read the listings."; }
       SET.busy = false; H.rerender("armv");
     }
@@ -6191,7 +6204,14 @@
       const ago = Math.max(0, Math.round((Date.now() - SET.ts) / 60e3));
       return top + warn(SET) + pick + `<div class="hero"><div class="big">${px2(B.cost)}</div><div class="sub">blocks <b>${B.val.toFixed(1)}%</b> of damage: covers ${Math.min(100, Math.round(B.cov))}%, average armor ${avg.toFixed(1)}${cheapOn ? `<br><b>${pct}%</b> of the best set's protection for <b>${H.money(SET.best.cost - C.cost)}</b> less` : ""}<br>budget ${H.money(SET.budget)} · ${SET.total} armor item${SET.total === 1 ? "" : "s"}, ${SET.n} listing${SET.n === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}</div></div>
         <div class="card"><b>${cheapOn ? "Cheaper set" : "Best set"}</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Damage</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
-        ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>`;
+        ${B.picks.some(x => x.it.est) ? `<p class="msg">~ = typical coverage for that slot (Torn's item details had none).</p>` : ""}</div>${cheapOn ? "" : moreHTML(SET)}`;
+    }
+    function moreHTML(S) {
+      const N = S.next || [];
+      if (!N.length) return `<div class="card"><b>More money buys</b><p class="msg">Nothing better listed among armor worth up to ${H.money(S.budget * 1.5)}.</p></div>`;
+      const slotName = sl => (SLOTS.find(x => x[0] === sl) || [, sl])[1];
+      return `<div class="card"><b>More money buys</b><div style="overflow-x:auto"><table><thead><tr><th>Slot</th><th>Item</th><th>Armor</th><th>Price</th><th>Blocks</th><th>Needs</th></tr></thead><tbody>${N.map(r =>
+        `<tr><td>${slotName(r.x.slot)}</td><td>${H.esc(r.x.it.name)}</td><td>${r.x.a.toFixed(2)}</td><td>${px2(r.x.cost)}</td><td>+${r.gain.toFixed(1)}%</td><td>+${H.money(r.need)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
 
     // ---------- Panel ----------
@@ -6601,7 +6621,7 @@
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
         ])],
-        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data), so a helmet counts for more than its coverage. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
+        ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data), so a helmet counts for more than its coverage. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
         ["Best upgrade", gP("Reads the armor you're wearing from Torn and finds the one purchase within your limit that blocks the most extra damage, scored like Best set (damage by body part, the better armor where pieces overlap). Blocks = how much more of all damage you'd block, in % (an armor of 40 stops 40% of a hit it covers). Each step up is the cheapest purchase that beats every cheaper one; the orange row is the most extra blocking per $. Reading your gear is one call (v2/user/equipment), plus the same listing calls as Best set, skipping items that couldn't beat what you wear.")],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
@@ -6686,7 +6706,7 @@
         ${key && !isPda() ? `<div class="acts"><button type="button" data-a="forgetkey">Forget my API key</button></div>` : ""}${key ? tosHTML() : ""}</div>
       <p class="msg">Torn Addons ${GM_VERSION}. No tool clicks, buys, attacks or travels for you.</p>` : ""}`;
   }
-  const GM_VERSION = "1.72.0";
+  const GM_VERSION = "1.73.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
