@@ -369,17 +369,22 @@
         // your skill: recent success rate and skill gain are used once you've done 20+ attempts since a snapshot.
         async function loadRates(ctx, hH, hM, force) {
           let cache = LS.get("tmt_crimes13", null);
-          if (force || !cache || Date.now() - cache.ts > 216e5) {
-            const crimes = {};
-            let ok = true;
+          // Your offense count and crime skills right now: if they moved since the crime stats were read, read those again
+          // too, so skill, attempts and success rates all describe the same moment (a stale attempt count next to a fresh
+          // skill made the skill gain, and so the plan, jump around between opens).
+          const ps1 = ctx.ps || {}, sig = (Number(ps1.criminaloffenses) || 0) + "|" + Object.values(CRIMES).map(c => Number(ps1[c.skill]) || 0).join(",");
+          if (force || !cache || Date.now() - cache.ts > 216e5 || cache.sig !== sig) {
+            const crimes = {}, old = (cache && cache.crimes) || {};
+            let ok = true, missed = 0;
             for (const id of Object.keys(CRIMES)) {
               try {
                 const d = await api("v2/user/" + id + "/crimes");
                 const c = d.crimes || d, at = c.attempts || {};
                 crimes[id] = { success: Number(at.success) || 0, total: Number(at.total) || 0, nerve: Number(c.nerve_spent) || 0, skill: c.skill != null ? Number(c.skill) : undefined };
-              } catch (e) { if (e.code === 2 || e.code === 5 || e.code === 16) { ok = false; break; } }
+              } catch (e) { if (e.code === 2 || e.code === 5 || e.code === 16) { ok = false; break; } if (old[id]) crimes[id] = old[id]; missed++; }
             }
-            if (ok || !cache) { cache = { ts: Date.now(), crimes }; LS.set("tmt_crimes13", cache); }
+            // a crime that couldn't be read keeps its last numbers (instead of dropping out of the plan until the next read)
+            if (ok || !cache) { cache = { ts: Date.now(), crimes, sig: missed ? "retry" : sig }; LS.set("tmt_crimes13", cache); } // "retry": read again next time
           }
           const crimes = cache.crimes || {};
           const ps0 = ctx.ps || {};
