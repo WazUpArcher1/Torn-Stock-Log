@@ -88,13 +88,13 @@
             ["Alert set", "Timed to a Timing alert's restock; the rest of the day fits around it"],
             ["Left out", "Better items skipped because they're unlikely to be there"],
           ])
-          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock.")],
+          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock. Later restocks count as less likely, except a trip timed to a steady restock your log predicts well (like Bearer Bonds): it keeps the next restock's odds, since you time each one from the latest restock. Later take-off times are estimates.")],
         ["In the foreign shop", gP("Only on the shop page. The shop helper follows the Plan tab's Buy here step: it outlines the planned items (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. It reads the stock off the shelf first. When the plan waits for a restock, the box says how long and the item reads After restock: N. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
         ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
         ["Settings (⚙)", gT([
           ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
           ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it"],
-          ["Max cash per trip", "Blank = your cash on hand"],
+          ["Max cash per trip", "What every trip may spend. Blank = no limit (in the shop abroad, your cash on hand)"],
           ["Market tax %", "Taken off Item Market sell prices"],
           ["Wait abroad", "How long a trip may wait at the shop for a restock, only for items your log predicts well. 0 = never"],
           ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there"],
@@ -293,7 +293,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.77.0";
+  const GM_VERSION = "1.78.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.77.0
+// @version      1.78.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3112,7 +3112,9 @@
         }
 
         // ---------- Model ----------
-        function setup() {
+        // #157 Cash: Max cash per trip for every trip; blank = no limit (you take what the trip needs). Only the
+        // foreign shop (`atShop`, where you're buying now) stops at your cash on hand when the setting is blank.
+        function setup(atShop) {
           const p = (me && me.perks) || (meLast && meLast.perks);
           const method = cfg.method === "auto" ? (p ? p.method : "standard") : cfg.method;
           const book = cfg.book === "auto" ? !!(p && p.book) : cfg.book === "on";
@@ -3121,7 +3123,7 @@
           if (cfg.special !== "auto") { flower = cfg.special === "flower" ? 5 : 0; plushie = cfg.special === "plushie" ? 5 : 0; }
           if (cfg.capOverride !== "" && Number(cfg.capOverride) > 0) general = Number(cfg.capOverride);
           if (cfg.tourism) general *= 2;
-          const cash = cfg.maxCash !== "" && Number(cfg.maxCash) >= 0 ? Number(cfg.maxCash) : (me && me.cash != null ? me.cash : Infinity);
+          const cash = cfg.maxCash !== "" && Number(cfg.maxCash) >= 0 ? Number(cfg.maxCash) : atShop && me && me.cash != null ? me.cash : Infinity;
           return { method, book, general, flower, plushie, cash, mult: METHODS[method].mult * (book ? BOOK_MULT : 1) };
         }
         // #63 Your real flight times: each flight's length (departed -> landing, from the travel data) per destination, travel
@@ -3387,13 +3389,17 @@
             const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
             if (nr && nr.min != null && C && C >= 30 && !(rg && rg.label === "irregular")) { // #105 an irregular item can't be projected hours ahead
               const L = lasts(code, it, C);
-              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src, k: rg && rg.label === "fairly steady" ? 1.5 : 3 };
+              r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src, k: rg && rg.label === "fairly steady" ? 1.5 : 3,
+                steady: !!(rg && rg.label === "steady" && predictable(code, it)) };
             }
             cycCache.set(k, r); return r;
           };
           const pAt = (cy, T, base) => {
             const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
-            const w = Math.exp(-Math.max(0, j) / (cy.k || 3)), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
+            // #157 A trip landing just after a restock of a steady item your log predicts well (Bearer Bonds) keeps that
+            // restock's odds however far ahead: you time it from the latest restock when you go. Others fade to the usual odds.
+            const timed = cy.steady && since / 60 <= Math.max(2, landAfter()) + 1;
+            const w = timed ? 1 : Math.exp(-Math.max(0, j) / (cy.k || 3)), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
             return Math.max(0, Math.min(1, base + (aim - base) * w));
           };
           const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
@@ -3496,7 +3502,8 @@
           // model), its odds depend on when you land: high just after a restock, low once it usually sells out.
           // Each step picks the best profit per minute among: leave now, or wait so you land just after the next
           // restock (and fly a short trip in the wait if one fits). Odds drift back to the usual average for
-          // restocks further ahead, since each predicted restock is less certain than the one before.
+          // restocks further ahead, since each predicted restock is less certain than the one before (not for steady,
+          // well-predicted items: #157).
           // A trip leaving at `dep`: its consistent load (#126). The next trip (within 45 min) uses today's live stock.
           const valAt = (o, dep) => {
             if (!safe() || !o.risk) return { v: val(o), l: o };
@@ -3836,7 +3843,7 @@
         }
         function shopPlan() {
           const w = where(); if (w.state !== "abroad" || !yata || !items) return null;
-          const s = setup();
+          const s = setup(true);
           // The Plan tab's own "Buy here" step for this country, so the shop and the planner always agree.
           const here = () => { try { const x = plan(s).steps.find(y => y.first === "abroad" && y.code === w.code); if (x) return x.l; } catch (e) {} return withRisk(loadout(w.code, s), s, 0); };
           const top = l => l.picks.length ? l.picks.slice().sort((a, b) => b.n * b.it.unit - a.n * a.it.unit)[0].it : null;
@@ -4440,7 +4447,7 @@
             </div>${p && p.lines.length ? `<details><summary>Capacity perks found</summary><p class="msg" style="margin-top:6px">${p.lines.map(esc).join("<br>")}</p></details>` : ""}</div>
 
             <div class="card"><b>Money</b><div class="fg">
-              <label for="ttp-maxCash">Max cash per trip<span class="h">Blank = your cash on hand${me && me.cash != null ? " (" + short(me.cash) + ")" : ""}</span></label><input class="n" id="ttp-maxCash" type="number" min="0" placeholder="cash" data-f="maxCash" value="${esc(cfg.maxCash)}">
+              <label for="ttp-maxCash">Max cash per trip<span class="h">Blank = no limit</span></label><input class="n" id="ttp-maxCash" type="number" min="0" placeholder="cash" data-f="maxCash" value="${esc(cfg.maxCash)}">
               <label for="ttp-tax">Market tax %<span class="h">Taken off sell prices</span></label><input class="n" id="ttp-tax" type="number" min="0" max="50" step="0.5" data-f="tax" value="${esc(cfg.tax)}">
               <label for="ttp-transfer">Minutes per trip to buy and sell</label><input class="n" id="ttp-transfer" type="number" min="0" max="60" data-f="transfer" value="${esc(cfg.transfer)}">
               <label for="ttp-maxWait">Wait abroad for a restock (minutes)<span class="h">0 = never wait</span></label><input class="n" id="ttp-maxWait" type="number" min="0" max="120" data-f="maxWait" value="${esc(cfg.maxWait)}">
@@ -6705,13 +6712,13 @@
             ["Alert set", "Timed to a Timing alert's restock; the rest of the day fits around it"],
             ["Left out", "Better items skipped because they're unlikely to be there"],
           ])
-          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock.")],
+          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock. Later restocks count as less likely, except a trip timed to a steady restock your log predicts well (like Bearer Bonds): it keeps the next restock's odds, since you time each one from the latest restock. Later take-off times are estimates.")],
         ["In the foreign shop", gP("Only on the shop page. The shop helper follows the Plan tab's Buy here step: it outlines the planned items (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. It reads the stock off the shelf first. When the plan waits for a restock, the box says how long and the item reads After restock: N. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
         ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
         ["Settings (⚙)", gT([
           ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
           ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it"],
-          ["Max cash per trip", "Blank = your cash on hand"],
+          ["Max cash per trip", "What every trip may spend. Blank = no limit (in the shop abroad, your cash on hand)"],
           ["Market tax %", "Taken off Item Market sell prices"],
           ["Wait abroad", "How long a trip may wait at the shop for a restock, only for items your log predicts well. 0 = never"],
           ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there"],
@@ -6910,7 +6917,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.77.0";
+  const GM_VERSION = "1.78.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
