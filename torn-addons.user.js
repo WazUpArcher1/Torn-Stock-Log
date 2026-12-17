@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.78.0
+// @version      1.78.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5648,8 +5648,18 @@
       });
       return rows;
     }
+    // Our buttons go on their own line under Torn's price box, never beside it: on Manage the price row is a flex row whose
+    // box takes what's left, so a tag beside it squeezed the box to nothing (Dec 16). Checked once the row is on screen.
+    function fit(r, tag) {
+      if (tag.dataset.fit || !r.wrap.getClientRects().length) return;
+      const box = vis(r), cs = getComputedStyle(r.wrap);
+      if (/flex/.test(cs.display)) r.wrap.style.flexWrap = "wrap";
+      if (tag.getBoundingClientRect().bottom > r.wrap.getBoundingClientRect().bottom + 1) Object.assign(r.wrap.style, { height: "auto", maxHeight: "none", overflow: "visible" });
+      if (box && box.type !== "hidden" && box.getBoundingClientRect().width < 60) r.wrap.insertAdjacentElement("afterend", tag); // a layout we don't know: under the row
+      tag.dataset.fit = "1";
+    }
     function paint(r) {
-      let tag = r.wrap.querySelector(".tah-bz");
+      let tag = r.row.querySelector(".tah-bz");
       if (!tag) { tag = document.createElement("div"); tag.className = "tah-bz"; r.wrap.appendChild(tag); }
       const mv = mvOf(r.id), cur = num(vis(r).value), low = lowOf(r.id), sg = suggest(r.id, mv), c = px[r.id];
       const bad = under(cur, mv);
@@ -5660,6 +5670,7 @@
       const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
         + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
       if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
+      fit(r, tag);
       // All N under the Qty box (Add page): in the Qty box's own column of the row.
       let qt = r.row.querySelector(".tah-bzq");
       if (route() === "add" && r.qty && r.have > 1) {
@@ -6488,7 +6499,7 @@
   .tah-bn .t{flex:1;min-width:0;color:#eceae6!important} .tah-bn .t small{display:block;color:#a7adb4!important;font-weight:500}
   .tah-bn a{white-space:nowrap;background:#e2b04a!important;color:#141516!important;border-radius:999px;padding:5px 11px;text-decoration:none!important;font-weight:700;font-size:12px}
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
-  .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%}
+  .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%;flex:0 0 100%;min-width:0;box-sizing:border-box}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
   .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
@@ -6917,7 +6928,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.78.0";
+  const GM_VERSION = "1.78.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
