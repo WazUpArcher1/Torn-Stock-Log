@@ -193,19 +193,60 @@
           return next == null && rate == null ? null : { next, src, interval, rate, rateLow };
         }
         async function loadItems(force) {
-          if (!force && items && items.v === 2 && Date.now() - items.ts < 6 * 36e5) return;
-          const map = {};
+          if (!force && items && items.v === 3 && Date.now() - items.ts < 6 * 36e5) return;
+          const map = {}, P = {};
           try {
             const d = await api("v2/torn/items");
             const arr = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
-            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; });
+            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
           } catch (e) {
             if (e.code === -1 || e.code === 2) throw e;
             const d = await api("torn/?selections=items");
             Object.entries(d.items || {}).forEach(([id, v]) => { map[id] = [v.name, v.type, v.market_value || 0, v.sell_price || 0]; });
           }
-          items = { ts: Date.now(), v: 2, map };
+          items = { ts: Date.now(), v: 3, map };
           LS.set("ttp_items", items);
+          bmk = { ts: Date.now(), p: P, ids: Object.keys(P).map(Number) }; LS.set("ttp_bm", bmk);
+        }
+        // #161 Black Market prices from Torn (torn → items: Black Market buy and sell prices, added Dec 15 2026; null before).
+        // Its format wasn't published yet, so bmOf accepts the likely shapes: [buy, sell, country] or null. The items that
+        // have one are re-read by ID every 10 minutes while the planner runs, and that price replaces the community feed's
+        // for 30 minutes (only for the country Torn names, and only within half to double the feed's, against misreads).
+        let bmk = LS.get("ttp_bm", null); // { ts, p: { id: [buy, sell, country] }, ids, err }
+        function bmOf(i) {
+          const v = (i && i.value) || {}, out = [], num = x => { const n = Number(x); return n > 0 ? n : 0; };
+          const look = (o, hint, depth) => {
+            if (!o || typeof o !== "object" || depth > 4 || out.length) return;
+            if (Array.isArray(o)) { o.forEach(x => look(x, hint, depth + 1)); return; }
+            const vd = o.vendor && typeof o.vendor === "object" ? o.vendor : null;
+            const nm = [o.name, o.shop, o.title, typeof o.vendor === "string" ? o.vendor : vd && vd.name, hint].filter(x => typeof x === "string").join(" ");
+            const buy = num(o.buy_price != null ? o.buy_price : o.buy), sell = num(o.sell_price != null ? o.sell_price : o.sell);
+            if (/black\s*market/i.test(nm) && (buy || sell)) { out.push([buy, sell, String(o.country || (vd && vd.country) || "")]); return; }
+            Object.entries(o).forEach(([k, x]) => { if (x && typeof x === "object" && k !== "vendor") look(x, /black/i.test(k) ? "Black Market" : "", depth + 1); });
+          };
+          look(i && i.shops, "", 0); look(v.shops, "", 0);
+          // { black_market: { buy_price, sell_price } } style, under the item or its value (not the item's own city sell price)
+          [i || {}, v].forEach(o => Object.entries(o).forEach(([k, x]) => { if (/black/i.test(k) && x && typeof x === "object") look(x, "Black Market", 1); }));
+          // or the item's own vendor: value.vendor = { name: "Black Market", country } with value.buy_price
+          const vd = v.vendor;
+          if (!out.length && vd && /black\s*market/i.test(String(typeof vd === "object" ? vd.name : vd)) && num(v.buy_price)) out.push([num(v.buy_price), 0, String((typeof vd === "object" && vd.country) || "")]);
+          return out[0] || null;
+        }
+        async function loadBM(force) {
+          if (!bmk || !bmk.ids || !bmk.ids.length || (!force && (Date.now() - bmk.ts < 10 * 60e3 || Date.now() - (bmk.tried || 0) < 5 * 60e3))) return;
+          const ids = bmk.ids.slice(0, 100).join(","); let d = null, err = "";
+          for (const path of [`v2/torn/${ids}/items`, `v2/torn/items?ids=${ids}`]) {
+            try { d = await api(path, "low"); break; } catch (e) { if (e.code === -1 || e.code === 2) throw e; err = e.message; }
+          }
+          const arr = !d ? [] : Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
+          const P = {}; arr.forEach(i => { const b = bmOf(i); if (b) P[i.id] = b; });
+          if (!Object.keys(P).length) { bmk.err = d ? "Torn's reply had no Black Market prices" : err || "couldn't re-read them"; bmk.tried = Date.now(); LS.set("ttp_bm", bmk); return; }
+          bmk = { ts: Date.now(), p: Object.assign({}, bmk.p, P), ids: bmk.ids }; LS.set("ttp_bm", bmk);
+        }
+        // Torn's Black Market price for an item in a country, while fresh: [buy, sell, country] or null.
+        function tornBM(id, code) {
+          const b = bmk && bmk.p && bmk.p[id]; if (!b || !(Date.now() - bmk.ts < 30 * 60e3)) return null;
+          const c = b[2] ? DEST_CODE[String(b[2]).toLowerCase()] : ""; return c && c !== code ? null : b;
         }
         async function loadMe() {
           let d;
@@ -297,7 +338,7 @@
             loadYata(force).catch(e => errs.push("Abroad stock: " + e.message)),
             loadModel(force).catch(() => {}), // optional; Settings shows whether it loaded
             loadRemoteLog(force).catch(() => {}),
-            loadItems(force).catch(e => errs.push(e.message)),
+            loadItems(force).then(() => loadBM(false).catch(() => {})).catch(e => errs.push(e.message)),
             loadMe().catch(e => errs.push(e.message)),
             loadEdu(force).catch(() => {}), // optional: only used to mark the Nikeh shop as locked
           ]);
@@ -1133,8 +1174,9 @@
           return st.map(s => {
             const info = items && items.map[s.id];
             const type = info ? info[1] : "";
-            const sell = sellOf(s.id);
-            return { id: s.id, name: s.name || (info && info[0]) || ("Item " + s.id), type, group: groupOf(type), qty: Number(s.quantity) || 0, cost: Number(s.cost) || 0, sell, unit: sell - (Number(s.cost) || 0), live: !!live[s.id], shop: viaShop(s.id) };
+            const sell = sellOf(s.id), feed = Number(s.cost) || 0, tb = tornBM(s.id, code);
+            const cost = tb && tb[0] && (!feed || (tb[0] > feed / 2 && tb[0] < feed * 2)) ? tb[0] : feed; // #161
+            return { id: s.id, name: s.name || (info && info[0]) || ("Item " + s.id), type, group: groupOf(type), qty: Number(s.quantity) || 0, cost, sell, unit: sell - cost, live: !!live[s.id], shop: viaShop(s.id), bms: tb && tb[1] || 0, tornCost: cost !== feed };
           });
         }
         const usable = it => cfg.types[it.group] && !cfg.blacklist.includes(it.id) && it.cost > 0 && it.sell > 0;
@@ -1212,7 +1254,7 @@
         function exportRows(s, codes) {
           const rows = [], all = Object.keys(COUNTRIES);
           (codes || enabledCountries()).forEach(c => shop(c).filter(it => it.cost > 0 && !noExport(it) && cfg.types[it.group] && !cfg.blacklist.includes(it.id)).forEach(it => {
-            const black = isBlack(it), pays = black ? it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
+            const black = isBlack(it), pays = black ? it.bms || it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
             const cap = s.general + (it.group === "flower" ? s.flower : 0) + (it.group === "plushie" ? s.plushie : 0);
             const cash = isFinite(s.cash) ? Math.max(0, s.cash - ticketCost(c, s)) : Infinity;
             let mkt, each, n, need, profit, short = false, est = !book, avail = null, used = 0, thin = false;
@@ -1893,7 +1935,7 @@
             for (let i = 0; i < 16 && !shopOn(); i++) await new Promise(r => setTimeout(r, 500));
             if (!shopOn()) return;
           }
-          try { await Promise.all([loadMe(), loadYata(false), loadItems(false)]); } catch (e) { return; }
+          try { await Promise.all([loadMe(), loadYata(false), loadItems(false).then(() => loadBM(false).catch(() => {}))]); } catch (e) { return; }
           shopUI.plan = shopPlan();
           if (!shopUI.plan) return;
           const st2 = document.createElement("style"); st2.textContent = shopCss; document.head.appendChild(st2);
@@ -2355,6 +2397,9 @@
           const nx = yata && yata.next ? Object.values(yata.next).filter(t => t > nowS).length : 0;
           const mk = v => v ? "✓" : "✕ not reached";
           let t = `Stock feeds: YATA ${mk(ok.yata)}`;
+          // #161
+          const bmn = bmk && bmk.ids ? bmk.ids.length : 0, bmAge = bmk ? (Date.now() - bmk.ts) / 60000 : 0;
+          t += ` · Black Market prices: ${!bmk ? "not read yet" : !bmn ? "none in Torn's item list (the feed's are used)" : `Torn ✓ ${bmn} item${bmn === 1 ? "" : "s"}, ${ago(bmAge)}${bmk.err ? ` (last re-read: ✕ ${bmk.err})` : ""}${bmAge > 30 ? "; too old, the feed's are used" : ""}`}`;
           if (cfg.outside) {
             t += ` · Prombot ${mk(ok.prom)}${ok.prom ? ` (${nx} restock time${nx === 1 ? "" : "s"})` : ""}`;
             t += ` · Restock model: ${model ? `${Object.keys(model.items).length} items, loaded ${ago((Date.now() - model.ts) / 60000)}` : "not loaded yet"}`;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Gear value
 // @namespace    torn-addons-alan
-// @version      1.78.1
+// @version      1.79.0
 // @description  Price per armor, damage or accuracy point on the Item Market. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gear.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gear.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.78.1";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.79.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -530,32 +530,85 @@
       "Rage", "Revitalize", "Roshambo", "Shock", "Sleep", "Slow", "Smash", "Smurf", "Specialist", "Spray", "Storage", "Stricken", "Stun", "Suppress", "Sure Shot", "Throttle", "Toxin",
       "Warlord", "Weaken", "Wind-up", "Wither"];
     const BTYPES = [["Primary", "Primary"], ["Secondary", "Secondary"], ["Melee", "Melee"], ["Defensive", "Armor"]];
+    // #160 Torn's own bonus list (torn → itembonuses, Dec 15 2026): each bonus, weapon or armor, and the items it appears on.
+    // Its reply format wasn't published yet, so the reader accepts the likely shapes; if nothing can be read, the built-in
+    // weapon list and "any bonus" armor are used as before. Kept 12 hours.
+    let IBON = H.LS.get("tah_ibon", null), ibBusy = false; // { ts, L: [{ n, k: "weapon"|"armor"|"", ids }] } or { ts, err }
+    const normB = s => String(s || "").toLowerCase().replace(/[^a-z]/g, "");
+    function parseIB(d) {
+      const out = new Map(), kindTx = s => /armou?r|defens/i.test(s) ? "armor" : /weapon|primary|secondary|melee/i.test(s) ? "weapon" : "";
+      const idsOf = v => { const A = Array.isArray(v) ? v : v && typeof v === "object" ? (Object.keys(v).every(k => /^\d+$/.test(k)) ? Object.keys(v) : Object.values(v)) : v != null ? [v] : [];
+        return A.map(x => x && typeof x === "object" ? Number(x.id || x.item_id || x.ID) : Number(x)).filter(n => n > 0); };
+      const add = (name, kind, ids) => { const k = normB(name); if (!k) return; const o = out.get(k) || { n: String(name), k: "", ids: [] }; o.k = o.k || kind; ids.forEach(i => { if (!o.ids.includes(i)) o.ids.push(i); }); out.set(k, o); };
+      const walk = (node, kind, key, depth) => {
+        if (!node || typeof node !== "object" || depth > 6) return;
+        if (Array.isArray(node)) { node.forEach(x => walk(x, kind, "", depth + 1)); return; }
+        const nm = typeof node.name === "string" ? node.name : typeof node.title === "string" ? node.title : "";
+        const its = node.items || node.item_ids || node.itemIds || node.appears_on, k2 = kindTx(String(node.type || node.category || node.kind || "")) || kind;
+        // an item with its bonuses: { id, name, bonuses: [...] }
+        if (Array.isArray(node.bonuses) && Number(node.id) > 0) { node.bonuses.forEach(b => add(typeof b === "string" ? b : b && (b.name || b.title), k2, [Number(node.id)])); return; }
+        if (nm && (its || node.description != null || node.id != null)) { add(nm, k2, idsOf(its)); return; }
+        if (!nm && key && its && !/^\d+$/.test(key)) { add(key, k2, idsOf(its)); return; } // { "Expose": { items: [...] } }
+        Object.entries(node).forEach(([k, v]) => { if (k[0] !== "_") walk(v, kindTx(k) || k2, k, depth + 1); });
+      };
+      walk(d && (d.itembonuses || d.item_bonuses || d.bonuses || d), "", "", 0);
+      return [...out.values()];
+    }
+    async function ibonList() {
+      if (IBON && (IBON.L ? Date.now() - IBON.ts < 12 * 36e5 : Date.now() - IBON.ts < 30 * 60e3)) return IBON;
+      try {
+        const d = await H.api("v2/torn/itembonuses", "normal"), L = parseIB(d);
+        IBON = L.length ? { ts: Date.now(), L } : { ts: Date.now(), err: "no bonuses found in Torn's reply (" + Object.keys(d || {}).slice(0, 4).join(", ") + ")" };
+      } catch (e) { IBON = { ts: Date.now(), err: e.message || "couldn't read it" }; }
+      H.LS.set("tah_ibon", IBON); return IBON;
+    }
+    // The bonuses to offer for a type: Torn's list (those appearing on items of that type), else the built-in weapon list.
+    function bonusOpts(type) {
+      const arm = type === "Defensive";
+      if (IBON && IBON.L && items) {
+        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && items[id][1] === type) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
+        if (L.length) return [...new Set(L)].sort((a, b) => a.localeCompare(b));
+      }
+      return arm ? [] : WBON;
+    }
+    const bonusInfo = name => IBON && IBON.L ? IBON.L.find(b => normB(b.n) === normB(name)) || null : null;
     let BON = null; // { busy, done, total, retry, wait, failed, rows, ts, type, bonus, max }
     const bonCache = {}; // "id|bonus": { ts, L }
+    let noParam = false; // Torn refused a ?bonus= filter: read whole and filter here
     async function findBonus() {
       if (BON && BON.busy) return;
-      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", bonus = type === "Defensive" ? "" : WBON.includes(st.bonus) ? st.bonus : "Expose", max = Number(st.bmax) || 0;
-      BON = { busy: true, done: 0, total: 0, type, bonus, max, failed: [] }; H.rerender("armv");
+      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", arm = type === "Defensive", max = Number(st.bmax) || 0;
+      BON = { busy: true, done: 0, total: 0, type, bonus: "", max, failed: [] }; H.rerender("armv");
       const tick = setInterval(() => { if (BON.wait) H.rerender("armv"); }, 1000);
       try {
         const map = await itemsMap();
-        // weapons of that type; armor: only pieces worth $5m+ (bonus armor comes from caches and costs millions)
-        const ids = Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (type !== "Defensive" || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
-        BON.total = ids.length; H.rerender("armv");
+        await ibonList();
+        const opts = bonusOpts(type), want = arm ? st.abonus : st.bonus;
+        const bonus = arm ? (opts.includes(want) ? want : "") : opts.includes(want) ? want : opts.includes("Expose") ? "Expose" : opts[0] || "";
+        BON.bonus = bonus;
+        // The items that can carry this bonus (Torn's list). Without it: every weapon of the type; armor only pieces worth $5m+
+        // (bonus armor comes from caches and costs millions).
+        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && map[id][1] === type);
+        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
+        BON.total = ids.length; BON.src = carry && carry.length ? "torn" : "all"; H.rerender("armv");
         const rows = [], later = [];
         const read = async id => {
           const k = id + "|" + bonus, c = bonCache[k]; if (c && Date.now() - c.ts < 10 * 60e3) return c.L;
           const w = H.apiWait("normal"); BON.wait = w > 1500 ? Date.now() + w : 0; if (BON.wait) H.rerender("armv");
           try {
             // Torn filters weapons by bonus itself; armor listings are read whole and filtered here
-            const d = await H.api(`v2/market/${id}/itemmarket${bonus ? "?bonus=" + encodeURIComponent(bonus) : ""}`, "normal"), m = d && d.itemmarket;
+            const q = bonus && !arm && !noParam ? "?bonus=" + encodeURIComponent(bonus) : "";
+            let d;
+            try { d = await H.api(`v2/market/${id}/itemmarket${q}`, "normal"); }
+            catch (e) { if (!q || !(e.code > 0) || [2, 5, 8, 9, 10, 13, 14, 16, 17, 18].includes(e.code)) throw e; noParam = true; d = await H.api(`v2/market/${id}/itemmarket`, "normal"); }
+            const m = d && d.itemmarket;
             const L = (m && Array.isArray(m.listings) ? m.listings : []).map(x => { const det = x.item_details || {}, s0 = det.stats || {};
               return { p: Number(x.price) || 0, d: Number(s0.damage) || 0, c: Number(s0.accuracy) || 0, a: Number(s0.armor) || 0, bs: (det.bonuses || []).map(b => ({ t: String(b.title || b.name || ""), v: Number(b.value) || 0 })) }; })
               .filter(l => l.p > 0 && l.bs.length);
             bonCache[k] = { ts: Date.now(), L }; return L;
           } catch (e) { return null; } finally { BON.wait = 0; }
         };
-        const add = (id, L) => L.forEach(l => { const b = bonus ? l.bs.find(x => x.t.toLowerCase() === bonus.toLowerCase()) : l.bs[0];
+        const add = (id, L) => L.forEach(l => { const b = bonus ? l.bs.find(x => normB(x.t) === normB(bonus)) : l.bs[0];
           if (b && b.v > 0 && (!max || l.p <= max)) rows.push({ id, name: map[id][0], l, b, per: l.p / b.v }); });
         for (const id of ids) { const L = await read(id); if (L) add(id, L); else later.push(id); BON.done++; H.rerender("armv"); }
         BON.retry = later.length;
@@ -565,22 +618,26 @@
       clearInterval(tick); BON.busy = false; BON.wait = 0; BON.retry = 0; H.rerender("armv");
     }
     function bonusHTML() {
-      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", busy = BON && BON.busy;
+      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", busy = BON && BON.busy, arm = type === "Defensive";
+      if (!IBON && !ibBusy) { ibBusy = true; ibonList().then(() => { ibBusy = false; H.rerender("armv"); }, () => { ibBusy = false; }); }
+      const opts = bonusOpts(type), cur = arm ? (opts.includes(st.abonus) ? st.abonus : "") : opts.includes(st.bonus) ? st.bonus : opts.includes("Expose") ? "Expose" : opts[0];
+      const sel = arm ? (opts.length ? `<div class="fg"><label for="armv-abon">Bonus</label><select id="armv-abon" data-f="abonus"><option value=""${cur ? "" : " selected"}>Any bonus</option>${opts.map(b => `<option${b === cur ? " selected" : ""}>${H.esc(b)}</option>`).join("")}</select></div>` : `<p class="msg">Armor: any bonus.</p>`)
+        : `<div class="fg"><label for="armv-bon">Bonus</label><select id="armv-bon" data-f="bonus">${opts.map(b => `<option${b === cur ? " selected" : ""}>${H.esc(b)}</option>`).join("")}</select></div>`;
       const top = `<div class="card">${H.seg("btype", type, BTYPES)}
-        ${type !== "Defensive" ? `<div class="fg"><label for="armv-bon">Bonus</label><select id="armv-bon" data-f="bonus">${WBON.map(b => `<option${b === (WBON.includes(st.bonus) ? st.bonus : "Expose") ? " selected" : ""}>${b}</option>`).join("")}</select></div>` : `<p class="msg">Armor: any bonus.</p>`}
+        ${sel}${IBON && IBON.err ? `<p class="msg">Torn's bonus list: ${H.esc(IBON.err)}. Using the built-in list.</p>` : ""}
         <div class="fg"><label for="armv-bmax">Price up to</label><input id="armv-bmax" type="text" inputmode="decimal" data-f="bmax" value="${st.bmax ? H.money(st.bmax) : ""}" placeholder="any"></div>
         <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findbonus"${busy ? " disabled" : ""}>${busy ? progress(BON) : "Find listings"}</button></div></div>`;
       if (!BON) return top + `<div class="card"><p class="msg">Lists the Item Market's weapons (or armor) with a bonus, cheapest per bonus % first.</p></div>`;
       if (busy) return top;
       if (BON.err) return top + `<div class="card"><p class="msg err">${H.esc(BON.err)}</p></div>`;
-      const R = BON.rows || [], what = BON.bonus || "bonus", arm = BON.type === "Defensive";
-      const ago = Math.max(0, Math.round((Date.now() - BON.ts) / 60e3)), info = `${BON.total} item${BON.total === 1 ? "" : "s"} · ${R.length} listing${R.length === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}`;
+      const R = BON.rows || [], what = BON.bonus || "bonus", barm = BON.type === "Defensive";
+      const ago = Math.max(0, Math.round((Date.now() - BON.ts) / 60e3)), info = `${BON.total} item${BON.total === 1 ? (BON.src === "torn" ? " carries it" : "") : BON.src === "torn" ? "s carry it" : "s"} · ${R.length} listing${R.length === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}`;
       if (!R.length) return top + warn(BON) + `<div class="card"><p class="msg">No ${H.esc(what)} listings${BON.max ? ` up to ${H.money(BON.max)}` : ""} right now. ${info}</p></div>`;
       const b0 = R[0];
       const hero = `<div class="hero"><div class="big">${H.money(b0.per)}<span style="font-size:14px">/%</span></div><div class="sub"><b>${H.esc(b0.name)}</b> ${H.esc(b0.b.t)} ${b0.b.v}% for <b>${px2(b0.l.p)}</b><br>${info}</div></div>`;
       const rows = R.slice(0, 30).map((r, i) => { const other = r.l.bs.filter(x => x !== r.b).map(x => `${x.t} ${x.v}%`).join(", ");
-        return `<tr${i ? "" : ' class="hi"'}><td>${H.esc(r.name)}</td><td>${H.esc(r.b.t)} ${r.b.v}%${other ? `<br><span class="msg">${H.esc(other)}</span>` : ""}</td><td>${arm ? r.l.a.toFixed(2) : `${fx(r.l.d)} / ${fx(r.l.c)}`}</td><td>${px2(r.l.p)}</td><td>${H.money(r.per)}</td><td><a class="go" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${r.id}&itemName=${encodeURIComponent(r.name)}">Go</a></td></tr>`; }).join("");
-      return top + warn(BON) + hero + `<div class="card"><b>Cheapest per ${H.esc(what)} %</b><div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Bonus</th><th>${arm ? "Armor" : "Dmg / acc"}</th><th>Price</th><th>$/%</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+        return `<tr${i ? "" : ' class="hi"'}><td>${H.esc(r.name)}</td><td>${H.esc(r.b.t)} ${r.b.v}%${other ? `<br><span class="msg">${H.esc(other)}</span>` : ""}</td><td>${barm ? r.l.a.toFixed(2) : `${fx(r.l.d)} / ${fx(r.l.c)}`}</td><td>${px2(r.l.p)}</td><td>${H.money(r.per)}</td><td><a class="go" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${r.id}&itemName=${encodeURIComponent(r.name)}">Go</a></td></tr>`; }).join("");
+      return top + warn(BON) + hero + `<div class="card"><b>Cheapest per ${H.esc(what)} %</b><div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Bonus</th><th>${barm ? "Armor" : "Dmg / acc"}</th><th>Price</th><th>$/%</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     }
 
     // ---------- Panel ----------
@@ -619,7 +676,7 @@
         onAction(act, el) {
           if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); }
           if (act === "counthits") countHits(100);
-          if (act === "findbonus") { const inp = document.getElementById("armv-bmax"); if (inp) st.bmax = parseMoney(inp.value); const sel = document.getElementById("armv-bon"); if (sel) st.bonus = sel.value; save(); findBonus(); }
+          if (act === "findbonus") { const inp = document.getElementById("armv-bmax"); if (inp) st.bmax = parseMoney(inp.value); const sel = document.getElementById("armv-bon"); if (sel) st.bonus = sel.value; const asel = document.getElementById("armv-abon"); if (asel) st.abonus = asel.value; save(); findBonus(); }
           if (act === "findup") { const inp = document.getElementById("armv-up"); const b = parseMoney(inp && inp.value) || Number(st.upbud) || 10e6; st.upbud = b; save(); findUp(b); }
           if (act === "findset") { const inp = document.getElementById("armv-bud"); const b = parseMoney(inp && inp.value) || Number(st.budget) || 10e6; st.budget = b; save(); findSet(b); }
         },
@@ -629,6 +686,7 @@
           if (f === "upbud") { const b = parseMoney(el.value); if (b > 0) { st.upbud = b; save(); } }
           if (f === "bmax") { st.bmax = parseMoney(el.value); save(); }
           if (f === "bonus") { st.bonus = el.value; save(); }
+          if (f === "abonus") { st.abonus = el.value; save(); }
         } });
       itemsMap().then(() => H.rerender("armv"), () => {});
     }

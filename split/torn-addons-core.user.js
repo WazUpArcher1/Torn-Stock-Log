@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons Core
 // @namespace    torn-addons-alan
-// @version      1.78.1
+// @version      1.79.0
 // @description  The base for the separate Torn Addons tools: API key, shared API budget, menu, Guide and Settings. Install it plus the tools you want.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
@@ -435,7 +435,7 @@
         ])],
       ] },
     { id: "travel", icon: "✈️", name: "Travel planner",
-      intro: "Finds the most profitable trips abroad, plans your day of flying, and learns when each foreign shop restocks. Abroad stock comes from YATA and Prombot, shared by other players' scripts; flight times from torntravel.com.",
+      intro: "Finds the most profitable trips abroad, plans your day of flying, and learns when each foreign shop restocks. Abroad stock comes from YATA and Prombot, shared by other players' scripts; flight times from torntravel.com. Black Market prices (Bearer Bonds and other contraband, which change several times a day) come from Torn's own item list when it has them, re-read every 10 minutes; Settings shows whether they were found.",
       s: [
         ["Top line", gT([["In Torn, ✈ 32m to 🇲🇽", "Where you are, from Torn"], ["stock 4m", "Age of the abroad stock. A country only updates when a player who shares stock is there, so Refresh can't make it newer. Countries not seen for 20+ minutes are named; the planner allows for older stock"], ["Agency", "Opens Torn's travel agency"]])],
         ["Destinations", gP("The flag buttons pick countries on every tab; the time under each is the one-way flight. From ALL, tapping a country shows only it; tap more to add them, ALL to reset.")],
@@ -576,7 +576,7 @@
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
           ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Needs 9+ comparable listings"],
         ])],
-        ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (weapons) and an optional top price, then Find. It reads that bonus's listings for every item of the type (Torn's API filters weapons by bonus; armor worth $5m+ is read whole and any bonus counts), one call per item, kept 10 minutes, and ranks them by price ÷ bonus %. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
+        ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (armor: any bonus, or one) and an optional top price, then Find. The bonuses and the items each one appears on come from Torn's own list (kept 12 hours), so only items that can carry the bonus are read: one call per item, kept 10 minutes. Torn's API filters weapons by bonus; armor is read whole and filtered here. It ranks them by price ÷ bonus %. If Torn's list can't be read, the tab says so and falls back to the built-in weapon list (every item of the type) and armor worth $5m+ with any bonus. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
         ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data). About 12% of hits are critical (more if the attacker has crit merits, education or an Expose weapon); the rest are spread by body area, or by your own counts from the Hits tab. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
         ["Upgrade", gP("Reads the armor you're wearing from Torn and finds the one purchase within your limit that blocks the most extra damage, scored like Best set (damage by body part, the better armor where pieces overlap). Blocks = how much more of all damage you'd block, in % (an armor of 40 stops 40% of a hit it covers). Each step up is the cheapest purchase that beats every cheaper one; the orange row is the most extra blocking per $. Reading your gear is one call (v2/user/equipment), plus the same listing calls as Best set, skipping items that couldn't beat what you wear.")],
         ["Hits", gP("Counts where hits land in your fights, from Torn's attack logs: your attacks and defends, and anyone else's hits in them. One call per fight, 100 fights per tap (newest first, then older ones), counts kept on this device; needs a Limited key. Attacking / Defending = hits on you in fights you started / were attacked in; Land = how many of their swings hit you. Best set and Upgrade use your counts once 200 hits are in: your crit rate from hits on you while defending (once 100; the players you pick to attack are usually weaker), and where hits land from all of them. Used = the share of hits each part gets in those tools now.")],
@@ -592,7 +592,8 @@
         ["Top bar", gP("Counts each side: ready, in hospital, away, jail and online, plus the war score and when it last checked.")],
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")
-          + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")],
+          + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")
+          + gP("T / E next to an enemy = on your Targets / Enemies list in Torn, read every 30 minutes (needs a Limited key); the Hit list also shows your note on them. ⚙ says how many were read.")],
         ["War plan", gT([["War", "Online now: members online (any action in the last 6 minutes) at each check, as a 30-minute average or every check. Active per hour: members active in each past hour, from the hourly log, which goes back to the first day logged. In hospital / Away: how many members were in hospital, or traveling or abroad, at each check (from 1.13.0 on), to see their waves. Both factions, over the last 24 hours or everything logged"],
             ["Score", "Ranked wars: the score, your lead and the lead needed to win now. The needed lead starts at the war's target and, after 24 hours, drops 1% of that target every hour. Each side's score per hour over the last 3 hours, and at that pace who wins and about when. Chart: your lead (orange) against the lead needed either way (dashed); dotted = this pace ahead"],
             ["Plan", "Each faction's most and least active hours; best push time (the 3 hours with the most of us v the fewest of them); best turtle time (the 3 hours when we're most outnumbered: a time to sit in hospital so hits on you give them little); the next 12 hours, hour by hour"],
@@ -674,7 +675,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.78.1";
+  const GM_VERSION = "1.79.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

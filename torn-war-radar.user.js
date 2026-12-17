@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.13.0
+// @version      1.14.0
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -22,6 +22,7 @@
                 Torn was closed, their last action (usually the take-off) is used instead, shown with a ~.
     ready      out and attackable
   Player profiles get a line with the same, plus "may leave early" and "revivable".
+    T / E      on your Targets / Enemies list in Torn (read every 30 minutes; also in the Hit list, with your note)
     ☆ / ★      at the left edge of each row: tap to watch that enemy.
                Green ★ = starred automatically because they're online; it goes again when they go offline.
                Tap a green ★ to keep it (turns gold), tap a gold ★ to remove it.
@@ -52,7 +53,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.13.0"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.14.0"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -212,6 +213,52 @@
   }
   const medN = (fid, id) => ((medsOf(fid)[id]) || []).length;
   const medTag = (fid, id) => { const n = medN(fid, id); return n ? `<span class="md" title="Left hospital early ${n}×">💊${n}</span>` : ""; };
+
+  // ---------- #162 Your Targets and Enemies lists (user → playerlists, added to Torn's API Dec 15 2026) ----------
+  // Its format wasn't published yet, so the reader accepts the likely shapes. Read every 30 minutes while the radar is
+  // awake (10 after a failure); kept only on this device.
+  let lists = LS.get("twr_lists", null), listsBusy = false, listV = 0; // { at, t: { id: note }, e: { id: note }, err }
+  function parseLists(d, c0) {
+    const out = { t: {}, e: {} }, cat = x => /target/i.test(x) ? "t" : /enem/i.test(x) ? "e" : /friend|ignor/i.test(x) ? "x" : "";
+    const walk = (n, c, depth) => {
+      if (!n || typeof n !== "object" || depth > 6) return;
+      if (Array.isArray(n)) { n.forEach(x => walk(x, c, depth + 1)); return; }
+      const own = cat(String(n.list || n.list_type || n.type || n.category || n.cat || "")), id = Number(n.id || n.user_id || n.player_id), k = own || c;
+      if (id > 0 && k && (own || n.name != null || n.level != null || n.description != null || n.status != null)) {
+        if (k === "t" || k === "e") out[k][id] = String(n.description || n.note || n.reason || "").replace(/<[^>]*>/g, "").trim().slice(0, 60);
+        return;
+      }
+      Object.entries(n).forEach(([key, v]) => { if (key[0] !== "_" && key !== "links") walk(v, cat(key) || k, depth + 1); });
+    };
+    walk(d && (d.playerlists || d.player_lists || d.lists || d.list || d), c0 || "", 0);
+    return out;
+  }
+  async function loadLists(force) {
+    if (listsBusy || (!force && lists && Date.now() - lists.at < (lists.err ? 10 : 30) * 60e3)) return;
+    listsBusy = true;
+    const next = d => { const n = d && d._metadata && d._metadata.links && d._metadata.links.next, m = typeof n === "string" && /api\.torn\.com\/(v2\/[^#]*)$/.exec(n);
+      return m ? m[1].replace(/([?&])key=[^&]*&?/, "$1").replace(/[?&]$/, "") : ""; };
+    const read = async (path, c0) => {
+      const R = { t: {}, e: {} }; let pth = path;
+      for (let pg = 0; pth && pg < 10; pg++) { const d = await api(pth), o = parseLists(d, c0); Object.assign(R.t, o.t); Object.assign(R.e, o.e); const nx = next(d); pth = nx && nx !== pth ? nx : ""; }
+      return R;
+    };
+    const n = R => R ? Object.keys(R.t).length + Object.keys(R.e).length : 0;
+    let R = null, err = "";
+    try { R = await read("v2/user/playerlists", ""); } catch (e) { err = e.message; }
+    if (!n(R)) { // maybe it wants one list at a time
+      try { const a = await read("v2/user/playerlists?cat=targets", "t"), b = await read("v2/user/playerlists?cat=enemies", "e"); R = { t: a.t, e: b.e }; err = ""; }
+      catch (e) { if (!R) err = e.message; }
+    }
+    lists = R && !err ? { at: Date.now(), t: R.t, e: R.e } : { at: Date.now(), t: (lists && lists.t) || {}, e: (lists && lists.e) || {}, err: err || "nothing found" };
+    LS.set("twr_lists", lists); listsBusy = false; listV++;
+  }
+  const listMark = id => {
+    const t = !!(lists && lists.t && lists.t[id] != null), e = !!(lists && lists.e && lists.e[id] != null); if (!t && !e) return "";
+    const note = (t && lists.t[id]) || (e && lists.e[id]) || "";
+    return `<span class="twr-lm" title="On your ${t ? "Targets" : "Enemies"} list${note ? ": " + esc(note) : ""}">${t ? "<b>T</b>" : ""}${e ? '<b class="e">E</b>' : ""}</span>`;
+  };
+  const listNote = id => { const x = lists && ((lists.t && lists.t[id]) || (lists.e && lists.e[id])); return x ? `<br><span class="m">${esc(x)}</span>` : ""; };
   const enemyId = () => Number(st.fid) || (war && war.enemy && war.enemy.id) || 0;
   // Radar mode: "war" = only while your faction has a war (or one is coming up), "always", or "off".
   const mode = () => ["war", "always", "off"].includes(st.mode) ? st.mode : "war";
@@ -692,7 +739,7 @@
     return `<div class="hs"><span class="m">Order:</span>${tabBtn("hsrt", "soon", "Coming online", by)}${tabBtn("hsrt", "ff", "Fair fight", by)}</div>
       <div class="m">In Torn and attackable now. ${by === "soon" ? "Most likely to come online in the next 2 hours first: hit them now and they come online in hospital." : "Highest fair fight first (more respect per hit)."} Online ones last.</div>
       <table class="st"><tr><th>Name</th><th>Stats</th><th>FF</th><th>Next 2h</th><th></th></tr>${list.map(x => `<tr${x.on ? ' class="dim"' : ""}>
-        <td class="nm">${esc(x.m.name)}${medTag(e, x.id)}</td><td>${x.bs ? bsTxt(x.bs) : `<span class="m">L${x.m.level || "?"}</span>`}</td><td>${x.ff ? x.ff.toFixed(2) : "–"}</td>
+        <td class="nm">${esc(x.m.name)}${listMark(x.id)}${medTag(e, x.id)}${listNote(x.id)}</td><td>${x.bs ? bsTxt(x.bs) : `<span class="m">L${x.m.level || "?"}</span>`}</td><td>${x.ff ? x.ff.toFixed(2) : "–"}</td>
         <td>${x.on ? "online" : `${Math.round(x.soon * 100)}%${x.next ? ` <span class="m">~${hLong((nh + x.next) % 24)}</span>` : ""}`}</td><td><a href="${attackUrl(x.m.id)}">Attack</a></td></tr>`).join("")}</table>
       <div class="m">Next 2h = share of logged days they were active then; ~ = the next hour they're usually on. 💊 = times they left hospital early.</div>`;
   }
@@ -943,6 +990,7 @@
       else { const lw = LS.get("twr_lastwar", null); if (lw && lw.end && now() - lw.end < 6 * 3600) await pollAttacks(lw).catch(() => {}); }
       await loadRemote().catch(() => {});
       { const e2 = enemyId(); if (e2 && facs[e2]) await loadFF(e2).catch(() => {}); }
+      await loadLists(false).catch(() => {}); // #162
       if (pg.kind === "profile" && pg.id && isEnemy(pg.id)) { const p = people[pg.id], w = who(pg.id); if ((!w || now() - w.at > 30) && (!p || now() - p.at > 30)) await pollPerson(pg.id); }
     } catch (e) { err = e === "sleep" ? "" : e.message; }
     busy = false;
@@ -1000,6 +1048,8 @@
     .twr-bar .pu,.twr-bar .tu{display:block;white-space:nowrap;width:0;overflow:visible;font-size:9px;text-align:left} .twr-bar .pu{color:#ffa726} .twr-bar .tu{color:#64b5f6}
     .twr-bar .hs{display:flex;gap:6px;align-items:center;margin-top:6px;flex-wrap:wrap}
     .twr-bar .md,.twr-nx .md{font-size:9px;margin-left:3px;color:#9cc4ff}
+    .twr-lm{margin:0 3px;vertical-align:1px;white-space:nowrap} .twr-lm b{display:inline-block;font:700 9px/12px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;padding:0 3px;border-radius:3px;background:#e2b04a;color:#141516}
+    .twr-lm b.e{background:#ff7b6b;margin-left:1px}
     .twr-bar .tw{overflow-x:auto;-webkit-overflow-scrolling:touch}
     .twr-bar table.st{border-collapse:collapse;margin-top:4px;font-size:11px;width:100%} .twr-bar table.st th{color:#9aa4b2;font-weight:600;text-align:left;padding:2px 4px;white-space:nowrap}
     .twr-bar table.st td{padding:3px 4px;white-space:nowrap;color:#e8ecf1} .twr-bar table.st tr:nth-child(even) td{background:#20252c} .twr-bar table.st td.nm{max-width:96px;overflow:hidden;text-overflow:ellipsis}
@@ -1025,6 +1075,7 @@
   function statusHTML(m, id, long, noStar) {
     const t = now(), star = `<button type="button" class="twr-s${st.stars.includes(id) ? " on" : ""}${st.auto.includes(id) ? " auto" : ""}" data-twr-star="${id}" aria-label="Watch">${st.stars.includes(id) ? "★" : "☆"}</button>`;
     if (!m) return noStar ? "" : star;
+    const mark = listMark(id);
     let tag;
     if (m.state === "Hospital" && m.until > t) {
       const left = m.until - t;
@@ -1043,7 +1094,7 @@
     }
     else if (m.state === "Okay" || (m.state === "Hospital" && m.until <= t)) tag = `<span class="t ok">ready</span>`;
     else tag = `<span class="t" title="${esc(m.desc)}">${esc(m.state || "?")}</span>`;
-    return long ? tag + star : (noStar ? "" : star) + tag;
+    return long ? tag + mark + star : (noStar ? "" : star) + mark + tag;
   }
   const inOurs = el => el.closest(".twr-o, .twr-edge, .twr-layer, .twr-bar, .twr-bans, .twr-ban, .tah, .ttp, .tmt");
   const STATUS_WORDS = /^(Okay|Hospital|Traveling|Abroad|Jail|Federal|Fallen)$/i;
@@ -1129,7 +1180,7 @@
     if (el.classList.contains("hopen")) {
       const e = enemyId(), me = myFid(), A = e && actFor(e), B = me && actFor(me), se = e ? serFor(e) : [], sm = me ? serFor(me) : [];
       const k = [st.tab, st.tz, st.hrsSort, st.ourSort, st.wRange, st.wAvg, st.wMetric, st.hitSort, st.sumSel, scoreV, medV, attV, arch.v, war && war.ts, A && A.last, B && B.last, se.length && se[se.length - 1][0], sm.length && sm[sm.length - 1][0],
-        nowHour(), Math.floor(Date.now() / 300e3), ffsV, ffErr, remote && remote.got].join(":");
+        nowHour(), Math.floor(Date.now() / 300e3), ffsV, ffErr, remote && remote.got, listV].join(":");
       if (hp._k !== k) { hp._k = k; hp.innerHTML = plannerHTML(); }
     }
     // Settings only change when you change them, and never while you're typing in one.
@@ -1143,6 +1194,7 @@
         <label for="twr-fid">Enemy faction ID <span class="m">(blank = your current war)</span></label><input id="twr-fid" type="number" inputmode="numeric" data-twr-f="fid" value="${esc(st.fid)}" placeholder="auto">
         <label for="twr-repo">Always-on log <span class="m">(your GitHub repo, blank = off)</span></label><input id="twr-repo" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="logRepo" value="${esc(st.logRepo)}" placeholder="owner/repo">
         <label for="twr-ffk">FFScouter key <span class="m">(optional, only sent to ffscouter.com${ffKey() ? "; 0 = remove" : ""})</span></label><input id="twr-ffk" type="password" maxlength="16" autocapitalize="off" autocorrect="off" spellcheck="false" data-twr-f="ffkey" placeholder="${ffKey() ? "saved" : "16 characters"}">
+        <span class="m" style="grid-column:1/-1">Your lists (T = Targets, E = Enemies): ${!lists ? "not read yet" : lists.err ? "✕ " + esc(lists.err) : (nT => (nE => `${nT} target${nT === 1 ? "" : "s"}, ${nE} enem${nE === 1 ? "y" : "ies"}, checked ${Math.round((Date.now() - lists.at) / 60e3)} min ago`)(Object.keys(lists.e).length))(Object.keys(lists.t).length)}</span>
         <label for="twr-auto">Auto-★ enemies who are online</label><select id="twr-auto" data-twr-f="autoOn"><option value="1"${st.autoOn ? " selected" : ""}>On</option><option value="0"${st.autoOn ? "" : " selected"}>Off</option></select>
         ${ALERTS.map(([k, label]) => `<label for="twr-${k}">Alert: ${label}</label><select id="twr-${k}" data-twr-f="${k}">${opt(k)}</select>`).join("\n        ")}
         <label for="twr-as">Seconds of warning <span class="m">(hospital and landing)</span></label><input id="twr-as" type="number" inputmode="numeric" data-twr-f="alertSec" value="${esc(st.alertSec)}">
@@ -1153,7 +1205,7 @@
           ["Data Sharing", "Nobody. Optional always-on log: general public (the repo is public)"],
           ["Purpose of Use", "Competitive advantage (wars: enemy status, timers and online hours)"],
           ["Key Storage & Sharing", "Not stored / Not shared (this browser only, sent only to api.torn.com). Always-on log: its own Public key, Stored / Used only for automation (GitHub secret)"],
-          ["Key Access Level", "Public. The Summary's hits and respect read your faction's attacks: Limited, and faction API access for your position"]].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</table>
+          ["Key Access Level", "Public. The Summary's hits and respect read your faction's attacks: Limited, and faction API access for your position. Your Targets and Enemies lists: Limited"]].map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</table>
           <span class="m">Stat estimates come from <a href="https://ffscouter.com" target="_blank" rel="noopener" style="color:#9cc4ff">FF Scouter</a> (its terms apply): read from its cache on this device, or with the FFScouter key you registered there. Your Torn key is never sent to it.</span></details>
         <span class="m" style="grid-column:1/-1">ⓘ How it all works: Torn Addons menu → Settings → 📖 Guide → War Radar.</span>`;
     if (set._h !== html && !set.contains(document.activeElement)) { set._h = html; set.innerHTML = html; }

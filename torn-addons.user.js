@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.78.1
+// @version      1.79.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2261,19 +2261,60 @@
           return next == null && rate == null ? null : { next, src, interval, rate, rateLow };
         }
         async function loadItems(force) {
-          if (!force && items && items.v === 2 && Date.now() - items.ts < 6 * 36e5) return;
-          const map = {};
+          if (!force && items && items.v === 3 && Date.now() - items.ts < 6 * 36e5) return;
+          const map = {}, P = {};
           try {
             const d = await api("v2/torn/items");
             const arr = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
-            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; });
+            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
           } catch (e) {
             if (e.code === -1 || e.code === 2) throw e;
             const d = await api("torn/?selections=items");
             Object.entries(d.items || {}).forEach(([id, v]) => { map[id] = [v.name, v.type, v.market_value || 0, v.sell_price || 0]; });
           }
-          items = { ts: Date.now(), v: 2, map };
+          items = { ts: Date.now(), v: 3, map };
           LS.set("ttp_items", items);
+          bmk = { ts: Date.now(), p: P, ids: Object.keys(P).map(Number) }; LS.set("ttp_bm", bmk);
+        }
+        // #161 Black Market prices from Torn (torn → items: Black Market buy and sell prices, added Dec 15 2026; null before).
+        // Its format wasn't published yet, so bmOf accepts the likely shapes: [buy, sell, country] or null. The items that
+        // have one are re-read by ID every 10 minutes while the planner runs, and that price replaces the community feed's
+        // for 30 minutes (only for the country Torn names, and only within half to double the feed's, against misreads).
+        let bmk = LS.get("ttp_bm", null); // { ts, p: { id: [buy, sell, country] }, ids, err }
+        function bmOf(i) {
+          const v = (i && i.value) || {}, out = [], num = x => { const n = Number(x); return n > 0 ? n : 0; };
+          const look = (o, hint, depth) => {
+            if (!o || typeof o !== "object" || depth > 4 || out.length) return;
+            if (Array.isArray(o)) { o.forEach(x => look(x, hint, depth + 1)); return; }
+            const vd = o.vendor && typeof o.vendor === "object" ? o.vendor : null;
+            const nm = [o.name, o.shop, o.title, typeof o.vendor === "string" ? o.vendor : vd && vd.name, hint].filter(x => typeof x === "string").join(" ");
+            const buy = num(o.buy_price != null ? o.buy_price : o.buy), sell = num(o.sell_price != null ? o.sell_price : o.sell);
+            if (/black\s*market/i.test(nm) && (buy || sell)) { out.push([buy, sell, String(o.country || (vd && vd.country) || "")]); return; }
+            Object.entries(o).forEach(([k, x]) => { if (x && typeof x === "object" && k !== "vendor") look(x, /black/i.test(k) ? "Black Market" : "", depth + 1); });
+          };
+          look(i && i.shops, "", 0); look(v.shops, "", 0);
+          // { black_market: { buy_price, sell_price } } style, under the item or its value (not the item's own city sell price)
+          [i || {}, v].forEach(o => Object.entries(o).forEach(([k, x]) => { if (/black/i.test(k) && x && typeof x === "object") look(x, "Black Market", 1); }));
+          // or the item's own vendor: value.vendor = { name: "Black Market", country } with value.buy_price
+          const vd = v.vendor;
+          if (!out.length && vd && /black\s*market/i.test(String(typeof vd === "object" ? vd.name : vd)) && num(v.buy_price)) out.push([num(v.buy_price), 0, String((typeof vd === "object" && vd.country) || "")]);
+          return out[0] || null;
+        }
+        async function loadBM(force) {
+          if (!bmk || !bmk.ids || !bmk.ids.length || (!force && (Date.now() - bmk.ts < 10 * 60e3 || Date.now() - (bmk.tried || 0) < 5 * 60e3))) return;
+          const ids = bmk.ids.slice(0, 100).join(","); let d = null, err = "";
+          for (const path of [`v2/torn/${ids}/items`, `v2/torn/items?ids=${ids}`]) {
+            try { d = await api(path, "low"); break; } catch (e) { if (e.code === -1 || e.code === 2) throw e; err = e.message; }
+          }
+          const arr = !d ? [] : Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
+          const P = {}; arr.forEach(i => { const b = bmOf(i); if (b) P[i.id] = b; });
+          if (!Object.keys(P).length) { bmk.err = d ? "Torn's reply had no Black Market prices" : err || "couldn't re-read them"; bmk.tried = Date.now(); LS.set("ttp_bm", bmk); return; }
+          bmk = { ts: Date.now(), p: Object.assign({}, bmk.p, P), ids: bmk.ids }; LS.set("ttp_bm", bmk);
+        }
+        // Torn's Black Market price for an item in a country, while fresh: [buy, sell, country] or null.
+        function tornBM(id, code) {
+          const b = bmk && bmk.p && bmk.p[id]; if (!b || !(Date.now() - bmk.ts < 30 * 60e3)) return null;
+          const c = b[2] ? DEST_CODE[String(b[2]).toLowerCase()] : ""; return c && c !== code ? null : b;
         }
         async function loadMe() {
           let d;
@@ -2365,7 +2406,7 @@
             loadYata(force).catch(e => errs.push("Abroad stock: " + e.message)),
             loadModel(force).catch(() => {}), // optional; Settings shows whether it loaded
             loadRemoteLog(force).catch(() => {}),
-            loadItems(force).catch(e => errs.push(e.message)),
+            loadItems(force).then(() => loadBM(false).catch(() => {})).catch(e => errs.push(e.message)),
             loadMe().catch(e => errs.push(e.message)),
             loadEdu(force).catch(() => {}), // optional: only used to mark the Nikeh shop as locked
           ]);
@@ -3201,8 +3242,9 @@
           return st.map(s => {
             const info = items && items.map[s.id];
             const type = info ? info[1] : "";
-            const sell = sellOf(s.id);
-            return { id: s.id, name: s.name || (info && info[0]) || ("Item " + s.id), type, group: groupOf(type), qty: Number(s.quantity) || 0, cost: Number(s.cost) || 0, sell, unit: sell - (Number(s.cost) || 0), live: !!live[s.id], shop: viaShop(s.id) };
+            const sell = sellOf(s.id), feed = Number(s.cost) || 0, tb = tornBM(s.id, code);
+            const cost = tb && tb[0] && (!feed || (tb[0] > feed / 2 && tb[0] < feed * 2)) ? tb[0] : feed; // #161
+            return { id: s.id, name: s.name || (info && info[0]) || ("Item " + s.id), type, group: groupOf(type), qty: Number(s.quantity) || 0, cost, sell, unit: sell - cost, live: !!live[s.id], shop: viaShop(s.id), bms: tb && tb[1] || 0, tornCost: cost !== feed };
           });
         }
         const usable = it => cfg.types[it.group] && !cfg.blacklist.includes(it.id) && it.cost > 0 && it.sell > 0;
@@ -3280,7 +3322,7 @@
         function exportRows(s, codes) {
           const rows = [], all = Object.keys(COUNTRIES);
           (codes || enabledCountries()).forEach(c => shop(c).filter(it => it.cost > 0 && !noExport(it) && cfg.types[it.group] && !cfg.blacklist.includes(it.id)).forEach(it => {
-            const black = isBlack(it), pays = black ? it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
+            const black = isBlack(it), pays = black ? it.bms || it.cost : Math.floor(it.cost * 0.75), book = liveBook(it.id);
             const cap = s.general + (it.group === "flower" ? s.flower : 0) + (it.group === "plushie" ? s.plushie : 0);
             const cash = isFinite(s.cash) ? Math.max(0, s.cash - ticketCost(c, s)) : Infinity;
             let mkt, each, n, need, profit, short = false, est = !book, avail = null, used = 0, thin = false;
@@ -3961,7 +4003,7 @@
             for (let i = 0; i < 16 && !shopOn(); i++) await new Promise(r => setTimeout(r, 500));
             if (!shopOn()) return;
           }
-          try { await Promise.all([loadMe(), loadYata(false), loadItems(false)]); } catch (e) { return; }
+          try { await Promise.all([loadMe(), loadYata(false), loadItems(false).then(() => loadBM(false).catch(() => {}))]); } catch (e) { return; }
           shopUI.plan = shopPlan();
           if (!shopUI.plan) return;
           const st2 = document.createElement("style"); st2.textContent = shopCss; document.head.appendChild(st2);
@@ -4423,6 +4465,9 @@
           const nx = yata && yata.next ? Object.values(yata.next).filter(t => t > nowS).length : 0;
           const mk = v => v ? "✓" : "✕ not reached";
           let t = `Stock feeds: YATA ${mk(ok.yata)}`;
+          // #161
+          const bmn = bmk && bmk.ids ? bmk.ids.length : 0, bmAge = bmk ? (Date.now() - bmk.ts) / 60000 : 0;
+          t += ` · Black Market prices: ${!bmk ? "not read yet" : !bmn ? "none in Torn's item list (the feed's are used)" : `Torn ✓ ${bmn} item${bmn === 1 ? "" : "s"}, ${ago(bmAge)}${bmk.err ? ` (last re-read: ✕ ${bmk.err})` : ""}${bmAge > 30 ? "; too old, the feed's are used" : ""}`}`;
           if (cfg.outside) {
             t += ` · Prombot ${mk(ok.prom)}${ok.prom ? ` (${nx} restock time${nx === 1 ? "" : "s"})` : ""}`;
             t += ` · Restock model: ${model ? `${Object.keys(model.items).length} items, loaded ${ago((Date.now() - model.ts) / 60000)}` : "not loaded yet"}`;
@@ -6359,32 +6404,85 @@
       "Rage", "Revitalize", "Roshambo", "Shock", "Sleep", "Slow", "Smash", "Smurf", "Specialist", "Spray", "Storage", "Stricken", "Stun", "Suppress", "Sure Shot", "Throttle", "Toxin",
       "Warlord", "Weaken", "Wind-up", "Wither"];
     const BTYPES = [["Primary", "Primary"], ["Secondary", "Secondary"], ["Melee", "Melee"], ["Defensive", "Armor"]];
+    // #160 Torn's own bonus list (torn → itembonuses, Dec 15 2026): each bonus, weapon or armor, and the items it appears on.
+    // Its reply format wasn't published yet, so the reader accepts the likely shapes; if nothing can be read, the built-in
+    // weapon list and "any bonus" armor are used as before. Kept 12 hours.
+    let IBON = H.LS.get("tah_ibon", null), ibBusy = false; // { ts, L: [{ n, k: "weapon"|"armor"|"", ids }] } or { ts, err }
+    const normB = s => String(s || "").toLowerCase().replace(/[^a-z]/g, "");
+    function parseIB(d) {
+      const out = new Map(), kindTx = s => /armou?r|defens/i.test(s) ? "armor" : /weapon|primary|secondary|melee/i.test(s) ? "weapon" : "";
+      const idsOf = v => { const A = Array.isArray(v) ? v : v && typeof v === "object" ? (Object.keys(v).every(k => /^\d+$/.test(k)) ? Object.keys(v) : Object.values(v)) : v != null ? [v] : [];
+        return A.map(x => x && typeof x === "object" ? Number(x.id || x.item_id || x.ID) : Number(x)).filter(n => n > 0); };
+      const add = (name, kind, ids) => { const k = normB(name); if (!k) return; const o = out.get(k) || { n: String(name), k: "", ids: [] }; o.k = o.k || kind; ids.forEach(i => { if (!o.ids.includes(i)) o.ids.push(i); }); out.set(k, o); };
+      const walk = (node, kind, key, depth) => {
+        if (!node || typeof node !== "object" || depth > 6) return;
+        if (Array.isArray(node)) { node.forEach(x => walk(x, kind, "", depth + 1)); return; }
+        const nm = typeof node.name === "string" ? node.name : typeof node.title === "string" ? node.title : "";
+        const its = node.items || node.item_ids || node.itemIds || node.appears_on, k2 = kindTx(String(node.type || node.category || node.kind || "")) || kind;
+        // an item with its bonuses: { id, name, bonuses: [...] }
+        if (Array.isArray(node.bonuses) && Number(node.id) > 0) { node.bonuses.forEach(b => add(typeof b === "string" ? b : b && (b.name || b.title), k2, [Number(node.id)])); return; }
+        if (nm && (its || node.description != null || node.id != null)) { add(nm, k2, idsOf(its)); return; }
+        if (!nm && key && its && !/^\d+$/.test(key)) { add(key, k2, idsOf(its)); return; } // { "Expose": { items: [...] } }
+        Object.entries(node).forEach(([k, v]) => { if (k[0] !== "_") walk(v, kindTx(k) || k2, k, depth + 1); });
+      };
+      walk(d && (d.itembonuses || d.item_bonuses || d.bonuses || d), "", "", 0);
+      return [...out.values()];
+    }
+    async function ibonList() {
+      if (IBON && (IBON.L ? Date.now() - IBON.ts < 12 * 36e5 : Date.now() - IBON.ts < 30 * 60e3)) return IBON;
+      try {
+        const d = await H.api("v2/torn/itembonuses", "normal"), L = parseIB(d);
+        IBON = L.length ? { ts: Date.now(), L } : { ts: Date.now(), err: "no bonuses found in Torn's reply (" + Object.keys(d || {}).slice(0, 4).join(", ") + ")" };
+      } catch (e) { IBON = { ts: Date.now(), err: e.message || "couldn't read it" }; }
+      H.LS.set("tah_ibon", IBON); return IBON;
+    }
+    // The bonuses to offer for a type: Torn's list (those appearing on items of that type), else the built-in weapon list.
+    function bonusOpts(type) {
+      const arm = type === "Defensive";
+      if (IBON && IBON.L && items) {
+        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && items[id][1] === type) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
+        if (L.length) return [...new Set(L)].sort((a, b) => a.localeCompare(b));
+      }
+      return arm ? [] : WBON;
+    }
+    const bonusInfo = name => IBON && IBON.L ? IBON.L.find(b => normB(b.n) === normB(name)) || null : null;
     let BON = null; // { busy, done, total, retry, wait, failed, rows, ts, type, bonus, max }
     const bonCache = {}; // "id|bonus": { ts, L }
+    let noParam = false; // Torn refused a ?bonus= filter: read whole and filter here
     async function findBonus() {
       if (BON && BON.busy) return;
-      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", bonus = type === "Defensive" ? "" : WBON.includes(st.bonus) ? st.bonus : "Expose", max = Number(st.bmax) || 0;
-      BON = { busy: true, done: 0, total: 0, type, bonus, max, failed: [] }; H.rerender("armv");
+      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", arm = type === "Defensive", max = Number(st.bmax) || 0;
+      BON = { busy: true, done: 0, total: 0, type, bonus: "", max, failed: [] }; H.rerender("armv");
       const tick = setInterval(() => { if (BON.wait) H.rerender("armv"); }, 1000);
       try {
         const map = await itemsMap();
-        // weapons of that type; armor: only pieces worth $5m+ (bonus armor comes from caches and costs millions)
-        const ids = Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (type !== "Defensive" || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
-        BON.total = ids.length; H.rerender("armv");
+        await ibonList();
+        const opts = bonusOpts(type), want = arm ? st.abonus : st.bonus;
+        const bonus = arm ? (opts.includes(want) ? want : "") : opts.includes(want) ? want : opts.includes("Expose") ? "Expose" : opts[0] || "";
+        BON.bonus = bonus;
+        // The items that can carry this bonus (Torn's list). Without it: every weapon of the type; armor only pieces worth $5m+
+        // (bonus armor comes from caches and costs millions).
+        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && map[id][1] === type);
+        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
+        BON.total = ids.length; BON.src = carry && carry.length ? "torn" : "all"; H.rerender("armv");
         const rows = [], later = [];
         const read = async id => {
           const k = id + "|" + bonus, c = bonCache[k]; if (c && Date.now() - c.ts < 10 * 60e3) return c.L;
           const w = H.apiWait("normal"); BON.wait = w > 1500 ? Date.now() + w : 0; if (BON.wait) H.rerender("armv");
           try {
             // Torn filters weapons by bonus itself; armor listings are read whole and filtered here
-            const d = await H.api(`v2/market/${id}/itemmarket${bonus ? "?bonus=" + encodeURIComponent(bonus) : ""}`, "normal"), m = d && d.itemmarket;
+            const q = bonus && !arm && !noParam ? "?bonus=" + encodeURIComponent(bonus) : "";
+            let d;
+            try { d = await H.api(`v2/market/${id}/itemmarket${q}`, "normal"); }
+            catch (e) { if (!q || !(e.code > 0) || [2, 5, 8, 9, 10, 13, 14, 16, 17, 18].includes(e.code)) throw e; noParam = true; d = await H.api(`v2/market/${id}/itemmarket`, "normal"); }
+            const m = d && d.itemmarket;
             const L = (m && Array.isArray(m.listings) ? m.listings : []).map(x => { const det = x.item_details || {}, s0 = det.stats || {};
               return { p: Number(x.price) || 0, d: Number(s0.damage) || 0, c: Number(s0.accuracy) || 0, a: Number(s0.armor) || 0, bs: (det.bonuses || []).map(b => ({ t: String(b.title || b.name || ""), v: Number(b.value) || 0 })) }; })
               .filter(l => l.p > 0 && l.bs.length);
             bonCache[k] = { ts: Date.now(), L }; return L;
           } catch (e) { return null; } finally { BON.wait = 0; }
         };
-        const add = (id, L) => L.forEach(l => { const b = bonus ? l.bs.find(x => x.t.toLowerCase() === bonus.toLowerCase()) : l.bs[0];
+        const add = (id, L) => L.forEach(l => { const b = bonus ? l.bs.find(x => normB(x.t) === normB(bonus)) : l.bs[0];
           if (b && b.v > 0 && (!max || l.p <= max)) rows.push({ id, name: map[id][0], l, b, per: l.p / b.v }); });
         for (const id of ids) { const L = await read(id); if (L) add(id, L); else later.push(id); BON.done++; H.rerender("armv"); }
         BON.retry = later.length;
@@ -6394,22 +6492,26 @@
       clearInterval(tick); BON.busy = false; BON.wait = 0; BON.retry = 0; H.rerender("armv");
     }
     function bonusHTML() {
-      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", busy = BON && BON.busy;
+      const type = BTYPES.some(t => t[0] === st.btype) ? st.btype : "Primary", busy = BON && BON.busy, arm = type === "Defensive";
+      if (!IBON && !ibBusy) { ibBusy = true; ibonList().then(() => { ibBusy = false; H.rerender("armv"); }, () => { ibBusy = false; }); }
+      const opts = bonusOpts(type), cur = arm ? (opts.includes(st.abonus) ? st.abonus : "") : opts.includes(st.bonus) ? st.bonus : opts.includes("Expose") ? "Expose" : opts[0];
+      const sel = arm ? (opts.length ? `<div class="fg"><label for="armv-abon">Bonus</label><select id="armv-abon" data-f="abonus"><option value=""${cur ? "" : " selected"}>Any bonus</option>${opts.map(b => `<option${b === cur ? " selected" : ""}>${H.esc(b)}</option>`).join("")}</select></div>` : `<p class="msg">Armor: any bonus.</p>`)
+        : `<div class="fg"><label for="armv-bon">Bonus</label><select id="armv-bon" data-f="bonus">${opts.map(b => `<option${b === cur ? " selected" : ""}>${H.esc(b)}</option>`).join("")}</select></div>`;
       const top = `<div class="card">${H.seg("btype", type, BTYPES)}
-        ${type !== "Defensive" ? `<div class="fg"><label for="armv-bon">Bonus</label><select id="armv-bon" data-f="bonus">${WBON.map(b => `<option${b === (WBON.includes(st.bonus) ? st.bonus : "Expose") ? " selected" : ""}>${b}</option>`).join("")}</select></div>` : `<p class="msg">Armor: any bonus.</p>`}
+        ${sel}${IBON && IBON.err ? `<p class="msg">Torn's bonus list: ${H.esc(IBON.err)}. Using the built-in list.</p>` : ""}
         <div class="fg"><label for="armv-bmax">Price up to</label><input id="armv-bmax" type="text" inputmode="decimal" data-f="bmax" value="${st.bmax ? H.money(st.bmax) : ""}" placeholder="any"></div>
         <div class="acts" style="margin-top:8px"><button type="button" class="pri" data-a="findbonus"${busy ? " disabled" : ""}>${busy ? progress(BON) : "Find listings"}</button></div></div>`;
       if (!BON) return top + `<div class="card"><p class="msg">Lists the Item Market's weapons (or armor) with a bonus, cheapest per bonus % first.</p></div>`;
       if (busy) return top;
       if (BON.err) return top + `<div class="card"><p class="msg err">${H.esc(BON.err)}</p></div>`;
-      const R = BON.rows || [], what = BON.bonus || "bonus", arm = BON.type === "Defensive";
-      const ago = Math.max(0, Math.round((Date.now() - BON.ts) / 60e3)), info = `${BON.total} item${BON.total === 1 ? "" : "s"} · ${R.length} listing${R.length === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}`;
+      const R = BON.rows || [], what = BON.bonus || "bonus", barm = BON.type === "Defensive";
+      const ago = Math.max(0, Math.round((Date.now() - BON.ts) / 60e3)), info = `${BON.total} item${BON.total === 1 ? (BON.src === "torn" ? " carries it" : "") : BON.src === "torn" ? "s carry it" : "s"} · ${R.length} listing${R.length === 1 ? "" : "s"} · ${ago < 1 ? "just now" : ago + " min ago"}`;
       if (!R.length) return top + warn(BON) + `<div class="card"><p class="msg">No ${H.esc(what)} listings${BON.max ? ` up to ${H.money(BON.max)}` : ""} right now. ${info}</p></div>`;
       const b0 = R[0];
       const hero = `<div class="hero"><div class="big">${H.money(b0.per)}<span style="font-size:14px">/%</span></div><div class="sub"><b>${H.esc(b0.name)}</b> ${H.esc(b0.b.t)} ${b0.b.v}% for <b>${px2(b0.l.p)}</b><br>${info}</div></div>`;
       const rows = R.slice(0, 30).map((r, i) => { const other = r.l.bs.filter(x => x !== r.b).map(x => `${x.t} ${x.v}%`).join(", ");
-        return `<tr${i ? "" : ' class="hi"'}><td>${H.esc(r.name)}</td><td>${H.esc(r.b.t)} ${r.b.v}%${other ? `<br><span class="msg">${H.esc(other)}</span>` : ""}</td><td>${arm ? r.l.a.toFixed(2) : `${fx(r.l.d)} / ${fx(r.l.c)}`}</td><td>${px2(r.l.p)}</td><td>${H.money(r.per)}</td><td><a class="go" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${r.id}&itemName=${encodeURIComponent(r.name)}">Go</a></td></tr>`; }).join("");
-      return top + warn(BON) + hero + `<div class="card"><b>Cheapest per ${H.esc(what)} %</b><div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Bonus</th><th>${arm ? "Armor" : "Dmg / acc"}</th><th>Price</th><th>$/%</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+        return `<tr${i ? "" : ' class="hi"'}><td>${H.esc(r.name)}</td><td>${H.esc(r.b.t)} ${r.b.v}%${other ? `<br><span class="msg">${H.esc(other)}</span>` : ""}</td><td>${barm ? r.l.a.toFixed(2) : `${fx(r.l.d)} / ${fx(r.l.c)}`}</td><td>${px2(r.l.p)}</td><td>${H.money(r.per)}</td><td><a class="go" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${r.id}&itemName=${encodeURIComponent(r.name)}">Go</a></td></tr>`; }).join("");
+      return top + warn(BON) + hero + `<div class="card"><b>Cheapest per ${H.esc(what)} %</b><div style="overflow-x:auto"><table><thead><tr><th>Item</th><th>Bonus</th><th>${barm ? "Armor" : "Dmg / acc"}</th><th>Price</th><th>$/%</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
     }
 
     // ---------- Panel ----------
@@ -6448,7 +6550,7 @@
         onAction(act, el) {
           if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); lastHtml = ""; H.rerender("armv"); tag(); show(); }
           if (act === "counthits") countHits(100);
-          if (act === "findbonus") { const inp = document.getElementById("armv-bmax"); if (inp) st.bmax = parseMoney(inp.value); const sel = document.getElementById("armv-bon"); if (sel) st.bonus = sel.value; save(); findBonus(); }
+          if (act === "findbonus") { const inp = document.getElementById("armv-bmax"); if (inp) st.bmax = parseMoney(inp.value); const sel = document.getElementById("armv-bon"); if (sel) st.bonus = sel.value; const asel = document.getElementById("armv-abon"); if (asel) st.abonus = asel.value; save(); findBonus(); }
           if (act === "findup") { const inp = document.getElementById("armv-up"); const b = parseMoney(inp && inp.value) || Number(st.upbud) || 10e6; st.upbud = b; save(); findUp(b); }
           if (act === "findset") { const inp = document.getElementById("armv-bud"); const b = parseMoney(inp && inp.value) || Number(st.budget) || 10e6; st.budget = b; save(); findSet(b); }
         },
@@ -6458,6 +6560,7 @@
           if (f === "upbud") { const b = parseMoney(el.value); if (b > 0) { st.upbud = b; save(); } }
           if (f === "bmax") { st.bmax = parseMoney(el.value); save(); }
           if (f === "bonus") { st.bonus = el.value; save(); }
+          if (f === "abonus") { st.abonus = el.value; save(); }
         } });
       itemsMap().then(() => H.rerender("armv"), () => {});
     }
@@ -6689,7 +6792,7 @@
         ])],
       ] },
     { id: "travel", icon: "✈️", name: "Travel planner",
-      intro: "Finds the most profitable trips abroad, plans your day of flying, and learns when each foreign shop restocks. Abroad stock comes from YATA and Prombot, shared by other players' scripts; flight times from torntravel.com.",
+      intro: "Finds the most profitable trips abroad, plans your day of flying, and learns when each foreign shop restocks. Abroad stock comes from YATA and Prombot, shared by other players' scripts; flight times from torntravel.com. Black Market prices (Bearer Bonds and other contraband, which change several times a day) come from Torn's own item list when it has them, re-read every 10 minutes; Settings shows whether they were found.",
       s: [
         ["Top line", gT([["In Torn, ✈ 32m to 🇲🇽", "Where you are, from Torn"], ["stock 4m", "Age of the abroad stock. A country only updates when a player who shares stock is there, so Refresh can't make it newer. Countries not seen for 20+ minutes are named; the planner allows for older stock"], ["Agency", "Opens Torn's travel agency"]])],
         ["Destinations", gP("The flag buttons pick countries on every tab; the time under each is the one-way flight. From ALL, tapping a country shows only it; tap more to add them, ALL to reset.")],
@@ -6830,7 +6933,7 @@
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
           ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Needs 9+ comparable listings"],
         ])],
-        ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (weapons) and an optional top price, then Find. It reads that bonus's listings for every item of the type (Torn's API filters weapons by bonus; armor worth $5m+ is read whole and any bonus counts), one call per item, kept 10 minutes, and ranks them by price ÷ bonus %. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
+        ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (armor: any bonus, or one) and an optional top price, then Find. The bonuses and the items each one appears on come from Torn's own list (kept 12 hours), so only items that can carry the bonus are read: one call per item, kept 10 minutes. Torn's API filters weapons by bonus; armor is read whole and filtered here. It ranks them by price ÷ bonus %. If Torn's list can't be read, the tab says so and falls back to the built-in weapon list (every item of the type) and armor worth $5m+ with any bonus. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
         ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data). About 12% of hits are critical (more if the attacker has crit merits, education or an Expose weapon); the rest are spread by body area, or by your own counts from the Hits tab. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
         ["Upgrade", gP("Reads the armor you're wearing from Torn and finds the one purchase within your limit that blocks the most extra damage, scored like Best set (damage by body part, the better armor where pieces overlap). Blocks = how much more of all damage you'd block, in % (an armor of 40 stops 40% of a hit it covers). Each step up is the cheapest purchase that beats every cheaper one; the orange row is the most extra blocking per $. Reading your gear is one call (v2/user/equipment), plus the same listing calls as Best set, skipping items that couldn't beat what you wear.")],
         ["Hits", gP("Counts where hits land in your fights, from Torn's attack logs: your attacks and defends, and anyone else's hits in them. One call per fight, 100 fights per tap (newest first, then older ones), counts kept on this device; needs a Limited key. Attacking / Defending = hits on you in fights you started / were attacked in; Land = how many of their swings hit you. Best set and Upgrade use your counts once 200 hits are in: your crit rate from hits on you while defending (once 100; the players you pick to attack are usually weaker), and where hits land from all of them. Used = the share of hits each part gets in those tools now.")],
@@ -6846,7 +6949,8 @@
         ["Top bar", gP("Counts each side: ready, in hospital, away, jail and online, plus the war score and when it last checked.")],
         ["☆ watch and alerts", gP("☆ at the left edge watches an enemy (gold ★). Green ★ = starred automatically because they're online; it goes when they go offline. Tap a green ★ to keep it, a gold ★ to remove it.")
           + gP("With Alerts on, a banner and sound appear on any Torn page before someone leaves hospital or lands back in Torn (Seconds of warning), and when someone leaves hospital early (meds or a revive). Each alert can be Off, ★ watched or Every enemy. Alerts switch off after 3 hours.")
-          + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")],
+          + gP("💊3 next to an enemy = they've left hospital early 3 times (meds or a revive) in the last 14 days: likely to come back fast after a hit.")
+          + gP("T / E next to an enemy = on your Targets / Enemies list in Torn, read every 30 minutes (needs a Limited key); the Hit list also shows your note on them. ⚙ says how many were read.")],
         ["War plan", gT([["War", "Online now: members online (any action in the last 6 minutes) at each check, as a 30-minute average or every check. Active per hour: members active in each past hour, from the hourly log, which goes back to the first day logged. In hospital / Away: how many members were in hospital, or traveling or abroad, at each check (from 1.13.0 on), to see their waves. Both factions, over the last 24 hours or everything logged"],
             ["Score", "Ranked wars: the score, your lead and the lead needed to win now. The needed lead starts at the war's target and, after 24 hours, drops 1% of that target every hour. Each side's score per hour over the last 3 hours, and at that pace who wins and about when. Chart: your lead (orange) against the lead needed either way (dashed); dotted = this pace ahead"],
             ["Plan", "Each faction's most and least active hours; best push time (the 3 hours with the most of us v the fewest of them); best turtle time (the 3 hours when we're most outnumbered: a time to sit in hospital so hits on you give them little); the next 12 hours, hour by hour"],
@@ -6928,7 +7032,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.78.1";
+  const GM_VERSION = "1.79.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
