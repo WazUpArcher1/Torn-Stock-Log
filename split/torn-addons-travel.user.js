@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Travel planner
 // @namespace    torn-addons-alan
-// @version      1.79.0
+// @version      1.80.0
 // @description  Best trips, a day plan, stock trends and the abroad shop helper. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.79.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.80.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -496,11 +496,12 @@
             let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
             P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(45, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
             // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
-            const rates = [], waits = [], peaks = [], lasts = [], lastsT = [];
+            const rates = [], waits = [], peaks = [], lasts = [], lastsT = [], ups = [];
             let peak = null, zeroAt = null;
             for (let i = 1; i < P.length; i++) {
               const [t0, q0] = P[i - 1], [t1, q1] = P[i];
               if (rise(q0, q1, cap)) {
+                if (q0 === 0 && t1 - t0 <= 20) ups.push(t0 + (t1 - t0) / 2); // #164 when it restocked, to the nearest few minutes
                 if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, nextTick(t0) - zeroAt));
                 if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
                 zeroAt = null;
@@ -527,7 +528,7 @@
             if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && P[i][0] - P[i - 1][0] <= 90) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
             const histRate = median(rates);
             r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
-              peak: median(peaks), sellMin: median(lasts), lastsT, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null };
+              peak: median(peaks), sellMin: median(lasts), lastsT, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null, ups };
           }
           trendCache.set(k, r);
           return r;
@@ -608,6 +609,44 @@
           const mid = w[n >> 1] || 1, iqr = w[Math.floor(n * 0.75)] - w[Math.floor(n * 0.25)];
           return { label: iqr <= Math.max(15, 0.3 * mid) ? "steady" : iqr <= Math.max(45, 0.6 * mid) ? "fairly steady" : "irregular", n, mid, lo: w[Math.floor(n * 0.1)], hi: w[Math.min(n - 1, Math.floor(n * 0.9))] };
         }
+        // #164 Hidden restock cycle. An item that sells out within minutes (Xanax in Japan) is only now and then caught in stock
+        // between the log's checks, so its waits look random (2h, 4h, 13h…). When the gaps between the restocks the log did see
+        // are whole multiples of one cycle, the next ones can be predicted from the last one seen. errK[k] = the usual error k
+        // cycles ahead, measured on the log; K = the furthest ahead that stays within 15 minutes. Items whose waits are steady
+        // already (Bearer Bonds) keep their usual prediction.
+        const HC_ERR = 15;
+        function hiddenCycle(code, id) {
+          const ck = "hc:" + code + ":" + id; if (trendCache.has(ck)) return trendCache.get(ck);
+          const tr = trend(code, id), U = tr && tr.ups ? tr.ups : [], rg = regularity(code, id); let r = null;
+          if (U.length >= 8 && !(rg && rg.label === "steady")) {
+            const gaps = []; for (let i = 1; i < U.length; i++) gaps.push(U[i] - U[i - 1]);
+            const fit = P => { const tol = Math.max(8, P * 0.07), m = []; let all = 0, k1 = 0;
+              gaps.forEach(g => { const k = Math.round(g / P); if (k < 1 || k > 4) return; all++; if (Math.abs(g - k * P) <= tol) { m.push([g, k]); if (k === 1) k1++; } });
+              return m.length >= 6 && k1 >= 2 && m.length / all >= 0.7 ? m : null; };
+            let m = null;
+            for (let P = 360; P >= 60 && !m; P -= 0.5) m = fit(P); // the longest cycle that fits: shorter ones fit its multiples too
+            if (m) {
+              const P = m.reduce((t, [g, k]) => t + g * k, 0) / m.reduce((t, [, k]) => t + k * k, 0), errK = [0], one = [];
+              for (let k = 1; k <= 8; k++) {
+                const e = [];
+                for (let i = 0; i < U.length; i++) for (let j = i + 1; j < U.length; j++) { const g = U[j] - U[i]; if (Math.round(g / P) === k) e.push(Math.abs(g - k * P)); }
+                errK[k] = e.length >= 3 ? Math.max(errK[k - 1], median(e)) : errK[k - 1] * 1.5 + 3;
+                if (k === 1) one.push(...e);
+              }
+              let K = 0; while (K < 8 && errK[K + 1] <= HC_ERR) K++;
+              if (K >= 1) r = { P, last: U[U.length - 1], errK, K, n: U.length, one };
+            }
+          }
+          trendCache.set(ck, r); return r;
+        }
+        // The first predicted restock at or after `after` minutes from now: { min (from now), k (cycles after the last seen), err }.
+        function cycNext(code, id, after) {
+          const hc = hiddenCycle(code, id); if (!hc) return null;
+          const now = minNow(), k = Math.max(1, Math.ceil((now + after - hc.last) / hc.P - 1e-9));
+          return k <= hc.K ? { min: hc.last + k * hc.P - now, k, err: hc.errK[k], P: hc.P } : null;
+        }
+        // Land this many minutes before a hidden-cycle restock (it may come a little early), then wait for it.
+        const cycEarly = err => Math.round(err + 3);
         // #105 Odds an item that sold out at log minute E is there when you land at A, over every wait your log has seen (not
         // just the usual one), so an irregular item gets honest middling odds instead of yes or no. If the restock has likely
         // sold out and come back again by then, the item's usual share for that time counts. lo-hi: when 80% of restocks came.
@@ -734,14 +773,15 @@
         }
         // #125 Wait at the shop for a restock. Only for items whose restock timing is predictable: your log has checked its
         // "back N min after selling out" prediction against at least 4 restocks, usually within one 15-minute restock tick
-        // (irregular items like Xanax in Japan are off by an hour or more, so they never wait). Then a sold-out
+        // (irregular items are off by an hour or more, so they never wait), or a hidden cycle predicts it (#164: Xanax in Japan). Then a sold-out
         // item is worth a short wait (up to the limit in Settings, default 30 min): either its predicted restock is due
         // soon after you land, or (when you'd land in a later sold-out spell) its spells are short enough to sit out.
         // #126 How likely an item must be (in stock when you land, or after your wait) for the Plan to buy it.
         const sureMin = () => { const v = cfg.sureMin; return v === "" || v == null ? 0.8 : Math.max(0.5, Math.min(0.95, (Number(v) || 80) / 100)); };
         const maxWait = () => { const v = cfg.maxWait; return v === "" || v == null ? 30 : Math.max(0, Math.min(120, Number(v) || 0)); };
         function predictable(code, it) {
-          const tr = trend(code, it.id), sc = score(code, it.id).own;
+          const tr = trend(code, it.id), sc = score(code, it.id).own, hc = hiddenCycle(code, it.id); // #164
+          const nr = hc ? nextRestock(code, it) : null; if (nr && nr.cyc) return { tr, err: hc.errK[1], n: hc.n, hc }; // the cycle predicts it best
           return !!tr && tr.wait != null && !!sc && sc.n >= 4 && sc.err <= 15 ? { tr, err: sc.err, n: sc.n } : null;
         }
         // A sold-out item that's predictable and due back before you'd land, or within your wait: it can be planned.
@@ -754,6 +794,11 @@
         // c: the odds result (out = minutes until it sells out, back = restock time, both from now); arrive: minutes until you land.
         function waitPlan(code, it, need, s, c, arrive) {
           const mw = maxWait(), P = mw && c ? predictable(code, it) : null; if (!P) return null;
+          if (P.hc) { // #164 land a little before the predicted restock and wait for it (it sells out within minutes)
+            const n = cycNext(code, it.id, arrive - 1); if (!n) return null;
+            const gap = n.min - arrive; if (gap > mw) return null;
+            return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
+          }
           const tr = P.tr; if (tr.peak != null && tr.peak < need) return null; // its restocks are smaller than your load
           const now = minNow(), raw = c.back != null ? c.back : c.out != null ? c.out + tr.wait : null;
           // Restocks land on Torn's 15-minute ticks. A time already on a tick stays there: `now` has moved on a few ms since
@@ -898,6 +943,15 @@
           const ls = lasts(code, it, null), lastsFor = ls ? ls.min : null; // minutes a restock usually lasts (measured only)
           const base = { tr, x, ow, rate, rateExt };
           let restock, out = null, overdue = false, ext = false, skipped = false;
+          // #164 A hidden cycle (sells out within minutes): land a few minutes before a predicted restock and wait for it.
+          const hc0 = cycNext(code, it.id, 0), nrc = hc0 ? nextRestock(code, it) : null;
+          if (hc0 && nrc && nrc.cyc && !(it.qty > 0 && rate && it.qty / rate - age >= ow * 1.15 + 5)) {
+            const w0 = Math.max(0, win ? win.min : 0); let n = cycNext(code, it.id, ow + w0);
+            while (n && n.min - cycEarly(n.err) - ow < w0) n = cycNext(code, it.id, n.min + 1); // land early by that restock's own error
+            if (!n) return Object.assign(base, { kind: "empty" });
+            const leaveIn = n.min - cycEarly(n.err) - ow;
+            return Object.assign(base, { kind: "timed", restock: n.min, leaveIn, landIn: leaveIn + ow, overdue: false, lastsFor, out, ext: false, skipped: n.k > hc0.k, after: !!win && leaveIn > win.max, cyc: { err: n.err, k: n.k, P: n.P } });
+          }
           if (it.qty > 0) {
             if (!rate) return Object.assign(base, { kind: tr ? "steady" : "open" });
             out = it.qty / rate - age;                          // minutes from now until it sells out
@@ -964,7 +1018,7 @@
           const xNext = x && x.next != null ? `${at(x.next)} (${x.src})` : "";
           if (p.kind === "timed") {
             const what = r.it.qty > 0 ? `${qty} left${p.out != null ? `, likely gone by ${at(Math.max(0, p.out))}` : ""}.` : p.overdue ? "Sold out, restock due any time." : "Sold out.";
-            const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}.`;
+            const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}${p.cyc ? ` ±${Math.max(1, Math.round(p.cyc.err))} min` : ""}.`;
             if (p.after) return `${what} ${when}<br>That's outside your flying hours (home by ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
             const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
             return `${what} ${when}<br>${go}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
@@ -1388,7 +1442,12 @@
             let r = null;
             const nr = nextRestock(code, it), tr = trend(code, it.id), x = outside(code, it.id), rg = regularity(code, it.id);
             const C = (x && x.interval) || (tr && tr.wait != null && tr.sellMin ? tr.wait + tr.sellMin : null);
-            if (nr && nr.min != null && C && C >= 30 && !(rg && rg.label === "irregular")) { // #105 an irregular item can't be projected hours ahead
+            const hn = nr && nr.cyc ? cycNext(code, it.id, 0) : null, hc = hn && hiddenCycle(code, it.id);
+            if (hc) { // #164 a hidden cycle: land a little before each predicted restock and wait (see pAt and waitPlan)
+              const L = lasts(code, it, hc.P);
+              r = { R1: now + hn.min * 60, C: hc.P * 60, D: Math.max(3, Math.min(hc.P * 0.9, L ? L.min : 5)) * 60, Dsrc: L ? L.src : "guess", k: 3, hidden: true, k1: hn.k, hc };
+            }
+            else if (nr && nr.min != null && C && C >= 30 && !(rg && rg.label === "irregular")) { // #105 an irregular item can't be projected hours ahead
               const L = lasts(code, it, C);
               r = { R1: now + nr.min * 60, C: C * 60, D: Math.max(3, Math.min(C * 0.9, L.min)) * 60, Dsrc: L.src, k: rg && rg.label === "fairly steady" ? 1.5 : 3,
                 steady: !!(rg && rg.label === "steady" && predictable(code, it)) };
@@ -1396,6 +1455,7 @@
             cycCache.set(k, r); return r;
           };
           const pAt = (cy, T, base) => {
+            if (cy.hidden) return base; // #164 it sells out within minutes: only a wait for the restock (waitPlan) counts
             const j = Math.floor((T - cy.R1) / cy.C), since = T - (cy.R1 + j * cy.C);
             // #157 A trip landing just after a restock of a steady item your log predicts well (Bearer Bonds) keeps that
             // restock's odds however far ahead: you time it from the latest restock when you go. Others fade to the usual odds.
@@ -1403,7 +1463,13 @@
             const w = timed ? 1 : Math.exp(-Math.max(0, j) / (cy.k || 3)), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
             return Math.max(0, Math.min(1, base + (aim - base) * w));
           };
-          const nextLand = (cy, earliest) => { const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C }; };
+          const nextLand = (cy, earliest) => {
+            if (cy.hidden) { // #164 land early by each restock's own error, and only as far ahead as the cycle can be trusted
+              for (let j = 0, k = cy.k1; k <= cy.hc.K; j++, k++) { const R = cy.R1 + j * cy.C, land = R - cycEarly(cy.hc.errK[k]) * 60; if (land >= earliest) return { land, restock: R }; }
+              return null;
+            }
+            const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C };
+          };
           // #126 Consistent plan: a trip only buys items at least SURE likely to be there when you land, or after a
           // planned wait at the shop (#125). The most valuable item leads only when it's likely; otherwise the trip is
           // planned around what is, so there's no "if it's gone, buy this instead" to work out at the shop.
@@ -1534,7 +1600,8 @@
               opts.forEach((o, i) => {
                 if (nowV[i] && t + spanMin(nowV[i].l) * 60 <= gapEnd) consider(nowV[i].v, spanMin(nowV[i].l) * 60, { o, dep: t, r: nowV[i] });
                 const cy = safe() && o.risk ? cyc(o.code, o.risk.top.it) : null; if (!cy) return;
-                const nl = nextLand(cy, t + oneWay(o.code, s) * 60), dep = nl.land - oneWay(o.code, s) * 60;
+                const nl = nextLand(cy, t + oneWay(o.code, s) * 60); if (!nl) return;
+                const dep = nl.land - oneWay(o.code, s) * 60;
                 if (dep - t < 5 * 60 || dep - t > cy.C || dep + o.mins * 60 > gapEnd) return;
                 const r = valAt(o, dep); if (!r.l.picks.some(p => p.it.id === o.risk.top.it.id)) return; // still unlikely: not worth timing
                 const timed = { o, dep, r, restock: nl.restock };
@@ -1545,7 +1612,7 @@
               const f = best.first, ow = oneWay(f.o.code, s) * 60;
               const step = { code: f.o.code, leave: f.dep, abroad: f.dep + ow, back: f.dep + spanMin(f.r.l) * 60, l: f.r.l, wait: (f.dep - t) / 60 };
               if (f.r.live) step.now = f.r.l;
-              if (f.restock) { const cy = cyc(f.o.code, f.o.risk.top.it); step.timed = { it: f.o.risk.top.it, restock: f.restock, lasts: cy ? cy.D / 60 : null, src: cy && cy.Dsrc }; }
+              if (f.restock) { const cy = cyc(f.o.code, f.o.risk.top.it), ow2 = oneWay(f.o.code, s) * 60; step.timed = { it: f.o.risk.top.it, restock: f.restock, lasts: cy ? cy.D / 60 : null, src: cy && cy.Dsrc, early: cy && cy.hidden ? Math.round((f.restock - f.dep - ow2) / 60) : 0 }; }
               out.push(step); t = step.back;
             }
             return { out, spare: Math.max(0, (gapEnd - t) / 60) };
@@ -2161,11 +2228,12 @@
             if (made.length) errs.prom.push(Math.abs(made[made.length - 1][1] - r.at));
           });
           const sum = e => e.length ? { n: e.length, err: median(e.slice(-10)), all: e } : null;
-          const r = { own: sum(errs.own), prom: sum(errs.prom), model: sum(errs.model) };
+          const hc = hiddenCycle(code, id); // #164 one cycle ahead, checked on the log
+          const r = { own: sum(errs.own), prom: sum(errs.prom), model: sum(errs.model), cyc: hc && hc.one.length ? { n: hc.one.length, err: median(hc.one), all: hc.one } : null };
           scoreCache.set(k, { key, r });
           return r;
         }
-        const SRC_NAME = { own: "your log", prom: "Prombot", model: "community model" };
+        const SRC_NAME = { own: "your log", prom: "Prombot", model: "community model", cyc: "your log's cycle" };
         function nextRestock(code, it) {
           const tr = trend(code, it.id), now = minNow(), own = !!tr && tr.wait != null, k = code + ":" + it.id, nowS = Date.now() / 1000;
           const cand = {};
@@ -2173,6 +2241,7 @@
             if (it.qty <= 0) { if (tr.emptySince != null) { const r = nextTick(tr.emptySince + tr.wait) - now; cand.own = { min: Math.max(0, r), due: r < 0 }; } }
             else { const rate = tr.rate || ((outside(code, it.id) || {}).rate) || null; if (rate) cand.own = { min: nextTick(now + Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait) - now }; }
           }
+          { const n = cycNext(code, it.id, 0); if (n) cand.cyc = { min: n.min, err: n.err }; } // #164
           if (cfg.outside) {
             const pn = yata && yata.next && yata.next[k]; if (pn > nowS) cand.prom = { min: (pn - nowS) / 60 };
             const m = model && Date.now() - model.ts < 24 * 36e5 && model.items && model.items[k];
@@ -2183,7 +2252,7 @@
           // Best-scoring source; until there's a score: your log, then the sooner of Prombot and the model (as before).
           const pick = rated[0] || (cand.own ? "own" : cand.prom && (!cand.model || cand.prom.min <= cand.model.min) ? "prom" : "model");
           const c = cand[pick];
-          return { min: c.min, due: !!c.due, src: SRC_NAME[pick], err: sc[pick] ? sc[pick].err : null, n: sc[pick] ? sc[pick].n : 0 };
+          return { min: c.min, due: !!c.due, src: SRC_NAME[pick], err: pick === "cyc" ? c.err : sc[pick] ? sc[pick].err : null, n: sc[pick] ? sc[pick].n : 0, cyc: pick === "cyc" };
         }
         // All items: how close each source has been, over every restock checked.
         function scoreSummary() {
@@ -2400,7 +2469,7 @@
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.wait ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}${wBtn(x.now || x.l)}</div>` : ""}
               ${laterWhy(x, s)}
               ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
-              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land just after the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
+              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land ${x.timed.early ? `${x.timed.early} min before` : "just after"} the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>${x.timed.early ? " and wait for it" : ""}.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
               ${x.fixed ? `<div class="bk" data-stop="1">Timed to land ${gapWord((x.abroad - x.fixed.restock) / 60)} the ${esc(x.fixed.it.name)} restock expected about <b>${clock(x.fixed.restock)}</b>. The other trips are planned around it; the time moves if the prediction does. <button type="button" data-a="depart" data-code="${x.code}" data-id="${x.fixed.it.id}" style="margin-left:6px">Remove</button></div>` : ""}
               <div class="r2">${x.n > 1 ? `${short(x.l.net + outProfit(x.l))} profit a trip, ${dur(spanMin(x.l))} each${x.l.wait ? " (with the wait)" : ""}` : x.first ? `Home ${clock(x.back)}` : `Land ${clock(x.abroad)}, home ${clock(x.back)}`}</div>
               <div class="hint">${isOpen ? "Hide items ▾" : "All items here ▸"}</div>

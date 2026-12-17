@@ -17,7 +17,10 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+      # Reads the stock now and again 5 minutes later (about every 5 minutes in all), then saves once.
       - run: node log.mjs
+        env:
+          STOCK_AGAIN: 300
       - name: Save stock log
         run: |
           git config user.name "github-actions[bot]"
@@ -34,6 +37,15 @@ jobs:
             sleep $((i * 10))
           done
           exit 1
+  # A job of its own, so its 8 minutes run alongside the stock log's 5.
+  war:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
       # Both factions every 2 minutes for about 8 minutes (5 checks), then saved; finished wars go to wars/. Never stops the stock log.
       - name: War log
         run: node war.mjs
@@ -45,6 +57,8 @@ jobs:
         if: always()
         run: |
           [ -f war.json ] || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add war.json
           if [ -d wars ]; then git add wars; fi
           git diff --cached --quiet && exit 0

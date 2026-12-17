@@ -1,5 +1,7 @@
 // Torn abroad stock logger. Runs on GitHub Actions every 10 minutes: reads the public YATA and Prombot
 // stock feeds and keeps a 10-day history of each item's stock. No Torn API key is used.
+// With STOCK_AGAIN=300 (set by the workflow) it reads the feeds a second time 5 minutes later, so the log sees the stock
+// about every 5 minutes: Xanax in Japan sells out within minutes and was caught in stock only about 1 restock in 3.
 // Files: history.json (10 days) and recent.json (last 36 hours, small, what the planner downloads often), plus
 // archive/YYYY-MM.json: one summary per UTC day, kept for good (see the end of this file).
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
@@ -14,46 +16,59 @@ const capOf = a => { let m = 0; for (let i = 1; i < a.length; i += 2) if (a[i] >
 const secs = v => { let n = typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim()) ? Date.parse(v) / 1000 : Number(v); if (n > 1e11) n /= 1000; return isFinite(n) && n > 0 ? n : 0; };
 
 async function get(url) {
-  const r = await fetch(url, { headers: { "User-Agent": "torn-stock-log (GitHub Actions, every 10 min)" }, signal: AbortSignal.timeout(20000) });
+  const r = await fetch(url, { headers: { "User-Agent": "torn-stock-log (GitHub Actions, every 5 min)" }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(url + " " + r.status);
   return r.json();
 }
 
 const h = existsSync("history.json") ? JSON.parse(readFileSync("history.json", "utf8")) : { v: 1, up: {}, s: {} };
-const got = {};
-for (const [k, url] of Object.entries(FEEDS)) { try { got[k] = await get(url); } catch (e) { console.log("feed failed:", e.message); } }
-
-const nowS = Date.now() / 1000;
+const started = Date.now();
+async function readFeeds() {
+  const got = {};
+  for (const [k, url] of Object.entries(FEEDS)) { try { got[k] = await get(url); } catch (e) { console.log("feed failed:", e.message); } }
+  return got;
+}
 let changed = 0;
-for (const code of COUNTRIES) {
-  // Newest feed for this country, with items it left out filled in from the other feed.
-  let best = null; const all = [];
-  for (const d of Object.values(got)) {
-    const c = d && d.stocks && d.stocks[code];
-    if (!c || !Array.isArray(c.stocks)) continue;
-    const update = secs(c.update);
-    if (!update || update > nowS + 600) continue;
-    const list = c.stocks.map(it => ({ id: Number(it.id), q: Math.max(0, Math.round(Number(it.quantity) || 0)) })).filter(it => it.id > 0);
-    all.push({ update, list });
-    if (!best || update > best.update) best = { update, list };
-  }
-  if (!best) continue;
-  all.forEach(o => { if (o !== best && o.update > nowS - 24 * 3600) o.list.forEach(it => { if (!best.list.some(b => b.id === it.id)) best.list.push(it); }); });
-  const t = Math.round(best.update / 60); // epoch minutes
-  if (h.up[code] != null && t <= h.up[code]) continue;
-  h.up[code] = t; changed++;
-  for (const it of best.list) {
-    const k = code + ":" + it.id, q = it.q, a = h.s[k] || (h.s[k] = []), n = a.length;
-    if (!n) { a.push(t, q); continue; }
-    const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
-    const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap);
-    if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 60) a[n - 2] = t;           // extend a flat run (a point at least hourly)
-    else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
-    else a.push(t, q);
+take(await readFeeds());
+const AGAIN = Number(process.env.STOCK_AGAIN) || 0; // seconds after the first read
+if (AGAIN > 0) {
+  const wait = started + AGAIN * 1000 - Date.now();
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  take(await readFeeds());
+}
+
+function take(got) {
+  const nowS = Date.now() / 1000;
+  for (const code of COUNTRIES) {
+    // Newest feed for this country, with items it left out filled in from the other feed.
+    let best = null; const all = [];
+    for (const d of Object.values(got)) {
+      const c = d && d.stocks && d.stocks[code];
+      if (!c || !Array.isArray(c.stocks)) continue;
+      const update = secs(c.update);
+      if (!update || update > nowS + 600) continue;
+      const list = c.stocks.map(it => ({ id: Number(it.id), q: Math.max(0, Math.round(Number(it.quantity) || 0)) })).filter(it => it.id > 0);
+      all.push({ update, list });
+      if (!best || update > best.update) best = { update, list };
+    }
+    if (!best) continue;
+    all.forEach(o => { if (o !== best && o.update > nowS - 24 * 3600) o.list.forEach(it => { if (!best.list.some(b => b.id === it.id)) best.list.push(it); }); });
+    const t = Math.round(best.update / 60); // epoch minutes
+    if (h.up[code] != null && t <= h.up[code]) continue;
+    h.up[code] = t; changed++;
+    for (const it of best.list) {
+      const k = code + ":" + it.id, q = it.q, a = h.s[k] || (h.s[k] = []), n = a.length;
+      if (!n) { a.push(t, q); continue; }
+      const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
+      const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap);
+      if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 60) a[n - 2] = t;           // extend a flat run (a point at least hourly)
+      else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
+      else a.push(t, q);
+    }
   }
 }
 
-const nowM = Math.round(nowS / 60);
+const nowS = Date.now() / 1000, nowM = Math.round(nowS / 60);
 const cut = (src, keep) => {
   const s = {};
   for (const [k, a] of Object.entries(src)) {

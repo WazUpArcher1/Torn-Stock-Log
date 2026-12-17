@@ -13,7 +13,7 @@ Userscripts and an always-on logger for [Torn](https://www.torn.com), used in To
 | `torn-war-radar.user.js` | War Radar, a separate userscript (one file). |
 | `log.mjs` | The stock log: foreign shop stock, into `history.json`, `recent.json` and `archive/`. |
 | `war.mjs` | The war log: both factions' online hours, score and early hospital exits during a war, into `war.json`; finished wars go to `wars/`. |
-| `.github/workflows/stock-log.yml` | Runs the stock log and war log (started every 10 minutes from outside, since GitHub's own schedule is unreliable). |
+| `.github/workflows/stock-log.yml` | Runs the stock log and war log as two parallel jobs (started every 10 minutes from outside, since GitHub's own schedule is unreliable). The stock log reads the stock twice per run, 5 minutes apart. |
 | `.github/workflows/build-hub.yml` | When `src/hub` changes on main: builds and checks the hub, and saves it if it changed. |
 
 ## Changing the hub
