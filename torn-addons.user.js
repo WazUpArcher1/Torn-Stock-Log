@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.81.0
+// @version      1.81.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -114,16 +114,22 @@
   const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
 
   // ---------- Shared item list (names, types, market value), 6 h cache ----------
+  // Torn's API v2 calls every weapon type "Weapon" and says Primary / Secondary / Melee / Temporary separately (sub_type);
+  // the tools use those four as the type, as API v1 did (Dec 18: Gear value showed no weapons).
+  const itemType = i => { const t = String((i && i.type) || "");
+    if (!/^weapon$/i.test(t)) return t;
+    const s = [i.sub_type, i.details && i.details.category, i.weapon_type].map(x => String(x || "")).find(x => /^(Primary|Secondary|Melee|Temporary)$/i.test(x));
+    return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : t; };
   async function itemList(force) {
-    let c = LS.get("tah_items", null);
+    let c = LS.get("tah_items", null); if (c && c.v !== 2) c = null;
     const t = LS.get("ttp_items", null); // the travel planner keeps the same list
-    if (!force && t && t.map && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
+    if (!force && t && t.map && t.v >= 4 && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
     if (!force && c && Date.now() - c.ts < 6 * 36e5) return c.map;
     const d = await api("v2/torn/items", "low");
     const map = {};
     (Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v)))
-      .forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0]; });
-    LS.set("tah_items", { ts: Date.now(), map });
+      .forEach(i => { map[i.id] = [i.name, itemType(i), (i.value && i.value.market_price) || i.market_value || 0]; });
+    LS.set("tah_items", { ts: Date.now(), v: 2, map });
     return map;
   }
   const byName = (map, name) => { const e = Object.entries(map).find(([, v]) => v[0].toLowerCase() === name.toLowerCase()); return e ? { id: +e[0], name: e[1][0], type: e[1][1], mv: e[1][2] } : null; };
@@ -207,7 +213,7 @@
   const modOn = LS.get("tah_mods", {});
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
   const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, apiWait, crossGet, esc, fmt, money, dur, clock, attackUrl,
-    itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
+    itemList, itemType, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
   // A tool installed twice (the all-in-one plus its own script) runs once. Tools from separate scripts can arrive
   // after the start: they start right away and the menu updates.
   let started = false;
@@ -2261,18 +2267,18 @@
           return next == null && rate == null ? null : { next, src, interval, rate, rateLow };
         }
         async function loadItems(force) {
-          if (!force && items && items.v === 3 && Date.now() - items.ts < 6 * 36e5) return;
+          if (!force && items && items.v === 4 && Date.now() - items.ts < 6 * 36e5) return;
           const map = {}, P = {};
           try {
             const d = await api("v2/torn/items");
             const arr = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
-            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
+            arr.forEach(i => { map[i.id] = [i.name, HUB.itemType ? HUB.itemType(i) : i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
           } catch (e) {
             if (e.code === -1 || e.code === 2) throw e;
             const d = await api("torn/?selections=items");
             Object.entries(d.items || {}).forEach(([id, v]) => { map[id] = [v.name, v.type, v.market_value || 0, v.sell_price || 0]; });
           }
-          items = { ts: Date.now(), v: 3, map };
+          items = { ts: Date.now(), v: 4, map };
           LS.set("ttp_items", items);
           bmk = { ts: Date.now(), p: P, ids: Object.keys(P).map(Number) }; LS.set("ttp_bm", bmk);
         }
@@ -5984,7 +5990,9 @@
     const hashId = () => { const m = /itemID=(\d+)/i.exec(location.hash); return m ? Number(m[1]) : 0; };
     const pageCur = () => cache[hashId()] || null;
     const itemsMap = () => items ? Promise.resolve(items) : H.itemList().then(m => (items = m));
-    const kindT = t => /^(Defensive|Armor)$/i.test(t || "") ? "armor" : /^(Primary|Secondary|Melee)$/i.test(t || "") ? "weapon" : "";
+    const kindT = t => /^(Defensive|Armor)$/i.test(t || "") ? "armor" : /^(Primary|Secondary|Melee|Weapon)$/i.test(t || "") ? "weapon" : "";
+    // Armor is "Armor" in API v2, "Defensive" in v1; a weapon whose kind Torn didn't say ("Weapon") counts as any weapon type.
+    const sameType = (t, type) => type === "Defensive" ? kindT(t) === "armor" : t === type || (t === "Weapon" && kindT(type) === "weapon");
     const kindOf = id => items && items[id] ? kindT(items[id][1]) : "";
     const WM = { sum: "Dmg + acc", dmg: "Damage", acc: "Accuracy" };
     // A listing's points: armor, or (weapons) damage + accuracy, damage or accuracy
@@ -6390,9 +6398,18 @@
       const vs = mine ? `your ${H.esc(mine.it.name)} (${mine.a.toFixed(2)})` : "what you wear (nothing in this slot)";
       if (!all.length) return `<div class="card">${head}<p class="msg">None of these listings blocks more than ${vs}.</p></div>`;
       const steps = []; all.sort((x, y) => x.l.p - y.l.p || y.gain - x.gain).forEach(r => { if (!steps.length || r.gain > steps[steps.length - 1].gain + 1e-6) steps.push(r); });
-      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null);
-      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.</p>
-        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${steps.slice(0, 8).map(r =>
+      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null), top = steps[steps.length - 1];
+      // At most 8 rows: always the cheapest, the best value and the biggest, the rest spread evenly between (Dec 18: the 8
+      // cheapest steps hid the best value and the biggest upgrade).
+      let rows = steps;
+      if (steps.length > 8) {
+        rows = [...new Set([steps[0], val, top])];
+        for (let k = 1; k < 7 && rows.length < 8; k++) { const r = steps[Math.round(k * (steps.length - 1) / 7)]; if (!rows.includes(r)) rows.push(r); }
+        for (const r of steps) { if (rows.length >= 8) break; if (!rows.includes(r)) rows.push(r); }
+        rows.sort((x, y) => x.l.p - y.l.p);
+      }
+      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.${steps.length > 8 ? ` ${rows.length} of ${steps.length} steps up shown.` : ""}</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${rows.map(r =>
           `<tr${r === val ? ' class="hi"' : ""}><td>${r.l.a.toFixed(2)}</td><td>${px2(r.l.p)}</td><td>${it.est ? "~" : ""}+${r.gain.toFixed(1)}%</td><td>${H.money(r.l.p / r.gain)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
     const mktUrl = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
@@ -6542,7 +6559,7 @@
     function bonusOpts(type) {
       const arm = type === "Defensive";
       if (IBON && IBON.L && items) {
-        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && items[id][1] === type) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
+        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && sameType(items[id][1], type)) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
         if (L.length) return [...new Set(L)].sort((a, b) => a.localeCompare(b));
       }
       return arm ? [] : WBON;
@@ -6564,8 +6581,8 @@
         BON.bonus = bonus;
         // The items that can carry this bonus (Torn's list). Without it: every weapon of the type; armor only pieces worth $5m+
         // (bonus armor comes from caches and costs millions).
-        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && map[id][1] === type);
-        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
+        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && sameType(map[id][1], type));
+        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => sameType(v[1], type) && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
         BON.total = ids.length; BON.src = carry && carry.length ? "torn" : "all"; H.rerender("armv");
         const rows = [], later = [];
         const read = async id => {
@@ -7035,7 +7052,7 @@
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
           ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Listings nobody would buy (over twice the price of one with at least as many points) don't count toward the usual price. Needs 9+ comparable listings"],
-          ["Upgrades for you (armor)", "The listings of this armor that would block more damage than the piece you wear in its slot, with the rest of your gear: how much more (+%) and the cost per +1%. Each row is cheaper than any that blocks as much; the best value is highlighted. Reads what you wear once (needs a Limited key), kept 10 minutes; same damage model as Best set and Upgrade"],
+          ["Upgrades for you (armor)", "The listings of this armor that would block more damage than the piece you wear in its slot, with the rest of your gear: how much more (+%) and the cost per +1%. Each row is cheaper than any that blocks as much. At most 8 rows: always the cheapest, the best value (highlighted) and the biggest upgrade, with the rest spread evenly between. Reads what you wear once (needs a Limited key), kept 10 minutes; same damage model as Best set and Upgrade"],
         ])],
         ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (armor: any bonus, or one) and an optional top price, then Find. The bonuses and the items each one appears on come from Torn's own list (kept 12 hours), so only items that can carry the bonus are read: one call per item, kept 10 minutes. Torn's API filters weapons by bonus; armor is read whole and filtered here. It ranks them by price ÷ bonus %. If Torn's list can't be read, the tab says so and falls back to the built-in weapon list (every item of the type) and armor worth $5m+ with any bonus. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
         ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data). About 12% of hits are critical (more if the attacker has crit merits, education or an Expose weapon); the rest are spread by body area, or by your own counts from the Hits tab. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
@@ -7136,7 +7153,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.81.0";
+  const GM_VERSION = "1.81.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

@@ -193,18 +193,18 @@
           return next == null && rate == null ? null : { next, src, interval, rate, rateLow };
         }
         async function loadItems(force) {
-          if (!force && items && items.v === 3 && Date.now() - items.ts < 6 * 36e5) return;
+          if (!force && items && items.v === 4 && Date.now() - items.ts < 6 * 36e5) return;
           const map = {}, P = {};
           try {
             const d = await api("v2/torn/items");
             const arr = Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v));
-            arr.forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
+            arr.forEach(i => { map[i.id] = [i.name, HUB.itemType ? HUB.itemType(i) : i.type, (i.value && i.value.market_price) || i.market_value || 0, (i.value && i.value.sell_price) || i.sell_price || 0]; const b = bmOf(i); if (b) P[i.id] = b; });
           } catch (e) {
             if (e.code === -1 || e.code === 2) throw e;
             const d = await api("torn/?selections=items");
             Object.entries(d.items || {}).forEach(([id, v]) => { map[id] = [v.name, v.type, v.market_value || 0, v.sell_price || 0]; });
           }
-          items = { ts: Date.now(), v: 3, map };
+          items = { ts: Date.now(), v: 4, map };
           LS.set("ttp_items", items);
           bmk = { ts: Date.now(), p: P, ids: Object.keys(P).map(Number) }; LS.set("ttp_bm", bmk);
         }

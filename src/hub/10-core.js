@@ -84,16 +84,22 @@
   const FONT = '-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif';
 
   // ---------- Shared item list (names, types, market value), 6 h cache ----------
+  // Torn's API v2 calls every weapon type "Weapon" and says Primary / Secondary / Melee / Temporary separately (sub_type);
+  // the tools use those four as the type, as API v1 did (Dec 18: Gear value showed no weapons).
+  const itemType = i => { const t = String((i && i.type) || "");
+    if (!/^weapon$/i.test(t)) return t;
+    const s = [i.sub_type, i.details && i.details.category, i.weapon_type].map(x => String(x || "")).find(x => /^(Primary|Secondary|Melee|Temporary)$/i.test(x));
+    return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : t; };
   async function itemList(force) {
-    let c = LS.get("tah_items", null);
+    let c = LS.get("tah_items", null); if (c && c.v !== 2) c = null;
     const t = LS.get("ttp_items", null); // the travel planner keeps the same list
-    if (!force && t && t.map && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
+    if (!force && t && t.map && t.v >= 4 && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
     if (!force && c && Date.now() - c.ts < 6 * 36e5) return c.map;
     const d = await api("v2/torn/items", "low");
     const map = {};
     (Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v)))
-      .forEach(i => { map[i.id] = [i.name, i.type, (i.value && i.value.market_price) || i.market_value || 0]; });
-    LS.set("tah_items", { ts: Date.now(), map });
+      .forEach(i => { map[i.id] = [i.name, itemType(i), (i.value && i.value.market_price) || i.market_value || 0]; });
+    LS.set("tah_items", { ts: Date.now(), v: 2, map });
     return map;
   }
   const byName = (map, name) => { const e = Object.entries(map).find(([, v]) => v[0].toLowerCase() === name.toLowerCase()); return e ? { id: +e[0], name: e[1][0], type: e[1][1], mv: e[1][2] } : null; };
@@ -177,7 +183,7 @@
   const modOn = LS.get("tah_mods", {});
   const enabled = m => modOn[m.id] != null ? !!modOn[m.id] : m.def !== false;
   const HUB = { LS, PDA_KEY, isPda, getKey, setKey, dropKey, fetchTorn, api, apiWait, crossGet, esc, fmt, money, dur, clock, attackUrl,
-    itemList, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
+    itemList, itemType, byName, beep, stack, banner, sig, panel, closePanel, rerender, seg, sleep, share: {}, FONT, usage: () => recent().length };
   // A tool installed twice (the all-in-one plus its own script) runs once. Tools from separate scripts can arrive
   // after the start: they start right away and the menu updates.
   let started = false;

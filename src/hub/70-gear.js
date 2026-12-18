@@ -14,7 +14,9 @@
     const hashId = () => { const m = /itemID=(\d+)/i.exec(location.hash); return m ? Number(m[1]) : 0; };
     const pageCur = () => cache[hashId()] || null;
     const itemsMap = () => items ? Promise.resolve(items) : H.itemList().then(m => (items = m));
-    const kindT = t => /^(Defensive|Armor)$/i.test(t || "") ? "armor" : /^(Primary|Secondary|Melee)$/i.test(t || "") ? "weapon" : "";
+    const kindT = t => /^(Defensive|Armor)$/i.test(t || "") ? "armor" : /^(Primary|Secondary|Melee|Weapon)$/i.test(t || "") ? "weapon" : "";
+    // Armor is "Armor" in API v2, "Defensive" in v1; a weapon whose kind Torn didn't say ("Weapon") counts as any weapon type.
+    const sameType = (t, type) => type === "Defensive" ? kindT(t) === "armor" : t === type || (t === "Weapon" && kindT(type) === "weapon");
     const kindOf = id => items && items[id] ? kindT(items[id][1]) : "";
     const WM = { sum: "Dmg + acc", dmg: "Damage", acc: "Accuracy" };
     // A listing's points: armor, or (weapons) damage + accuracy, damage or accuracy
@@ -420,9 +422,18 @@
       const vs = mine ? `your ${H.esc(mine.it.name)} (${mine.a.toFixed(2)})` : "what you wear (nothing in this slot)";
       if (!all.length) return `<div class="card">${head}<p class="msg">None of these listings blocks more than ${vs}.</p></div>`;
       const steps = []; all.sort((x, y) => x.l.p - y.l.p || y.gain - x.gain).forEach(r => { if (!steps.length || r.gain > steps[steps.length - 1].gain + 1e-6) steps.push(r); });
-      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null);
-      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.</p>
-        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${steps.slice(0, 8).map(r =>
+      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null), top = steps[steps.length - 1];
+      // At most 8 rows: always the cheapest, the best value and the biggest, the rest spread evenly between (Dec 18: the 8
+      // cheapest steps hid the best value and the biggest upgrade).
+      let rows = steps;
+      if (steps.length > 8) {
+        rows = [...new Set([steps[0], val, top])];
+        for (let k = 1; k < 7 && rows.length < 8; k++) { const r = steps[Math.round(k * (steps.length - 1) / 7)]; if (!rows.includes(r)) rows.push(r); }
+        for (const r of steps) { if (rows.length >= 8) break; if (!rows.includes(r)) rows.push(r); }
+        rows.sort((x, y) => x.l.p - y.l.p);
+      }
+      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.${steps.length > 8 ? ` ${rows.length} of ${steps.length} steps up shown.` : ""}</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${rows.map(r =>
           `<tr${r === val ? ' class="hi"' : ""}><td>${r.l.a.toFixed(2)}</td><td>${px2(r.l.p)}</td><td>${it.est ? "~" : ""}+${r.gain.toFixed(1)}%</td><td>${H.money(r.l.p / r.gain)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
     const mktUrl = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
@@ -572,7 +583,7 @@
     function bonusOpts(type) {
       const arm = type === "Defensive";
       if (IBON && IBON.L && items) {
-        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && items[id][1] === type) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
+        const L = IBON.L.filter(b => b.ids.length ? b.ids.some(id => items[id] && sameType(items[id][1], type)) : b.k === (arm ? "armor" : "weapon")).map(b => b.n);
         if (L.length) return [...new Set(L)].sort((a, b) => a.localeCompare(b));
       }
       return arm ? [] : WBON;
@@ -594,8 +605,8 @@
         BON.bonus = bonus;
         // The items that can carry this bonus (Torn's list). Without it: every weapon of the type; armor only pieces worth $5m+
         // (bonus armor comes from caches and costs millions).
-        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && map[id][1] === type);
-        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => v[1] === type && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
+        const info = bonus ? bonusInfo(bonus) : null, carry = info && info.ids.filter(id => map[id] && sameType(map[id][1], type));
+        const ids = carry && carry.length ? carry : Object.entries(map).filter(([, v]) => sameType(v[1], type) && Number(v[2]) > 0 && (!arm || Number(v[2]) >= 5e6)).map(([id]) => Number(id));
         BON.total = ids.length; BON.src = carry && carry.length ? "torn" : "all"; H.rerender("armv");
         const rows = [], later = [];
         const read = async id => {
