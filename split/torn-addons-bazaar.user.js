@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Bazaar
 // @namespace    torn-addons-alan
-// @version      1.80.0
+// @version      1.81.0
 // @description  Your bazaar against the market, price fill and typo guard, sales and what's sold out. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.80.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.81.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {

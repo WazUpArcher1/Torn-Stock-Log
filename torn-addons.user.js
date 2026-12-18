@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.80.0
+// @version      1.81.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6004,17 +6004,24 @@
 
     // #151 Underpriced: each listing against the 8 listings nearest in points with the same bonus (titles, not values):
     // their median $/pt × its points = its usual price. 0.8 or less of that = underpriced. Needs 9+ such listings.
+    // Listings nobody would buy don't count toward "usual": one priced over twice another with at least as many points
+    // (Dec 18: Combat Vests at 38 armor listed for $250m+ made every $4m one there look 99% off).
     const bonusKind = l => String(l.b || "").replace(/\s*-?\d+(\.\d+)?%/g, "").trim();
     function deals(c) {
       if (c.dl && c.dlW === st.wm) return c.dl;
       const out = new Map(), groups = {};
       c.L.filter(l => pts(c, l) > 0).forEach(l => (groups[bonusKind(l)] = groups[bonusKind(l)] || []).push(l));
-      Object.values(groups).forEach(G => {
+      Object.values(groups).forEach(G0 => {
+        G0.sort((x, y) => pts(c, x) - pts(c, y) || x.p - y.p);
+        const suf = []; for (let i = G0.length - 1, m = Infinity; i >= 0; i--) { suf[i] = m; m = Math.min(m, G0[i].p); } // cheapest with as many points or more
+        const G = G0.filter((l, i) => !(suf[i] < l.p / 2));
         if (G.length < 9) return;
-        G.sort((x, y) => pts(c, x) - pts(c, y));
-        G.forEach((l, i) => {
-          const near = []; let lo = i - 1, hi = i + 1; const q = pts(c, l);
-          while (near.length < 8 && (lo >= 0 || hi < G.length)) near.push(lo < 0 ? G[hi++] : hi >= G.length ? G[lo--] : q - pts(c, G[lo]) <= pts(c, G[hi]) - q ? G[lo--] : G[hi++]);
+        G0.forEach(l => {
+          const q = pts(c, l), near = []; let hi = 0; while (hi < G.length && pts(c, G[hi]) < q) hi++; let lo = hi - 1;
+          while (near.length < 8 && (lo >= 0 || hi < G.length)) {
+            const x = lo < 0 ? G[hi++] : hi >= G.length ? G[lo--] : q - pts(c, G[lo]) <= pts(c, G[hi]) - q ? G[lo--] : G[hi++];
+            if (x !== l) near.push(x);
+          }
           const r = near.map(x => x.p / pts(c, x)).sort((a, b) => a - b), med = (r[(r.length - 1) >> 1] + r[r.length >> 1]) / 2;
           out.set(l, { usual: med * q, ratio: l.p / (med * q) });
         });
@@ -6182,8 +6189,9 @@
           base: Number((det.base_stats || {}).armor) || 0 });
       });
       H.LS.set("tah_armcat", { v: 3, ts: Date.now(), list });
-      return list;
+      return (ARMC = list);
     }
+    let ARMC = (H.LS.get("tah_armcat", null) || {}).list || null; // the same list, for drawing
     // An item's coverage of each part (0-1), scaled so the piece alone matches Torn's coverage number.
     function coverOf(it) {
       const cv = new Float64Array(NP); let s = 0;
@@ -6361,6 +6369,31 @@
           value: steps.reduce((m, r) => !m || r.gain / r.x.cost > m.gain / m.x.cost ? r : m, null), ts: Date.now() });
       } catch (e) { UP.err = e.message || "Couldn't read the listings."; }
       UP.busy = false; H.rerender("armv");
+    }
+    // What you wear, for "Upgrades for you" on the Listings tab: the Upgrade tab's reading if fresh, else one call, kept 10 minutes.
+    let WORN = null, wornBusy = false;
+    async function loadWorn() {
+      if (UP && UP.worn && UP.ts && Date.now() - UP.ts < 10 * 60e3) { WORN = { ts: UP.ts, worn: UP.worn }; return; }
+      try { const w = await readWorn(); WORN = { ts: Date.now(), worn: w.worn }; }
+      catch (e) { WORN = { ts: Date.now(), worn: [], err: `Couldn't read what you're wearing: ${e.message || e}` }; }
+    }
+    // The listings of this armor that would block more damage than the piece you wear in its slot: each one cheaper than any
+    // that blocks as much (like the Upgrade tab's steps). Same damage model as Best set and Upgrade.
+    function upgHTML(c) {
+      const head = "<b>Upgrades for you</b>";
+      if ((!WORN || Date.now() - WORN.ts > 10 * 60e3) && !wornBusy) { wornBusy = true; loadWorn().then(() => { wornBusy = false; H.rerender("armv"); }); }
+      if (!WORN) return `<div class="card">${head}<p class="msg">Reading what you wear…</p></div>`;
+      if (WORN.err) return `<div class="card">${head}<p class="msg err">${H.esc(WORN.err)}</p></div>`;
+      const it = ARMC && ARMC.find(x => x.id === c.id); if (!it) return "";
+      const cur = score(WORN.worn).v, rest = WORN.worn.filter(x => x.slot !== it.slot), mine = WORN.worn.find(x => x.slot === it.slot), cv = coverOf(it);
+      const all = c.L.filter(l => l.a > 0 && l.p > 0).map(l => ({ l, gain: score(rest.concat([{ a: l.a, cv }])).v - cur })).filter(r => r.gain > 0.05);
+      const vs = mine ? `your ${H.esc(mine.it.name)} (${mine.a.toFixed(2)})` : "what you wear (nothing in this slot)";
+      if (!all.length) return `<div class="card">${head}<p class="msg">None of these listings blocks more than ${vs}.</p></div>`;
+      const steps = []; all.sort((x, y) => x.l.p - y.l.p || y.gain - x.gain).forEach(r => { if (!steps.length || r.gain > steps[steps.length - 1].gain + 1e-6) steps.push(r); });
+      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null);
+      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${steps.slice(0, 8).map(r =>
+          `<tr${r === val ? ' class="hi"' : ""}><td>${r.l.a.toFixed(2)}</td><td>${px2(r.l.p)}</td><td>${it.est ? "~" : ""}+${r.gain.toFixed(1)}%</td><td>${H.money(r.l.p / r.gain)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
     const mktUrl = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
     function upHTML() {
@@ -6611,7 +6644,7 @@
       const dl = [...deals(c).entries()].filter(([, v]) => v.ratio <= DEAL).sort((x, y) => x[1].ratio - y[1].ratio).slice(0, 8);
       const under = dl.length ? `<div class="card"><b>Underpriced</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>Usual</th><th>Below</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${dl.map(([l, v]) =>
         `<tr>${arm ? `<td>${l.a.toFixed(2)}</td>` : `<td>${fx(l.d)}</td><td>${fx(l.c)}</td>`}<td>${px2(l.p)}</td><td>${H.money(v.usual)}</td><td class="pos">−${Math.round((1 - v.ratio) * 100)}%</td>${c.bon ? `<td>${H.esc(l.b)}</td>` : ""}</tr>`).join("")}</tbody></table></div></div>` : "";
-      return sel + hero + under + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>Over best</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      return sel + hero + under + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>Over best</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>` + (arm ? upgHTML(c) : "");
     }
     function open() {
       pid = pid || (kindOf(hashId()) ? hashId() : 0);
@@ -7001,7 +7034,8 @@
           ["Cheapest at each level", "Each row is the cheapest listing with more points than the row above. Listings that cost more for less are left out"],
           ["Over best", "What each extra point costs compared with the best $/pt listing (the orange row). Lower = more armor for the extra money"],
           ["Bonus", "For gear with bonuses. $/pt doesn't count the bonus"],
-          ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Needs 9+ comparable listings"],
+          ["Underpriced", "Listings well below their usual price: each is compared with the 8 listings nearest in points with the same bonus (by $/pt). 20% or more below shows here, and as a green −% on Torn's card. Listings nobody would buy (over twice the price of one with at least as many points) don't count toward the usual price. Needs 9+ comparable listings"],
+          ["Upgrades for you (armor)", "The listings of this armor that would block more damage than the piece you wear in its slot, with the rest of your gear: how much more (+%) and the cost per +1%. Each row is cheaper than any that blocks as much; the best value is highlighted. Reads what you wear once (needs a Limited key), kept 10 minutes; same damage model as Best set and Upgrade"],
         ])],
         ["Bonus tab", gP("Pick Primary, Secondary, Melee or Armor, a bonus (armor: any bonus, or one) and an optional top price, then Find. The bonuses and the items each one appears on come from Torn's own list (kept 12 hours), so only items that can carry the bonus are read: one call per item, kept 10 minutes. Torn's API filters weapons by bonus; armor is read whole and filtered here. It ranks them by price ÷ bonus %. If Torn's list can't be read, the tab says so and falls back to the built-in weapon list (every item of the type) and armor worth $5m+ with any bonus. What the % means depends on the bonus (a chance for some, a strength for others), so compare within one bonus.")],
         ["Best set", gP("Type a budget for the whole set and tap Find. It picks the helmet, body, pants, gloves and boots that protect you most for that money, from the Item Market's listings now. Protection = armor × the share of damage covered, body part by body part. Hits to the head, throat or heart are critical and do 3.5× damage, chest, stomach and groin 2×, arms and legs 1×, hands and feet 0.7× (Torn wiki, from attack data). About 12% of hits are critical (more if the attacker has crit merits, education or an Expose weapon); the rest are spread by body area, or by your own counts from the Hits tab. Blocks = the share of all damage the set stops (an armor of 40 stops 40% of a hit it covers). Damage = the share of damage each piece covers on its own. Where two pieces cover the same part, only the better armor counts there, as in Torn. If a set costing at least 10% less gets 98% or more of that protection, a second button shows it. More money buys: for each slot, the cheapest listing that would block more than the set's piece, and how much over your budget the set would then be. Set bonuses aren't counted. ~ marks a typical coverage where Torn's item details had none. One call per armor item within 1.5× your budget (kept 10 minutes, also when you change pages), plus Torn's item list once a day. At most 75 calls a minute: if it needs more, the button shows how long it waits.")],
@@ -7102,7 +7136,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.80.0";
+  const GM_VERSION = "1.81.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

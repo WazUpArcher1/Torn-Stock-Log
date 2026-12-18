@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Gear value
 // @namespace    torn-addons-alan
-// @version      1.80.0
+// @version      1.81.0
 // @description  Price per armor, damage or accuracy point on the Item Market. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gear.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gear.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.80.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.81.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -61,17 +61,24 @@
 
     // #151 Underpriced: each listing against the 8 listings nearest in points with the same bonus (titles, not values):
     // their median $/pt × its points = its usual price. 0.8 or less of that = underpriced. Needs 9+ such listings.
+    // Listings nobody would buy don't count toward "usual": one priced over twice another with at least as many points
+    // (Dec 18: Combat Vests at 38 armor listed for $250m+ made every $4m one there look 99% off).
     const bonusKind = l => String(l.b || "").replace(/\s*-?\d+(\.\d+)?%/g, "").trim();
     function deals(c) {
       if (c.dl && c.dlW === st.wm) return c.dl;
       const out = new Map(), groups = {};
       c.L.filter(l => pts(c, l) > 0).forEach(l => (groups[bonusKind(l)] = groups[bonusKind(l)] || []).push(l));
-      Object.values(groups).forEach(G => {
+      Object.values(groups).forEach(G0 => {
+        G0.sort((x, y) => pts(c, x) - pts(c, y) || x.p - y.p);
+        const suf = []; for (let i = G0.length - 1, m = Infinity; i >= 0; i--) { suf[i] = m; m = Math.min(m, G0[i].p); } // cheapest with as many points or more
+        const G = G0.filter((l, i) => !(suf[i] < l.p / 2));
         if (G.length < 9) return;
-        G.sort((x, y) => pts(c, x) - pts(c, y));
-        G.forEach((l, i) => {
-          const near = []; let lo = i - 1, hi = i + 1; const q = pts(c, l);
-          while (near.length < 8 && (lo >= 0 || hi < G.length)) near.push(lo < 0 ? G[hi++] : hi >= G.length ? G[lo--] : q - pts(c, G[lo]) <= pts(c, G[hi]) - q ? G[lo--] : G[hi++]);
+        G0.forEach(l => {
+          const q = pts(c, l), near = []; let hi = 0; while (hi < G.length && pts(c, G[hi]) < q) hi++; let lo = hi - 1;
+          while (near.length < 8 && (lo >= 0 || hi < G.length)) {
+            const x = lo < 0 ? G[hi++] : hi >= G.length ? G[lo--] : q - pts(c, G[lo]) <= pts(c, G[hi]) - q ? G[lo--] : G[hi++];
+            if (x !== l) near.push(x);
+          }
           const r = near.map(x => x.p / pts(c, x)).sort((a, b) => a - b), med = (r[(r.length - 1) >> 1] + r[r.length >> 1]) / 2;
           out.set(l, { usual: med * q, ratio: l.p / (med * q) });
         });
@@ -239,8 +246,9 @@
           base: Number((det.base_stats || {}).armor) || 0 });
       });
       H.LS.set("tah_armcat", { v: 3, ts: Date.now(), list });
-      return list;
+      return (ARMC = list);
     }
+    let ARMC = (H.LS.get("tah_armcat", null) || {}).list || null; // the same list, for drawing
     // An item's coverage of each part (0-1), scaled so the piece alone matches Torn's coverage number.
     function coverOf(it) {
       const cv = new Float64Array(NP); let s = 0;
@@ -418,6 +426,31 @@
           value: steps.reduce((m, r) => !m || r.gain / r.x.cost > m.gain / m.x.cost ? r : m, null), ts: Date.now() });
       } catch (e) { UP.err = e.message || "Couldn't read the listings."; }
       UP.busy = false; H.rerender("armv");
+    }
+    // What you wear, for "Upgrades for you" on the Listings tab: the Upgrade tab's reading if fresh, else one call, kept 10 minutes.
+    let WORN = null, wornBusy = false;
+    async function loadWorn() {
+      if (UP && UP.worn && UP.ts && Date.now() - UP.ts < 10 * 60e3) { WORN = { ts: UP.ts, worn: UP.worn }; return; }
+      try { const w = await readWorn(); WORN = { ts: Date.now(), worn: w.worn }; }
+      catch (e) { WORN = { ts: Date.now(), worn: [], err: `Couldn't read what you're wearing: ${e.message || e}` }; }
+    }
+    // The listings of this armor that would block more damage than the piece you wear in its slot: each one cheaper than any
+    // that blocks as much (like the Upgrade tab's steps). Same damage model as Best set and Upgrade.
+    function upgHTML(c) {
+      const head = "<b>Upgrades for you</b>";
+      if ((!WORN || Date.now() - WORN.ts > 10 * 60e3) && !wornBusy) { wornBusy = true; loadWorn().then(() => { wornBusy = false; H.rerender("armv"); }); }
+      if (!WORN) return `<div class="card">${head}<p class="msg">Reading what you wear…</p></div>`;
+      if (WORN.err) return `<div class="card">${head}<p class="msg err">${H.esc(WORN.err)}</p></div>`;
+      const it = ARMC && ARMC.find(x => x.id === c.id); if (!it) return "";
+      const cur = score(WORN.worn).v, rest = WORN.worn.filter(x => x.slot !== it.slot), mine = WORN.worn.find(x => x.slot === it.slot), cv = coverOf(it);
+      const all = c.L.filter(l => l.a > 0 && l.p > 0).map(l => ({ l, gain: score(rest.concat([{ a: l.a, cv }])).v - cur })).filter(r => r.gain > 0.05);
+      const vs = mine ? `your ${H.esc(mine.it.name)} (${mine.a.toFixed(2)})` : "what you wear (nothing in this slot)";
+      if (!all.length) return `<div class="card">${head}<p class="msg">None of these listings blocks more than ${vs}.</p></div>`;
+      const steps = []; all.sort((x, y) => x.l.p - y.l.p || y.gain - x.gain).forEach(r => { if (!steps.length || r.gain > steps[steps.length - 1].gain + 1e-6) steps.push(r); });
+      const val = steps.reduce((m, r) => !m || r.gain / r.l.p > m.gain / m.l.p ? r : m, null);
+      return `<div class="card">${head}<p class="msg">${all.length} of ${c.L.length} beat ${vs}. You block ${cur.toFixed(1)}% of damage now.</p>
+        <div style="overflow-x:auto"><table><thead><tr><th>Armor</th><th>Price</th><th>Blocks</th><th>$ per +1%</th></tr></thead><tbody>${steps.slice(0, 8).map(r =>
+          `<tr${r === val ? ' class="hi"' : ""}><td>${r.l.a.toFixed(2)}</td><td>${px2(r.l.p)}</td><td>${it.est ? "~" : ""}+${r.gain.toFixed(1)}%</td><td>${H.money(r.l.p / r.gain)}</td></tr>`).join("")}</tbody></table></div></div>`;
     }
     const mktUrl = it => `https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${it.id}&itemName=${encodeURIComponent(it.name)}&itemType=Defensive`;
     function upHTML() {
@@ -668,7 +701,7 @@
       const dl = [...deals(c).entries()].filter(([, v]) => v.ratio <= DEAL).sort((x, y) => x[1].ratio - y[1].ratio).slice(0, 8);
       const under = dl.length ? `<div class="card"><b>Underpriced</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>Usual</th><th>Below</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${dl.map(([l, v]) =>
         `<tr>${arm ? `<td>${l.a.toFixed(2)}</td>` : `<td>${fx(l.d)}</td><td>${fx(l.c)}</td>`}<td>${px2(l.p)}</td><td>${H.money(v.usual)}</td><td class="pos">−${Math.round((1 - v.ratio) * 100)}%</td>${c.bon ? `<td>${H.esc(l.b)}</td>` : ""}</tr>`).join("")}</tbody></table></div></div>` : "";
-      return sel + hero + under + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>Over best</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+      return sel + hero + under + `<div class="card"><b>Cheapest at each ${arm ? "armor" : what(c)} level</b><div style="overflow-x:auto"><table><thead><tr>${arm ? "<th>Armor</th>" : "<th>Dmg</th><th>Acc</th>"}<th>Price</th><th>$/pt</th><th>Over best</th>${c.bon ? "<th>Bonus</th>" : ""}</tr></thead><tbody>${rows}</tbody></table></div></div>` + (arm ? upgHTML(c) : "");
     }
     function open() {
       pid = pid || (kindOf(hashId()) ? hashId() : 0);
