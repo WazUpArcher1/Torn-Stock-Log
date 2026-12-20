@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Island lease
 // @namespace    torn-addons-alan
-// @version      1.81.1
+// @version      1.81.2
 // @description  Private Islands for rent with an airstrip: cost per day and per happy. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-island.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-island.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.81.1";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.81.2";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {

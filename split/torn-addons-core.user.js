@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons Core
 // @namespace    torn-addons-alan
-// @version      1.81.1
+// @version      1.81.2
 // @description  The base for the separate Torn Addons tools: API key, shared API budget, menu, Guide and Settings. Install it plus the tools you want.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
@@ -683,7 +683,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.81.1";
+  const GM_VERSION = "1.81.2";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

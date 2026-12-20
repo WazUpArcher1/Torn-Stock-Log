@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.81.1
+// @version      1.81.2
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -621,23 +621,29 @@
           // Snapshot history: [t, {id: [success, total, nerve, skill]}], one every 6 h at most, 30 days kept.
           let hist = LS.get("tmt_crime_hist", []).filter(h => cache.ts - h.t < 30 * 864e5);
           const snap = {};
-          Object.entries(CRIMES).forEach(([id, c]) => { const x = crimes[id]; if (x) snap[id] = [x.success, x.total, x.nerve, Number(ps0[c.skill]) || x.skill || 0]; });
+          // Skill: Torn's crime stats give it with decimals, your personal stats may give a whole number; the decimals win
+          // when they agree (a whole number moves too seldom to measure gains over a few dozen attempts).
+          const skillOf = (c, x) => { const pv = Number(ps0[c.skill]) || 0, cv = x && x.skill != null ? Number(x.skill) : NaN;
+            return cv % 1 && (!pv || (cv >= pv - 0.01 && cv < pv + 1)) ? cv : pv || (cv > 0 ? cv : 0); };
+          Object.entries(CRIMES).forEach(([id, c]) => { const x = crimes[id]; if (x) snap[id] = [x.success, x.total, x.nerve, skillOf(c, x)]; });
           if (!hist.length || cache.ts - hist[hist.length - 1].t > 216e5) { hist.push({ t: cache.ts, c: snap }); LS.set("tmt_crime_hist", hist.slice(-120)); }
           const model = {};
           Object.entries(CRIMES).forEach(([id, c]) => {
             const x = crimes[id] || { success: 0, total: 0, nerve: 0 };
-            const skill = Number(ps0[c.skill]) || x.skill || 0;
+            const skill = skillOf(c, x);
             const per = x.total >= 5 && x.nerve > 0 ? x.nerve / x.total : (c.def || null);
             let rate = x.total >= MIN_ATTEMPTS_FOR_RATE && x.success > 0 ? x.success / x.total : null, rateSrc = rate ? "all-time" : null;
             let gain = x.total >= MIN_ATTEMPTS_FOR_RATE && skill > 1 ? (skill - 1) / x.total : null, gainSrc = gain ? "all-time" : null, gainR = null, sMid = null, dS = 0;
-            for (let i = hist.length - 1; i >= 0; i--) {
+            // Recent success rate: since the newest snapshot 20+ attempts back. Recent skill gain: since the newest snapshot
+            // far enough back for the skill to have moved measurably (1+ point when both readings have decimals, else 5+)
+            // over 50+ attempts. Before Dec 19 it used the same 20 attempts, and a stretch like that, whose skill moved by a
+            // whole-number tick or hardly at all, made skill honors jump (Pay Dirt: from next up to day 150 between opens).
+            let rateDone = false, gainDone = false;
+            for (let i = hist.length - 1; i >= 0 && !(rateDone && gainDone); i--) {
               const b = hist[i].c[id]; if (!b) continue;
-              const dT = x.total - b[1];
-              if (dT >= MIN_ATTEMPTS_FOR_RATE) {
-                if (x.success - b[0] > 0) { rate = (x.success - b[0]) / dT; rateSrc = "recent"; }
-                if (skill - b[3] > 0) { gain = (skill - b[3]) / dT; gainSrc = "recent"; gainR = gain; sMid = (skill + b[3]) / 2; dS = skill - b[3]; }
-                break;
-              }
+              const dT = x.total - b[1], d = skill - b[3];
+              if (!rateDone && dT >= MIN_ATTEMPTS_FOR_RATE) { rateDone = true; if (x.success - b[0] > 0) { rate = (x.success - b[0]) / dT; rateSrc = "recent"; } }
+              if (!gainDone && dT >= 50 && d >= (skill % 1 && b[3] % 1 ? 1 : 5)) { gainDone = true; gain = d / dT; gainSrc = "recent"; gainR = gain; sMid = (skill + b[3]) / 2; dS = d; }
             }
             model[c.k] = { id: +id, k: c.k, name: c.name, cat: c.cat, route: c.route, skill, per, measured: x.total >= 5 && x.nerve > 0, rate, rateSrc, gain, gainSrc, gainR, sMid, dS, total: x.total, success: x.success, nerve: x.nerve };
           });
@@ -7153,7 +7159,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.81.1";
+  const GM_VERSION = "1.81.2";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
