@@ -57,7 +57,7 @@
           tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 80,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
-          blacklist: [], until: "23:00", from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
+          blacklist: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
         };
         let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
         cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
@@ -895,7 +895,7 @@
         // Sell rate and restock timing come from this device's log once it has watched the item restock; until
         // then from the outside sources (Prombot's next restock, the community model), marked ext / rateExt.
         // win (optional): flying hours as minutes from now, { min: earliest take-off, max: latest take-off that
-        // still gets you home by the plan's end }. A departure is never suggested outside them.
+        // still gets you home (or abroad, with Last trip lands: Abroad) by the plan's end }. A departure is never suggested outside them.
         // #110 How long a restock usually lasts before it sells out, in minutes, best source first:
         // 1) your log saw restocks run out, 2) usual restock size ÷ sell rate (your log or the community model),
         // 3) share of time in stock × restock cycle (needs a log at least one cycle long), 4) a tenth of the cycle.
@@ -992,7 +992,7 @@
           if (p.kind === "timed") {
             const what = r.it.qty > 0 ? `${qty} left${p.out != null ? `, likely gone by ${at(Math.max(0, p.out))}` : ""}.` : p.overdue ? "Sold out, restock due any time." : "Sold out.";
             const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}${p.cyc ? ` ±${Math.max(1, Math.round(p.cyc.err))} min` : ""}.`;
-            if (p.after) return `${what} ${when}<br>That's outside your flying hours (home by ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
+            if (p.after) return `${what} ${when}<br>That's outside your flying hours (${endWord()} ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
             const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
             return `${what} ${when}<br>${go}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
           }
@@ -1029,7 +1029,7 @@
                 <div class="r2">${timingText(r, s)}</div>
                 ${can || on ? `<div class="acts" style="margin-top:8px"><button type="button" data-a="depart" data-code="${r.code}" data-id="${r.it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "Alert set ✓" : "Alert me when it's time"}</button></div>` : ""}</div>`;
             }).join("")}</div>
-            <p class="msg">${timingHours() ? `Flying hours: ${(() => { const f = flyHours(s); return `${f.start - nowSec() < 60 ? "now" : clock(f.start)} to home by ${clock(f.end)}`; })()}.` : "Any hour (plan hours are off in ⚙)."}</p>`;
+            <p class="msg">${timingHours() ? `Flying hours: ${(() => { const f = flyHours(s); return `${f.start - nowSec() < 60 ? "now" : clock(f.start)} to ${endWord()} ${clock(f.end)}`; })()}.` : "Any hour (plan hours are off in ⚙)."}</p>`;
         }
         // Depart alerts: a banner on any Torn page when it's time to leave (only while you're in Torn).
         let depEl = null; const depFired = {};
@@ -1379,6 +1379,10 @@
           ["swiss", "swi"], ["switzerland", "swi"], ["japan", "jap"], ["chinese", "chi"], ["china", "chi"], ["emirat", "uae"], ["uae", "uae"], ["south africa", "sou"]];
         const placeIn = d => { d = String(d || "").toLowerCase(); const m = PLACE.find(([k]) => d.includes(k)); return m ? m[1] : null; };
 
+        // Dec 22: the "Fly until" time is when the last trip lands back in Torn (default), or, with "Last trip lands"
+        // set to Abroad, when it lands abroad: you fly home after that (overnight, say) and sell when you're back.
+        const endsAbroad = () => cfg.untilAbroad === true || cfg.untilAbroad === "1";
+        const endWord = () => endsAbroad() ? "land abroad by" : "home by";
         // Flying hours: from when you can next take off (now, your "From" time, or when you're back home) until
         // the "Fly until" time. Same rules as the plan below.
         function flyHours(s, anyTime) { // anyTime: ignore the "From" time (you still can't leave before you're home)
@@ -1402,10 +1406,11 @@
         const timingHours = () => cfg.timingHours !== false;
         const flyWin = (code, s, strict) => {
           const any = !strict && !timingHours(), f = flyHours(s, any), now = Date.now() / 1000;
-          return { min: Math.max(0, (f.start - now) / 60), max: any ? Infinity : (f.end - now) / 60 - tripMin(code, s) };
+          return { min: Math.max(0, (f.start - now) / 60), max: any ? Infinity : (f.end - now) / 60 - (endsAbroad() ? oneWay(code, s) : tripMin(code, s)) };
         };
 
-        // Plan: the most profit you can make before your end time, coming back to Torn.
+        // Plan: the most profit you can make before your end time, coming back to Torn (or with the last trip landing
+        // abroad by then, if you chose that: its flight home and the time after your end time don't count against it).
         function plan(s) {
           const w = where(), now = Date.now() / 1000;
           const steps = [];
@@ -1534,10 +1539,10 @@
           });
           fixed.sort((a, b) => a.leave - b.leave);
           const keep = [];
-          fixed.forEach(f => { const last = keep[keep.length - 1]; if (f.back > end + 30 || (last && f.leave < last.back)) dropped.push(f); else keep.push(f); });
+          fixed.forEach(f => { const last = keep[keep.length - 1]; if ((endsAbroad() ? f.abroad : f.back) > end + 30 || (last && f.leave < last.back)) dropped.push(f); else keep.push(f); });
           // Values use each item's usual availability (later trips can't use today's live stock).
           // Later trips can't use today's live stock, so an item sold out right now still counts (at its usual odds).
-          const opts = enabledCountries().map(c => withOut(withRisk(anyStock(() => loadout(c, s)), s, 60), s)).filter(t => val(t) > 0 && t.mins <= W);
+          const opts = enabledCountries().map(c => withOut(withRisk(anyStock(() => loadout(c, s)), s, 60), s)).filter(t => val(t) > 0 && (endsAbroad() ? oneWay(t.code, s) : t.mins) <= W);
           // #91 Restock timing. For a trip whose main item restocks on a pattern (your log or the community
           // model), its odds depend on when you land: high just after a restock, low once it usually sells out.
           // Each step picks the best profit per minute among: leave now, or wait so you land just after the next
@@ -1554,12 +1559,17 @@
           // plan the rest of the day around it. The pick lapses once its trips should be over.
           const fp = cfg.firstPick && cfg.firstPick.until > now && enabledCountries().includes(cfg.firstPick.code) ? cfg.firstPick : null;
           let forcedLeft = fp ? Math.max(1, Number(fp.n) || 1) : 0;
-          const schedule = (t0, gapEnd) => {
+          const schedule = (t0, gapEnd, last) => {
             const out = []; let t = t0;
+            // A trip leaving at dep that takes len seconds: does it fit before gapEnd, and how much of the window it uses.
+            // The day's last gap with "land abroad": only the flight out must land in time; later time is free.
+            const ab = last && endsAbroad();
+            const fits = (o, dep, len) => ab ? dep + oneWay(o.code, s) * 60 <= gapEnd : dep + len <= gapEnd;
+            const inWin = (o, dep, len) => ab ? Math.max(oneWay(o.code, s) * 60, Math.min(len, gapEnd - dep)) : len;
             for (let guard = 0; guard < 200 && t < gapEnd; guard++) {
               if (forcedLeft > 0) {
                 const o = opts.find(x => x.code === fp.code) || withOut(withRisk(anyStock(() => loadout(fp.code, s)), s, 60), s);
-                if (o && o.mins && t + o.mins * 60 <= gapEnd) {
+                if (o && o.mins && fits(o, t, o.mins * 60)) {
                   const r = valAt(o, t), ow = oneWay(o.code, s) * 60;
                   const step = { code: o.code, leave: t, abroad: t + ow, back: t + spanMin(r.l) * 60, l: r.l, wait: 0, picked: true };
                   if (r.live) step.now = r.l;
@@ -1569,17 +1579,17 @@
               }
               let best = null;
               const consider = (v, span, first) => { if (v > 0 && span > 0 && (!best || v / span > best.v / best.span)) best = { v, span, first }; };
-              const nowV = opts.map(o => t + o.mins * 60 <= gapEnd ? valAt(o, t) : null);
+              const nowV = opts.map(o => fits(o, t, o.mins * 60) ? valAt(o, t) : null);
               opts.forEach((o, i) => {
-                if (nowV[i] && t + spanMin(nowV[i].l) * 60 <= gapEnd) consider(nowV[i].v, spanMin(nowV[i].l) * 60, { o, dep: t, r: nowV[i] });
+                if (nowV[i] && fits(o, t, spanMin(nowV[i].l) * 60)) consider(nowV[i].v, inWin(o, t, spanMin(nowV[i].l) * 60), { o, dep: t, r: nowV[i] });
                 const cy = safe() && o.risk ? cyc(o.code, o.risk.top.it) : null; if (!cy) return;
                 const nl = nextLand(cy, t + oneWay(o.code, s) * 60); if (!nl) return;
                 const dep = nl.land - oneWay(o.code, s) * 60;
-                if (dep - t < 5 * 60 || dep - t > cy.C || dep + o.mins * 60 > gapEnd) return;
+                if (dep - t < 5 * 60 || dep - t > cy.C || !fits(o, dep, o.mins * 60)) return;
                 const r = valAt(o, dep); if (!r.l.picks.some(p => p.it.id === o.risk.top.it.id)) return; // still unlikely: not worth timing
                 const timed = { o, dep, r, restock: nl.restock };
-                consider(r.v, dep - t + spanMin(r.l) * 60, timed);
-                opts.forEach((f, k) => { if (nowV[k] && spanMin(nowV[k].l) * 60 <= dep - t) consider(nowV[k].v + r.v, dep - t + spanMin(r.l) * 60, { o: f, dep: t, r: nowV[k] }); });
+                consider(r.v, dep - t + inWin(o, dep, spanMin(r.l) * 60), timed);
+                opts.forEach((f, k) => { if (nowV[k] && spanMin(nowV[k].l) * 60 <= dep - t) consider(nowV[k].v + r.v, dep - t + inWin(o, dep, spanMin(r.l) * 60), { o: f, dep: t, r: nowV[k] }); });
               });
               if (!best) break;
               const f = best.first, ow = oneWay(f.o.code, s) * 60;
@@ -1592,7 +1602,7 @@
           };
           let t = start, idle = 0;
           keep.concat([null]).forEach(f => {
-            const gapEnd = f ? f.leave : end, r = schedule(t, gapEnd);
+            const gapEnd = f ? f.leave : end, r = schedule(t, gapEnd, !f);
             r.out.forEach(x => { x.spare = r.spare; steps.push(x); t = x.back; });
             if (f) { steps.push(f); t = f.back; } else idle = r.spare;
           });
@@ -2451,10 +2461,11 @@
           }).join("");
           return `${modeHTML()}${destHTML(s)}<div class="card"><div class="fg">
               <label for="ttp-from">From<span class="h">${cfg.from ? "Tap Now to start from now again" : "Starting now. Pick a time to start later"}</span></label><span class="fx">${cfg.from ? '<button type="button" data-a="fromnow">Now</button>' : ""}<input id="ttp-from" type="time" value="${esc(cfg.from)}" data-f="from" aria-label="Start time"></span>
-              <label for="ttp-until">Fly until<span class="h">${cfg.tct ? "Torn time (TCT)" : "Your local time"}; last trip lands by then</span></label><input id="ttp-until" type="time" value="${esc(cfg.until)}" data-f="until">
+              <label for="ttp-until">Fly until<span class="h">${cfg.tct ? "Torn time (TCT)" : "Your local time"}</span></label><input id="ttp-until" type="time" value="${esc(cfg.until)}" data-f="until">
+              <label for="ttp-untilAbroad">Last trip lands<span class="h">${endsAbroad() ? "Abroad by then; you fly home after" : "Back in Torn by then"}</span></label><select id="ttp-untilAbroad" data-f="untilAbroad"><option value=""${endsAbroad() ? "" : " selected"}>In Torn</option><option value="1"${endsAbroad() ? " selected" : ""}>Abroad</option></select>
             </div></div>
             <div class="hero"><div><div class="big">${short(p.total)}</div><div class="sub">${safe() ? "expected, " : ""}${p.steps.length} trip${p.steps.length === 1 ? "" : "s"}</div></div>
-              <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
+              <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})${(() => { const b = p.steps.length ? p.steps[p.steps.length - 1].back : 0; return b > p.end + 60 ? `, home ${clock(b)}` : ""; })()}<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
             ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
             ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No ${safe() ? `trip with items at least ${Math.round(sureMin() * 100)}% likely to be there` : "profitable round trip"} fits before ${clock(p.end)}. Try ${safe() ? "more countries, a later end time, or a lower <b>Plan: how sure</b> in ⚙" : "a later end time"}.</p>`}
             ${p.steps.length && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}`;
