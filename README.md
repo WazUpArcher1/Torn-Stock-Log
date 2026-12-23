@@ -6,8 +6,8 @@ Userscripts and an always-on logger for [Torn](https://www.torn.com), used in To
 
 | Path | What it is |
 |---|---|
-| `torn-addons.user.js` | **The hub** (the file Torn PDA installs): Merit tracker, Travel planner, Gym (train and happy jump), Island lease finder, Bazaar helper, Gear value, and a Guide. **Built from `src/hub`, don't edit it by hand.** |
-| `split/` | **The same hub as separate scripts**, for people who want only some tools: install `torn-addons-core.user.js` plus any of `-merits`, `-travel`, `-gym`, `-island`, `-bazaar`, `-gear` (each `.user.js`). Each tool joins the core's menu, whichever loads first. Built from `src/hub` too. |
+| `torn-addons.user.js` | **The hub** (the file Torn PDA installs): Merit tracker, Travel planner, Gym (train and happy jump), Island lease finder, Bazaar helper, Gear value, Open or sell, and a Guide. **Built from `src/hub`, don't edit it by hand.** |
+| `split/` | **The same hub as separate scripts**, for people who want only some tools: install `torn-addons-core.user.js` plus any of `-merits`, `-travel`, `-gym`, `-island`, `-bazaar`, `-gear`, `-open` (each `.user.js`). Each tool joins the core's menu, whichever loads first. Built from `src/hub` too. |
 | `src/hub/` | The hub's source, one file per part, joined in name order: `00-header`, `10-core` (API queue, storage, panels, banners), `20-merit`, `30-travel`, `40-gym`, `50-island`, `60-bazaar`, `70-gear`, `80-menu`, `85-guide`, `99-start`. |
 | `build.mjs` | Joins `src/hub` into `torn-addons.user.js`, and writes the separate scripts in `split/`. `node build.mjs` builds it, `node build.mjs --check` checks it's up to date. Both fail if the version in the header and `GM_VERSION` (in the Guide part) don't match. |
 | `torn-war-radar.user.js` | War Radar, a separate userscript (one file). |

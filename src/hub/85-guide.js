@@ -203,6 +203,25 @@
         ["Hits", gP("Counts where hits land in your fights, from Torn's attack logs: your attacks and defends, and anyone else's hits in them. One call per fight, 100 fights per tap (newest first, then older ones), counts kept on this device; needs a Limited key. Attacking / Defending = hits on you in fights you started / were attacked in; Land = how many of their swings hit you. Best set and Upgrade use your counts once 200 hits are in: your crit rate from hits on you while defending (once 100; the players you pick to attack are usually weaker), and where hits land from all of them. Used = the share of hits each part gets in those tools now.")],
         ["API use", gP("Up to 10 calls when you open an armor or weapon (Torn's listings, page by page), at most once a minute per item; any key works. Each card's $/pt comes from the card's own price and stats, checked against those listings. Closing the banner keeps it closed for that item until you reload; More, or the menu, opens the panel.")],
       ] },
+    { id: "open", icon: "🎁", name: "Open or sell",
+      intro: "Is a pack, cache, box or wallet worth more opened than sold? Uses the odds Torn publishes (Rules → Odds disclosure) and Torn's market values. You open and sell on Torn yourself.",
+      s: [
+        ["The table", gT([
+          ["Sell", "The item's market value, less the Item Market fee (the travel planner's Market tax %, 5%)"],
+          ["Open", "What opening one gives on average: each item's chance × amount × market value, less the fee. Cash and points pay no fee; points at the points market's lowest price"],
+          ["Gain", "Open − Sell for one item, and as a %. Green = opening pays on average. Sorted best first"],
+          ["~", "Some contents have no market value, or their name didn't match Torn's item list, so Open is a little low. They show as — in the details"],
+        ])],
+        ["Details (tap a row)", gT([
+          ["Beats selling", "For boxes with one item inside: how often that item is worth more than selling the box. A box can pay on average and still lose most of the time (an Armor Cache's red pieces are 1 in 100)"],
+          ["Lowest price now", "One lookup of the cheapest Item Market listing: what buying one to open makes on average"],
+          ["Inside", "Each item's chance of at least one (×N = how many when it drops), what one is worth and what it adds to Open, biggest first. A box inside a box counts at whichever is worth more, opened or sold"],
+        ])],
+        ["Good to know", gP("Market value is Torn's average sale price. Weapons and armor from caches have random quality, so one result can be worth far more or less. Some clothing rarely sells, so its market value can be old. Keg of Beer counts about 79 glasses (1 in 80 uses finds it empty). Christmas Cracker: you win half the time; the loser loses 5% happy. Collectible Cache draws from the 50 least-circulated collectibles, read from Torn once a day.")],
+        ["Not comparable", gP("Donator Pack, Lottery Voucher, Casino Pass, Resupply Box and the Arca Fortunae give things that can't be sold (donator days, lotto tickets, casino tokens, ammo, Halloween treats), so they're listed with what opening gives instead of a gain.")],
+        ["Rewards", gP("What a referral reward (each time a player you referred reaches level 10, 20 … 100) and the monthly subscriber items are worth on average at today's prices. Packs among them count opened when that's worth more.")],
+        ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Lowest price now is 1 call.")],
+      ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
       s: [
@@ -296,7 +315,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.82.0";
+  const GM_VERSION = "1.83.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
