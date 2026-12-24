@@ -376,15 +376,20 @@
           if (force || !cache || Date.now() - cache.ts > 216e5 || cache.sig !== sig) {
             const crimes = {}, old = (cache && cache.crimes) || {};
             let ok = true, missed = 0;
-            for (const id of Object.keys(CRIMES)) {
+            const readOne = async id => {
+              if (!ok) return;
               try {
                 const d = await api("v2/user/" + id + "/crimes");
                 const c = d.crimes || d, at = c.attempts || {};
                 crimes[id] = { success: Number(at.success) || 0, total: Number(at.total) || 0, nerve: Number(c.nerve_spent) || 0, skill: c.skill != null ? Number(c.skill) : undefined };
-              } catch (e) { if (e.code === 2 || e.code === 5 || e.code === 16) { ok = false; break; } if (old[id]) crimes[id] = old[id]; missed++; }
-            }
+              } catch (e) { if (e.code === 2 || e.code === 5 || e.code === 16) { ok = false; return; } if (old[id]) crimes[id] = old[id]; missed++; }
+            };
+            // The first on its own (a key that can't read them stops here), then the rest together.
+            const ids = Object.keys(CRIMES); await readOne(ids[0]); await Promise.all(ids.slice(1).map(readOne));
             // a crime that couldn't be read keeps its last numbers (instead of dropping out of the plan until the next read)
-            if (ok || !cache) { cache = { ts: Date.now(), crimes, sig: missed ? "retry" : sig }; LS.set("tmt_crimes13", cache); } // "retry": read again next time
+            // "retry": read again next time, up to 3 times (a crime Torn never answers for would cost 13 calls on every open)
+            const tries = missed ? (cache && cache.want === sig ? Number(cache.tries) || 0 : 0) + 1 : 0;
+            if (ok || !cache) { cache = { ts: Date.now(), crimes, sig: missed && tries < 3 ? "retry" : sig, want: sig, tries }; LS.set("tmt_crimes13", cache); }
           }
           const crimes = cache.crimes || {};
           const ps0 = ctx.ps || {};
@@ -1260,9 +1265,10 @@
             if (!u) throw new Error("Couldn't read your awards with this key.");
             const hH = awardedMap(u.honors_awarded, u.honors_time), hM = awardedMap(u.medals_awarded, u.medals_time);
             player = { name: u.name, id: u.player_id };
-            const ctx = { ps: u.personalstats || null, prof: u, edu: await eduList() };
+            const [edu, merits] = await Promise.all([eduList(), loadMerits(u)]);
+            const ctx = { ps: u.personalstats || null, prof: u, edu };
             ctx.perksCount = PERK_LISTS.some(l => Array.isArray(u[l])) ? PERK_LISTS.reduce((n, l) => n + (Array.isArray(u[l]) ? u[l].length : 0), 0) : undefined;
-            ctx.merits = await loadMerits(u);
+            ctx.merits = merits;
             if (ctx.ps) recordNetworth(ctx.ps.networth);
             lastCtx = ctx;
             ctx.rates = ctx.ps ? await loadRates(ctx, hH, hM, force) : {};

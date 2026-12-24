@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War Radar
 // @namespace    alan.torn.warradar
-// @version      1.14.0
+// @version      1.14.1
 // @description  Shows each enemy's hospital timer and whereabouts right on Torn's war, faction and profile pages, with a ☆ to watch a target and an alert just before they leave hospital.
 // @author       Alan (with Claude)
 // @match        https://www.torn.com/*
@@ -53,7 +53,7 @@
   "use strict";
   if (window.__twrLoaded) return;
   window.__twrLoaded = true;
-  document.documentElement.dataset.twr = "1.14.0"; // lets the Torn Addons menu show the radar's switch (never a button)
+  document.documentElement.dataset.twr = "1.14.1"; // lets the Torn Addons menu show the radar's switch (never a button)
 
   // ---------- Storage, key, API ----------
   const PDA_KEY = "###PDA-APIKEY###";
@@ -124,7 +124,6 @@
   const FLY = { mexico: 25, "cayman islands": 33, canada: 39, hawaii: 127, "united kingdom": 151, argentina: 158, switzerland: 166, japan: 213, china: 229, "united arab emirates": 257, uae: 257, "south africa": 281 };
   const flagOf = at => FLAG[String(at).toLowerCase()] || "";
   const code3 = at => CODE[String(at).toLowerCase()] || String(at).slice(0, 3).toUpperCase();
-  const placeRaw = desc => trip(desc).at;
   const place = desc => { const p = trip(desc).at; return SHORT[p.toLowerCase()] || p; };
   const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   const attackUrl = id => "https://www.torn.com/loader.php?sid=attack&user2ID=" + id;
@@ -971,7 +970,7 @@
       if (mode() === "off") throw "sleep";                                   // no calls at all
       // Wars only: is there a war? Every 30 minutes (every 5 on the war page). Nothing else until there is.
       if (mode() === "war") await loadWar(false, warLive() ? 2 * 60e3 : page().kind === "war" ? 5 * 60e3 : 30 * 60e3);
-      if (!active()) throw "sleep";
+      if (!active()) { await lastAttacks(); throw "sleep"; }
       const pg = page(), every = Math.max(15, Number(st.every) || 30) * 1000, want = new Set();
       if (st.on || pg.kind === "war" || nxOpen()) { if (!st.fid) await loadWar(false, warLive() ? 2 * 60e3 : 5 * 60e3); const e = enemyId(); if (e) want.add(e); }
       if (pg.kind === "faction" && pg.fid) want.add(pg.fid);
@@ -986,8 +985,7 @@
       for (const fid of want) if (Date.now() - LS.get("twr_last_" + fid, 0) >= every) await pollFaction(fid);
       await checkHomes();
       // Your faction's attacks, for the Summary (during the war, and for 6 hours after it ends)
-      if (warLive()) await pollAttacks(war).catch(() => {});
-      else { const lw = LS.get("twr_lastwar", null); if (lw && lw.end && now() - lw.end < 6 * 3600) await pollAttacks(lw).catch(() => {}); }
+      if (warLive()) await pollAttacks(war).catch(() => {}); else await lastAttacks();
       await loadRemote().catch(() => {});
       { const e2 = enemyId(); if (e2 && facs[e2]) await loadFF(e2).catch(() => {}); }
       await loadLists(false).catch(() => {}); // #162
@@ -995,6 +993,11 @@
     } catch (e) { err = e === "sleep" ? "" : e.message; }
     busy = false;
     paint();
+  }
+  // The attacks made just before a war's end, for its Summary: read for up to 6 hours after, also when the radar is asleep again.
+  async function lastAttacks() {
+    const lw = LS.get("twr_lastwar", null);
+    if (lw && lw.end && lw.end <= now() && now() - lw.end < 6 * 3600) await pollAttacks(lw).catch(() => {});
   }
   // Asleep: take every mark off the page, so Torn's own Status cells show again.
   function clearUI() {
@@ -1292,7 +1295,7 @@
     const me = myFid(); if (!w || !w.enemy || !w.start || w.start > now() || !me) return;
     const k = keyOf(w), A = attFor(k) || { from: w.start, ids: [], m: {}, n: 0 };
     const end = w.end && w.end <= now() ? w.end : 0;
-    if (attBusy[k] || A.done || (A.err && Date.now() - A.errAt < 60 * 60e3) || Date.now() - (A.at || 0) < (end ? 20e3 : 2 * 60e3)) return;
+    if (attBusy[k] || A.done || (A.err && Date.now() - A.errAt < 60 * 60e3) || Date.now() - (A.at || 0) < 2 * 60e3) return;
     attBusy[k] = true;
     let from = Math.max(w.start, A.from || 0);
     for (let pg = 0; pg < 10; pg++) {

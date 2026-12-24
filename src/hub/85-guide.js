@@ -79,7 +79,7 @@
             ["hide", "Leaves the item out (unhide in ⚙)"],
           ])
           + gP("<b>Export</b> (Count exports on): buy on the Item Market, sell to this country's shop on the way out. Only listings cheaper than the shop pays count, so Market is your real average cost. Unchecked = a guess until you tap Refresh market prices, and isn't counted; neither is an export only one cheap listing pays for. Checked listings count for 5 minutes.")],
-        ["Timing tab", gP("When to leave to land just after a restock, for the best two items per country: Leave now, Leave 3:40, In stock, You're here or Can't time yet. Land after restock sets how many minutes after it you land; below 0 lands early and waits. Alert me when it's time puts a banner on any Torn page (Departure alert lead in ⚙ sets how early) and adds the trip to the Plan. Times are estimates from your stock history.")],
+        ["Timing tab", gP("When to leave so the item is most likely there when you land, for the best two items per country: Leave now, Leave 3:40, In stock, You're here or Can't time yet. The % is measured on your log: of the past times it sold out, how often it was in stock that long after. That's often some way after the expected restock, since restocks come early or late. Land after restock: blank does this; a number lands that many minutes after the expected restock instead (below 0 = land early and wait). Alert me when it's time puts a banner on any Torn page (Departure alert lead in ⚙ sets how early) and adds the trip to the Plan. Times are estimates from your stock history.")],
         ["Hidden restock cycle", gP("Some items sell out within minutes of a restock (Xanax in Japan), so the stock log, which reads the stock about every 5 minutes, sees only some of their restocks and their timing looks random. When the gaps between the restocks it did see are whole multiples of one cycle (Japan Xanax: about 2h06m), the planner predicts the next restocks from the last one seen, with an error (±N min) measured on your log, and only as far ahead as that stays within 15 minutes (about 4 cycles). The Timing tab and the Plan then land you that error plus 3 minutes before the restock, to wait for it in the shop.")],
         ["Plan tab", gP("Your trips from From until Fly until, back to back: the total, profit per hour of flying, time in the air and the most cash a trip needs. Last trip lands: In Torn = every trip is home by Fly until; Abroad = the last trip only has to land abroad by then (you fly home after, overnight say, and sell when you're back), so a long trip can end the day. The Timing tab's take-off times follow the same choice.")
           + gT([
@@ -89,9 +89,9 @@
             ["Alert set", "Timed to a Timing alert's restock; the rest of the day fits around it"],
             ["Left out", "Better items skipped because they're unlikely to be there"],
           ])
-          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. Only the next trip uses live stock. Later restocks count as less likely, except a trip timed to a steady restock your log predicts well (like Bearer Bonds): it keeps the next restock's odds, since you time each one from the latest restock. Later take-off times are estimates.")],
+          + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. The odds come from the log: how fast it's selling now, and how often it was in stock that long after selling out. The further ahead, the closer they get to the item's average, except for a trip timed to a steady restock (like Bearer Bonds): it keeps those odds, since you time each one from the latest sell-out when you go. Later take-off times are estimates.")],
         ["In the foreign shop", gP("Only on the shop page. The shop helper follows the Plan tab's Buy here step: it outlines the planned items (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. It reads the stock off the shelf first. When the plan waits for a restock, the box says how long and the item reads After restock: N. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool).")],
-        ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
+        ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Restocks can come at any minute (checked on 3,710 of them), not on quarter hours. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
         ["Settings (⚙)", gT([
           ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
           ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it"],
@@ -214,13 +214,13 @@
         ])],
         ["Details (tap a row)", gT([
           ["Beats selling", "For boxes with one item inside: how often that item is worth more than selling the box. A box can pay on average and still lose most of the time (an Armor Cache's red pieces are 1 in 100)"],
-          ["Lowest price now", "One lookup of the cheapest Item Market listing: what buying one to open makes on average"],
-          ["Inside", "Each item's chance of at least one (×N = how many when it drops), what one is worth and what it adds to Open, biggest first. A box inside a box counts at whichever is worth more, opened or sold"],
+          ["Check live prices", "Looks up the cheapest Item Market listing of the box and of what's inside (the number = calls, one each; at most 13), then uses those for 15 minutes, marked live. Also shows what buying one to open makes. Weapons and armor inside keep Torn's market value: their cheapest listing is the worst quality"],
+          ["Inside", "Each item's chance of at least one (×N = how many when it drops), what you'd keep for one after the market fee and what it adds to Open, biggest first. A box inside a box counts at whichever is worth more, opened or sold"],
         ])],
-        ["Good to know", gP("Market value is Torn's average sale price. Weapons and armor from caches have random quality, so one result can be worth far more or less. Some clothing rarely sells, so its market value can be old. Keg of Beer counts about 79 glasses (1 in 80 uses finds it empty). Christmas Cracker: you win half the time; the loser loses 5% happy. Collectible Cache draws from the 50 least-circulated collectibles, read from Torn once a day.")],
+        ["Good to know", gP("Market value is Torn's average sale price, so it trails the live price: tap Check live prices before you decide. Weapons and armor from caches have random quality, so one result can be worth far more or less. Some clothing rarely sells, so its market value can be old. Keg of Beer counts about 79 glasses (1 in 80 uses finds it empty). Christmas Cracker: you win half the time; the loser loses 5% happy. Collectible Cache draws from the 50 least-circulated collectibles, read from Torn once a day.")],
         ["Not comparable", gP("Donator Pack, Lottery Voucher, Casino Pass, Resupply Box and the Arca Fortunae give things that can't be sold (donator days, lotto tickets, casino tokens, ammo, Halloween treats), so they're listed with what opening gives instead of a gain.")],
         ["Rewards", gP("What a referral reward (each time a player you referred reaches level 10, 20 … 100) and the monthly subscriber items are worth on average at today's prices. Packs among them count opened when that's worth more.")],
-        ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Lowest price now is 1 call.")],
+        ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Check live prices is 1 call per item.")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
@@ -286,11 +286,25 @@
     return `<div class="tool radar"><span class="ic">🎯</span><span class="tx"><b>War Radar</b><small>${msg}</small>
       <span class="seg" role="radiogroup" aria-label="War Radar">${[["war", "Wars only"], ["always", "Always"], ["off", "Off"]].map(([k, l]) => `<button type="button" data-a="twr" data-v="${k}" class="${md === k ? "on" : ""}" role="radio" aria-checked="${md === k}">${l}</button>`).join("")}</span></span></div>`;
   }
+  // Each tool's status line. Some take a while (Travel plans the whole day), so the menu shows at once with the last ones
+  // and they're filled in after, one tool at a time; read again after a minute or once you've opened that tool.
+  const stC = {}; let stBusy = false;
+  function fillStatus() {
+    if (stBusy) return;
+    const m = mods.find(x => enabled(x) && x.status && !(stC[x.id] && Date.now() - stC[x.id].t < 60e3)); if (!m) return;
+    stBusy = true;
+    setTimeout(() => {
+      stBusy = false; if (!document.querySelector(".tah .tool")) return; // menu closed
+      let st = ""; try { st = m.status() || ""; } catch (e) {}
+      stC[m.id] = { t: Date.now(), st };
+      const el = document.querySelector(`.tah .tool[data-id="${m.id}"] small`); if (el && !m.error) el.textContent = st || m.desc;
+      fillStatus();
+    }, 30);
+  }
   function menuHTML() {
-    const key = getKey();
+    const key = getKey(); fillStatus();
     const row = m => {
-      const on = enabled(m); let st = "";
-      try { st = on ? (m.status ? m.status() : m.desc) : "Off"; } catch (e) { st = m.desc; }
+      const on = enabled(m), st = !on ? "Off" : (stC[m.id] && stC[m.id].st) || m.desc;
       const b = on && m.badge ? Number(m.badge()) || 0 : 0;
       return `<button type="button" class="tool ${on ? "" : "off"}" data-a="open" data-id="${m.id}"><span class="ic">${m.icon}</span><span class="tx"><b>${esc(m.name)}</b><small>${m.error ? "Error: " + esc(m.error) : esc(st || m.desc)}</small></span>${b ? `<i class="bd">${b}</i>` : `<span class="ch">›</span>`}</button>`;
     };
@@ -315,7 +329,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.83.1";
+  const GM_VERSION = "1.84.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
@@ -338,7 +352,7 @@
   function openTool(m) {
     if (!m) return;
     if (!enabled(m)) { modOn[m.id] = true; LS.set("tah_mods", modOn); try { m.init && m.init(); m.started = true; } catch (e) { m.error = e.message; } }
-    closePanel();
+    closePanel(); if (stC[m.id]) stC[m.id].t = 0; // read its status line again after
     HUB._fromMenu = true;
     try { m.open(); } catch (e) { m.error = e.message; HUB._fromMenu = false; openMenu(); return; }
     HUB._fromMenu = false;

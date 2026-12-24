@@ -82,21 +82,24 @@
     const st = Object.assign({ show: "all" }, H.LS.get("tah_open", {}));
     const save = () => H.LS.set("tah_open", st);
     let idx = null, idxId = {}, pts = H.LS.get("tah_pts", null), circ = H.LS.get("tah_open_circ", null), err = "", busy = false, openId = null;
-    const low = {}; // cheapest Item Market listing of a box, looked up on request: { p, ts, err, busy }
+    const low = {}; // cheapest Item Market listing of an item, looked up on request: { p, ts, err }
+    const chk = {}; // a box's live check: { busy, done, total }
+    const LIVE_MIN = 15, live = id => { const l = low[id]; return l && l.p && Date.now() - l.ts < LIVE_MIN * 60e3 ? l.p : 0; };
     // The Item Market fee you'd pay selling (the travel planner's Market tax %, 5% by default). Cash and points pay none.
     const fee = () => { const t = H.LS.get("ttp_cfg", {}).tax, n = Number(t); return t === "" || t == null || !isFinite(n) ? 0.05 : Math.max(0, Math.min(50, n)) / 100; };
     function index(map) {
       idx = {}; idxId = {};
-      Object.entries(map || {}).forEach(([id, v]) => { const e = { id: +id, name: v[0], mv: Number(v[2]) || 0 }; idx[String(v[0]).toLowerCase()] = e; idxId[id] = e; });
+      Object.entries(map || {}).forEach(([id, v]) => { const e = { id: +id, name: v[0], mv: Number(v[2]) || 0, gear: /^(Defensive|Armor|Primary|Secondary|Melee|Weapon)$/i.test(v[1]) }; idx[String(v[0]).toLowerCase()] = e; idxId[id] = e; });
     }
-    // What one of these is worth to you: its market value after the fee, or opened if it's a box and that's worth more.
+    // What one of these is worth to you after the market fee (its lowest listing if checked in the last 15 minutes, else Torn's
+    // market value, an average that trails the live price), or opened if it's a box and that's worth more.
     function worth(name, depth) {
       if (name === "Cash") return { v: 1 };
       if (name === "Points") return pts && pts.px ? { v: pts.px } : { v: 0, miss: true };
-      const it = idx && idx[name.toLowerCase()]; if (!it || !it.mv) return { v: 0, miss: true };
-      const sell = it.mv * (1 - fee()), b = BYID[it.id];
-      if (b && depth < 2) { const o = openVal(b, depth + 1); if (!o.extra.length && o.v > sell) return { v: o.v, opened: true }; }
-      return { v: sell };
+      const it = idx && idx[name.toLowerCase()], lv = it ? live(it.id) : 0; if (!it || !(lv || it.mv)) return { v: 0, miss: true };
+      const sell = (lv || it.mv) * (1 - fee()), b = BYID[it.id];
+      if (b && depth < 2) { const o = openVal(b, depth + 1); if (!o.extra.length && o.v > sell) return { v: o.v, opened: true, id: it.id, lv }; }
+      return { v: sell, id: it.id, lv };
     }
     // The 50 least-circulated collectibles right now (all of them until Torn's circulation is read).
     function rarest(p) {
@@ -108,7 +111,7 @@
     function openVal(b, depth) {
       const o = { v: 0, rows: [], extra: [], miss: 0, pick: b.parts.length === 1 && /^(pick|rare)$/.test(b.parts[0].k) };
       const add = (name, ch, qty) => { const w = worth(name, depth || 0), adds = qty * w.v; o.v += adds; if (w.miss) o.miss++;
-        o.rows.push({ name, ch, per: ch ? qty / ch : 0, each: w.v, adds, miss: w.miss, opened: w.opened }); };
+        o.rows.push({ name, ch, per: ch ? qty / ch : 0, each: w.v, adds, miss: w.miss, opened: w.opened, id: w.id, lv: w.lv }); };
       b.parts.forEach(p => {
         if (p.k === "extra") o.extra.push(p.text);
         else if (p.k === "pick") { const tot = p.rows.reduce((a, r) => a + r[1], 0); p.rows.forEach(r => add(r[0], r[1] / tot * p.m, r[1] / tot * p.m * r[2])); }
@@ -121,7 +124,7 @@
     }
     function rows() {
       return BOXES.map(b => {
-        const it = idxId[b.id], mv = it ? it.mv : 0, sell = mv * (1 - fee()), o = openVal(b, 0);
+        const it = idxId[b.id], mv = live(b.id) || (it ? it.mv : 0), sell = mv * (1 - fee()), o = openVal(b, 0);
         return { b, name: it ? it.name : b.n, mv, sell, o, gain: o.v - sell, r: sell > 0 ? o.v / sell : null };
       });
     }
@@ -151,8 +154,20 @@
       } catch (e) { err = e.message; }
       busy = false; H.rerender("open");
     }
+    // What a live check looks up: the box, and the contents that make up most of its value (at most 12, one call each).
+    // Not weapons and armor: their lowest listing is the worst quality, and a cache gives a random one.
+    function toCheck(b) {
+      const R = openVal(b, 0).rows.filter(r => r.id && !r.miss && r.adds > 0 && !(idxId[r.id] || {}).gear).sort((a, c) => c.adds - a.adds), tot = R.reduce((a, r) => a + r.adds, 0), ids = [b.id];
+      let sum = 0; for (const r of R) { if (ids.length > 12 || sum > tot * 0.98) break; if (!ids.includes(r.id)) ids.push(r.id); sum += r.adds; }
+      return ids;
+    }
+    async function checkLive(id) {
+      const b = BYID[id]; if (!b || (chk[id] && chk[id].busy)) return;
+      const ids = toCheck(b).filter(i => !live(i)), c = chk[id] = { busy: true, done: 0, total: ids.length }; H.rerender("open");
+      await Promise.all(ids.map(async i => { await checkLow(i); c.done++; H.rerender("open"); }));
+      c.busy = false; H.rerender("open");
+    }
     async function checkLow(id) {
-      low[id] = { busy: true }; H.rerender("open");
       let p = null, e2 = "";
       try {
         const d = await H.api("v2/market/" + id + "/itemmarket", "low"), m = d && d.itemmarket;
@@ -160,13 +175,13 @@
         const ps = a.map(l => Number(l.price != null ? l.price : l.cost) || 0).filter(x => x > 0);
         if (ps.length) p = Math.min(...ps);
       } catch (e) { e2 = e.message; }
-      low[id] = { ts: Date.now(), p, err: p ? "" : e2 || "No listings right now" }; H.rerender("open");
+      low[id] = { ts: Date.now(), p, err: p ? "" : e2 || "No listings right now" };
     }
 
     const pct = x => (x >= 0 ? "+" : "−") + Math.abs(Math.round(x * 100)) + "%";
     const sgn = x => (x >= 0 ? "+" : "−") + H.money(Math.abs(x));
     function detail(x) {
-      const o = x.o, b = x.b, lw = low[b.id];
+      const o = x.o, b = x.b, lw = low[b.id], lp = live(b.id), c = chk[b.id], nCall = toCheck(b).filter(i => !live(i)).length;
       const list = o.rows.filter(r => r.ch > 0).sort((a, c) => c.adds - a.adds || c.ch - a.ch), top = list.slice(0, 12), rest = list.slice(12);
       const chance = c => c >= 0.995 ? "100%" : c >= 0.0995 ? Math.round(c * 100) + "%" : c >= 0.001 ? (c * 100).toFixed(c >= 0.00995 ? 1 : 2) + "%" : "<0.1%";
       const beat = o.pick && x.sell > 0 ? o.rows.filter(r => r.each * r.per >= x.sell).reduce((a, r) => a + r.ch, 0) : null;
@@ -174,10 +189,10 @@
       return `<div class="bzl">${b.note ? `<p class="msg">${H.esc(b.note)}</p>` : ""}
         ${beat != null ? `<p class="msg">Beats selling <b>${chance(beat)}</b> of the time.</p>` : ""}
         ${o.all ? `<p class="msg">Couldn't read circulation, so all collectibles count.</p>` : ""}
-        <p class="msg">${lw && lw.busy ? "Checking the Item Market…" : lw && lw.p ? `Lowest listing <b>${H.money(lw.p)}</b>: buying one to open makes <b>${sgn(o.v - lw.p)}</b> (${pct(o.v / lw.p - 1)}) on average.` : lw && lw.err ? H.esc(lw.err) + "." : ""}
-          ${lw && lw.busy ? "" : `<button type="button" class="cmpb" data-a="low" data-id="${b.id}">Lowest price now</button>`} <a class="lnk" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${b.id}&itemName=${encodeURIComponent(x.name)}">Item Market ›</a></p>
-        <table><thead><tr><th>Inside</th><th>Chance</th><th>Each</th><th>Adds</th></tr></thead><tbody>
-        ${top.map(r => `<tr><td>${H.esc(r.name)}${amt(r)}${r.opened ? ' <span class="msg">opened</span>' : ""}</td><td>${chance(r.ch)}</td><td>${r.miss ? "—" : H.money(r.each)}</td><td>${r.miss ? "—" : H.money(r.adds)}</td></tr>`).join("")}
+        <p class="msg">${lp ? `Lowest listing <b>${H.money(lp)}</b>: buying one to open makes <b>${sgn(o.v - lp)}</b> (${pct(o.v / lp - 1)}) on average.` : lw && lw.err ? H.esc(lw.err) + "." : ""}
+          ${c && c.busy ? `Checking the Item Market ${c.done}/${c.total}…` : nCall ? `<button type="button" class="cmpb" data-a="low" data-id="${b.id}">Check live prices (${nCall})</button>` : ""} <a class="lnk" href="https://www.torn.com/page.php?sid=ItemMarket#/market/view=search&itemID=${b.id}&itemName=${encodeURIComponent(x.name)}">Item Market ›</a></p>
+        <table><thead><tr><th>Inside</th><th>Chance</th><th>Each, after fee</th><th>Adds</th></tr></thead><tbody>
+        ${top.map(r => `<tr><td>${H.esc(r.name)}${amt(r)}${r.opened ? ' <span class="msg">opened</span>' : ""}</td><td>${chance(r.ch)}</td><td>${r.miss ? "—" : H.money(r.each)}${r.lv ? ' <span class="msg">live</span>' : ""}</td><td>${r.miss ? "—" : H.money(r.adds)}</td></tr>`).join("")}
         ${rest.length ? `<tr><td>${rest.length} more</td><td>${chance(rest.reduce((a, r) => a + r.ch, 0))}</td><td></td><td>${H.money(rest.reduce((a, r) => a + r.adds, 0))}</td></tr>` : ""}
         </tbody></table></div>`;
     }
@@ -190,7 +205,7 @@
         + (openId === x.b.id ? `<tr class="bzx"><td colspan="4">${detail(x)}</td></tr>` : "");
       const avg = b => openVal(b, 0), ref = avg(REF), s1 = avg(SUB1), s2 = avg(SUB2), refPts = ref.rows.filter(r => r.name === "Points").reduce((a, r) => a + r.adds, 0);
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
-        <div class="card"><p class="msg"><b>${wins}</b> of ${cmp.length} pay to open on average. Market values after the ${Math.round(fee() * 100)}% Item Market fee${pts && pts.px ? `; points ${H.money(pts.px)}` : ""}. Tap a row for what's inside.</p>
+        <div class="card"><p class="msg"><b>${wins}</b> of ${cmp.length} pay to open on average. Torn's market values after the ${Math.round(fee() * 100)}% fee${pts && pts.px ? `; points ${H.money(pts.px)}` : ""}. Tap a row for what's inside and live prices.</p>
           ${H.seg("show", st.show, [["all", "All"], ["win", "Worth opening"]])}
           <table><thead><tr><th>Item</th><th>Sell</th><th>Open</th><th>Gain</th></tr></thead><tbody>${shown.map(tr).join("") || `<tr><td colspan="4">None right now.</td></tr>`}</tbody></table></div>
         ${odd.length ? `<div class="card"><b>Not comparable</b><table><thead><tr><th>Item</th><th>Sell</th><th>Opening gives</th></tr></thead><tbody>
@@ -208,7 +223,7 @@
           onAction(act, el) {
             if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("open"); }
             if (act === "row") { const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("open"); }
-            if (act === "low") checkLow(Number(el.dataset.id));
+            if (act === "low") checkLive(Number(el.dataset.id));
           } });
         load(false);
       },

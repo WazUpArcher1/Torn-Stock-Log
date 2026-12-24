@@ -90,19 +90,30 @@
     if (!/^weapon$/i.test(t)) return t;
     const s = [i.sub_type, i.details && i.details.category, i.weapon_type].map(x => String(x || "")).find(x => /^(Primary|Secondary|Melee|Temporary)$/i.test(x));
     return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : t; };
+  let ilMem = null, ilBusy = null; // kept in memory too, and one download at a time however many tools ask
   async function itemList(force) {
+    if (!force && ilMem && Date.now() - ilMem.ts < 6 * 36e5) return ilMem.map;
     let c = LS.get("tah_items", null); if (c && c.v !== 2) c = null;
     const t = LS.get("ttp_items", null); // the travel planner keeps the same list
     if (!force && t && t.map && t.v >= 4 && (!c || t.ts > c.ts)) c = { ts: t.ts, map: t.map };
-    if (!force && c && Date.now() - c.ts < 6 * 36e5) return c.map;
+    if (!force && c && Date.now() - c.ts < 6 * 36e5) { ilMem = c; return c.map; }
+    if (!ilBusy) ilBusy = readItems().finally(() => { ilBusy = null; });
+    return ilBusy;
+  }
+  async function readItems() {
     const d = await api("v2/torn/items", "low");
     const map = {};
     (Array.isArray(d.items) ? d.items : Object.entries(d.items || {}).map(([id, v]) => Object.assign({ id: +id }, v)))
       .forEach(i => { map[i.id] = [i.name, itemType(i), (i.value && i.value.market_price) || i.market_value || 0]; });
-    LS.set("tah_items", { ts: Date.now(), v: 2, map });
+    ilMem = { ts: Date.now(), map };
+    LS.set("tah_items", { ts: ilMem.ts, v: 2, map });
     return map;
   }
-  const byName = (map, name) => { const e = Object.entries(map).find(([, v]) => v[0].toLowerCase() === name.toLowerCase()); return e ? { id: +e[0], name: e[1][0], type: e[1][1], mv: e[1][2] } : null; };
+  const nameIx = new WeakMap(); // each list's names, looked up once
+  const byName = (map, name) => {
+    let ix = nameIx.get(map); if (!ix) { ix = new Map(); Object.entries(map).forEach(([id, v]) => { const n = String(v[0]).toLowerCase(); if (!ix.has(n)) ix.set(n, id); }); nameIx.set(map, ix); }
+    const id = ix.get(String(name).toLowerCase()), v = id != null && map[id]; return v ? { id: +id, name: v[0], type: v[1], mv: v[2] } : null;
+  };
 
   // ---------- Alert sound / vibration ----------
   let audio = null;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Gym
 // @namespace    torn-addons-alan
-// @version      1.83.1
+// @version      1.84.0
 // @description  Which stat to train next, and happy jump planning. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gym.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-gym.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.83.1";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.84.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -323,7 +323,13 @@
     // window: the stats that gain least by waiting go first (dots now against their best in the window), the ones whose dots
     // jump most wait for the unlock. A waiting stat that drops
     // `gymLag`% behind its target trains anyway, so nothing waits forever. Gains use the gym formula at your base happy.
-    function aheadPlan(a, p) {
+    let apM = { k: "", G: null, r: null };
+    function aheadPlan(a, p) { // hundreds of simulated trains: kept until something it uses changes
+      const k = JSON.stringify([a.S, a.perDay, a.left, a.hi, a.exp, a.b && a.b.t, a.b && a.b.rules, st.gymAhead, st.gymLag, me && me.energy && me.energy.current, p ? p.base : 0, Object.keys(STATS).map(perkMult)]);
+      if (apM.k !== k || apM.G !== a.G) apM = { k, G: a.G, r: aheadPlan0(a, p) };
+      return apM.r;
+    }
+    function aheadPlan0(a, p) {
       const days = Math.min(365, Math.max(0, Number(st.gymAhead) || 0)), lag = Math.min(50, Math.max(0, Number(st.gymLag) || 0)) / 100;
       if (!days || !a.perDay || !a.G) return null;
       const G = a.G, b = a.b, stats = Object.keys(STATS), Etot = a.perDay * days, N = Math.min(2000, Math.max(240, days * 6)), c = Etot / N;
@@ -453,8 +459,14 @@
     // cheapest energy drink (per energy) that fits your booster cooldown, and rank them by stat gain per $.
     // Booster items can be used while your booster cooldown is under its maximum, so the last one may go over it.
     let lastBest = null;
+    let bjM = { k: "", r: null }; // up to 7,500 mixes: worked out again only when something it uses changed
     function bestJump(p) {
       if (!p || !p.G || !cat) return null;
+      const k = JSON.stringify([p.stat, p.S, p.G, p.E, p.perks, p.start, p.base, p.otherH, p.useR, p.refillE, p.rCost, st.bX, st.bE, st.bCd, st.bMaxE, price("Erotic DVD"), price("Xanax"), price("Ecstasy"), cat]);
+      if (bjM.k !== k) bjM = { k, r: bestJump0(p) };
+      return bjM.r;
+    }
+    function bestJump0(p) {
       const X = Math.max(0, Math.floor(Number(st.bX) || 0)), ecs = !!st.bE, maxMin = Math.max(1, Number(st.bCd) || 24) * 60;
       const ed = cat.edvd || {}, eH = ed.amt || 2500, eCd = ed.boost || 360, eP = price("Erotic DVD");
       const cheap = (list, k) => [...(list || [])].filter(x => x.mv > 0 && x.amt > 0).sort((a, b) => a.mv / a.amt - b.mv / b.amt)[0] || null;

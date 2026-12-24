@@ -36,6 +36,7 @@ async function api(path) {
   return d;
 }
 
+const KEYERR = [2, 13, 18]; // Torn rejected the key: wrong, disabled, paused
 const start = Date.now(), nowS = () => Math.floor(Date.now() / 1000);
 const W = existsSync("war.json") ? JSON.parse(readFileSync("war.json", "utf8")) : { v: 1 };
 // A key Torn rejected (wrong 2, disabled 13, paused 18) isn't used again until the secret holds a different key.
@@ -137,19 +138,33 @@ async function catchUp(mine, t) {
     score: { me: (rw.f[mine] || {}).score || 0, them: rw.f[W.act.fid].score }, src: "api" }, rw.end);
   delete W.catchUp;
 }
+// Two logs of the same war (it was filed away early, then logged again) put together.
+function joinWar(a, b) {
+  const acts = (x, y) => { if (!x || !y || x.fid !== y.fid) return y || x || null; const o = JSON.parse(JSON.stringify(x));
+    Object.entries(y.m || {}).forEach(([id, days]) => { const m = o.m[id] || (o.m[id] = {}); Object.entries(days).forEach(([d, v]) => { const c = m[d] || (m[d] = [0, 0]); c[0] |= v[0]; c[1] |= v[1]; }); });
+    Object.assign(o.n, y.n); o.polls += y.polls; o.first = Math.min(o.first || Infinity, y.first || Infinity); if (!isFinite(o.first)) o.first = 0; o.last = Math.max(o.last, y.last); return o; };
+  const pts = (x, y) => { if (!x || !y || (x.fid || x.key) !== (y.fid || y.key)) return y || x || null;
+    const by = new Map(); x.p.concat(y.p).forEach(p => by.set(p[0], p)); return Object.assign({}, x, { p: [...by.values()].sort((p, q) => p[0] - q[0]) }); };
+  const meds = (x, y) => { if (!x || !y || x.fid !== y.fid) return y || x || null; const m = Object.assign({}, x.m);
+    Object.entries(y.m || {}).forEach(([id, a2]) => { m[id] = [...new Set((m[id] || []).concat(a2))].sort((p, q) => p - q); }); return { fid: x.fid, m }; };
+  return { v: 1, war: b.war, act: acts(a.act, b.act), us: acts(a.us, b.us), ser: pts(a.ser, b.ser), serUs: pts(a.serUs, b.serUs), score: pts(a.score, b.score), meds: meds(a.meds, b.meds), report: b.report || a.report || null };
+}
 // Keep a finished war for good, and start fresh.
 function archive(old, ended) {
   if (!old || old.src !== "api" || !W.act || W.act.fid !== old.id) return;
+  const fresh = () => ["act", "us", "ser", "serUs", "score", "meds", "hosp", "hospAt"].forEach(k => delete W[k]);
+  if (old.start && old.start > nowS()) { fresh(); console.log(`war log: the war vs ${old.id} was called off before it started`); return; }
   const end = ended || nowS(), day = new Date((old.start || end) * 1000).toISOString().slice(0, 10);
   const file = `${day}-${old.id}.json`, key = old.id + ":" + (old.start || 0);
-  const idx = readIdx();
-  if (!idx.some(x => x.key === key)) {
-    mkdirSync("wars", { recursive: true });
-    writeFileSync(`wars/${file}`, JSON.stringify({ v: 1, war: Object.assign({}, old, { end }), act: W.act, us: W.us, ser: W.ser, serUs: W.serUs, score: W.score, meds: W.meds, report: null }));
-    idx.unshift({ file, key, date: day, enemy: old.id, name: old.name, kind: old.kind, wid: old.wid || 0, start: old.start, end, report: false });
-  }
+  const idx = readIdx(), had = idx.find(x => x.key === key);
+  let F = { v: 1, war: Object.assign({}, old, { end }), act: W.act, us: W.us, ser: W.ser, serUs: W.serUs, score: W.score, meds: W.meds, report: null };
+  mkdirSync("wars", { recursive: true });
+  if (had && existsSync(`wars/${had.file}`)) F = joinWar(JSON.parse(readFileSync(`wars/${had.file}`, "utf8")), F);
+  writeFileSync(`wars/${had ? had.file : file}`, JSON.stringify(F));
+  if (had) Object.assign(had, { end, wid: had.wid || old.wid || 0, report: false }); // fetched again now that it's over
+  else idx.unshift({ file, key, date: day, enemy: old.id, name: old.name, kind: old.kind, wid: old.wid || 0, start: old.start, end, report: false });
   writeFileSync("wars/index.json", JSON.stringify(idx));
-  ["act", "us", "ser", "serUs", "score", "meds", "hosp", "hospAt"].forEach(k => delete W[k]);
+  fresh();
   console.log(`war log: archived the war vs ${old.id} to wars/${file}`);
 }
 // Torn's ranked war report for finished wars that don't have it yet (it comes out shortly after the end).
@@ -185,9 +200,12 @@ try {
   // A check every 2 minutes, as many as fit in about 8 minutes (the next run starts 10 minutes after this one).
   for (let i = 0; mine && i < CHECKS; i++) {
     if (i) { const wait = start + i * GAP - Date.now(); if (wait > 0) await sleep(wait); if (Date.now() - start > BUDGET) break; }
-    const t = nowS();
-    let found = { enemy: null };
-    try { found = await findWar(mine, t); } catch (e) { W.wars = hide(e.message); }
+    const t = nowS(); W.err = "";
+    let found = null;
+    try { found = await findWar(mine, t); W.warsAt = t; } catch (e) { if (KEYERR.includes(e.code)) throw e; W.wars = hide(e.message); }
+    // Torn didn't answer about the war: carry on with the one we're logging (for up to 6 hours), don't take it as over.
+    const old = W.war;
+    if (!found) found = { enemy: old && old.src === "api" && t - (W.warsAt || t) < 6 * 3600 ? old : null };
     let enemy = found.enemy;
     if (!enemy && TYPED && TYPED !== mine) {
       const same = W.war && W.war.id === TYPED && W.war.name;
@@ -196,8 +214,8 @@ try {
       enemy = { id: TYPED, name, kind: "typed", start: 0, end: 0, src: "typed" };
     }
     // The war we were logging is over (or a new one started): keep it for good.
-    const old = W.war;
-    if (old && old.src === "api" && (!enemy || enemy.id !== old.id || enemy.start !== old.start)) {
+    const moved = old && enemy && enemy.id === old.id && old.start > t; // same enemy, the start was changed before the war began
+    if (old && old.src === "api" && !moved && (!enemy || enemy.id !== old.id || enemy.start !== old.start)) {
       const r = found.ranked, ended = r && Number(r.end) && Array.isArray(r.factions) && r.factions.some(f => Number(f.id) === old.id) ? Number(r.end) : 0;
       if (r && !old.wid && Array.isArray(r.factions) && r.factions.some(f => Number(f.id) === old.id)) old.wid = Number(r.war_id || r.id) || 0;
       archive(old, ended);
@@ -209,12 +227,12 @@ try {
     if (!W.us || W.us.fid !== mine) W.us = { fid: mine, polls: 0, first: 0, last: 0, n: {}, m: {} };
     if (!W.serUs || W.serUs.fid !== mine) W.serUs = { fid: mine, p: [] };
     noteScore(enemy, found.score, t);
-    const them = await members(enemy.id);
-    logFaction(W.act, W.ser, them, nowS()); noteMeds(them, nowS());
-    try { logFaction(W.us, W.serUs, await members(mine), nowS()); } catch (e) { W.err = hide(e.message); }
+    // One failed call costs that check, not the rest of the run (unless Torn rejected the key).
+    try { const them = await members(enemy.id); logFaction(W.act, W.ser, them, nowS()); noteMeds(them, nowS()); } catch (e) { if (KEYERR.includes(e.code)) throw e; W.err = hide(e.message); }
+    try { logFaction(W.us, W.serUs, await members(mine), nowS()); } catch (e) { if (KEYERR.includes(e.code)) throw e; W.err = hide(e.message); }
     W.ts = nowS(); checks++; save();
   }
-  if (!W.war) await fillReports();
-} catch (e) { W.err = hide(e.message); if ([2, 13, 18].includes(e.code)) W.badKey = { fp: FP, err: W.err, at: nowS() }; }
+  await fillReports();
+} catch (e) { W.err = hide(e.message); if (KEYERR.includes(e.code)) W.badKey = { fp: FP, err: W.err, at: nowS() }; }
 save();
 console.log(`war log: ${W.err ? "error: " + W.err : W.war ? `${W.war.kind} vs ${W.war.id} (${W.war.src}), ${checks} checks this run, ${W.act ? W.act.polls : 0} in all` : "no war"}; wars visible: ${W.wars || "?"}`);

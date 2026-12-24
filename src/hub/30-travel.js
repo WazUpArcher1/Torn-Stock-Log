@@ -57,9 +57,10 @@
           tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 80,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
-          blacklist: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: 2, timingHours: true, outside: true, logRepo: "", hideLoss: true,
+          blacklist: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: "", timingHours: true, outside: true, logRepo: "", hideLoss: true,
         };
         let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
+        if (cfg.landV !== 1) { if (Number(cfg.landAfter) === 2) cfg.landAfter = ""; cfg.landV = 1; } // Dec 24: 2 was the old default, now it picks the best landing itself
         cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
         cfg.countries = Object.assign({}, DEFAULTS.countries, cfg.countries);
         const save = () => LS.set("ttp_cfg", cfg);
@@ -308,7 +309,8 @@
           if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
           const fresh = rlog && rlog.repo === repo;
           if (fresh && !rlog.err && Date.now() - rlog.got < (force ? 2 : 15) * 60e3) return;
-          const file = fresh && rlog.full === 2 ? "recent.json" : "history.json"; // 2: read since the Dec 24 repair of the log
+          // The small file covers 36 hours: after a longer break the full one is needed, or the time between stays a hole.
+          const file = fresh && rlog.full === 2 && Date.now() / 1000 - (rlog.ts || 0) < 30 * 3600 ? "recent.json" : "history.json"; // 2: read since the Dec 24 repair of the log
           let d;
           try { d = await timed(crossGet(`https://raw.githubusercontent.com/${repo}/main/${file}?t=${Math.floor(Date.now() / 60e3)}`), 20000); }
           catch (e) { rlog = Object.assign({}, fresh ? rlog : { repo }, { got: Date.now(), err: "not reached" }); LS.set("ttp_rlog", rlog); return; }
@@ -455,7 +457,6 @@
         const median = arr => arr.length ? arr.slice().sort((x, y) => x - y)[Math.floor(arr.length / 2)] : null;
         // Two sold-out readings close enough to be one sold-out spell: within 90 min, or up to 7 h apart where the log is thinned.
         const sameSpell = (t0, t1) => t1 - t0 <= 90 || (t1 - t0 <= 420 && t0 < minNow() - FULL_MIN + 30);
-        const nextTick = m => { const abs = hist.base + m; return Math.ceil(abs / 15) * 15 - hist.base; }; // restocks land on :00/:15/:30/:45
 
         // What the log says about one item: share of time in stock, sell rate, usual wait before a restock.
         function trend(code, id) {
@@ -467,7 +468,7 @@
             const P = []; for (let i = 0; i < a.length; i += 2) P.push([a[i], a[i + 1]]);
             const now = minNow(), last = P[P.length - 1], cap = capOf(a);
             let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
-            P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(45, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
+            P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(90, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
             // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
             const rates = [], waits = [], peaks = [], lasts = [], lastsT = [], ups = [];
             let peak = null, zeroAt = null;
@@ -475,7 +476,7 @@
               const [t0, q0] = P[i - 1], [t1, q1] = P[i];
               if (rise(q0, q1, cap)) {
                 if (q0 === 0 && t1 - t0 <= 20) ups.push(t0 + (t1 - t0) / 2); // #164 when it restocked, to the nearest few minutes
-                if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, nextTick(t0) - zeroAt));
+                if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, t0 + (t1 - t0) / 2 - zeroAt)); // restocks come at any minute (checked on 3,710 of them, Dec 24), not on quarter hours
                 if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
                 zeroAt = null;
               } else if (q0 === 0 && q1 === 0) {
@@ -498,10 +499,10 @@
               if (drop >= 5 && dt >= 15) rateNow = drop / dt;
             }
             let emptySince = null;
-            if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && P[i][0] - P[i - 1][0] <= 90) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
+            if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && sameSpell(P[i - 1][0], P[i][0])) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
             const histRate = median(rates);
             r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
-              peak: median(peaks), sellMin: median(lasts), lastsT, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null, ups };
+              peak: median(peaks), sellMin: median(lasts), lastsT, cap, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null, ups };
           }
           trendCache.set(k, r);
           return r;
@@ -575,7 +576,7 @@
           const xs = ((tr && tr.lastsT) || []).filter(([t]) => near(tod(t))).map(x => x[1]).concat(((ap && ap.l) || []).filter(([m]) => near(m)).map(x => x[1]));
           return xs.length >= 4 ? { min: median(xs), src: "your log at that time of day" } : lasts(code, it, cycleMin);
         }
-        // #105 How steady an item's restocks are, from the spread of its waits (middle half within a 15-minute tick or 30% of
+        // #105 How steady an item's restocks are, from the spread of its waits (middle half within 15 minutes or 30% of
         // the usual wait = steady; within 45 min or 60% = fairly steady; otherwise irregular).
         function regularity(code, id) {
           const w = waitSamples(code, id).slice().sort((p, q) => p - q), n = w.length; if (n < 3) return null;
@@ -626,7 +627,7 @@
         function backOdds(code, it, E, A) {
           const ws = waitSamples(code, it.id); if (ws.length < 3) return null;
           const tr = trend(code, it.id), wMed = median(ws), share = baseShare(code, it.id, A), cycle = tr && tr.sellMin ? wMed + tr.sellMin : null;
-          const ticks = ws.map(w => nextTick(E + w)).sort((a, b) => a - b);
+          const ticks = ws.map(w => E + w).sort((a, b) => a - b);
           let sum = 0, by = 0;
           ticks.forEach(R => {
             if (R > A) return; by++;
@@ -635,6 +636,52 @@
           });
           const q = f => ticks[Math.min(ticks.length - 1, Math.floor(f * ticks.length))];
           return { p: sum / ticks.length, by: by / ticks.length, lo: q(0.1), hi: q(0.9), n: ticks.length };
+        }
+        // #171 Straight from the log: after each time this item sold out, was it in stock (with `need` left) d minutes later?
+        // Checked on 5 days of the log, this beats working it out from the usual wait and the usual selling time.
+        function outSpells(code, id) {
+          const k = code + ":" + id, ck = "sp:" + k; if (trendCache.has(ck)) return trendCache.get(ck);
+          const a = hist.s[k] || [], n = a.length, Z = [];
+          const okGap = i => sameSpell(a[i], a[i + 2]) || ((a[i + 1] > 0) === (a[i + 3] > 0) && a[i + 2] - a[i] <= 420);
+          for (let i = 0; i + 3 < n; i += 2) if (a[i + 1] > 0 && a[i + 3] === 0 && a[i + 2] - a[i] <= 90) {
+            let b = null; for (let j = i + 2; j + 3 < n && okGap(j); j += 2) if (a[j + 3] > 0) { b = (a[j] + a[j + 2]) / 2; break; }
+            Z.push({ z: (a[i] + a[i + 2]) / 2, back: b });
+          }
+          // Stock at a log minute, between the two readings around it (null = the log has a hole there, or it's still to come).
+          const at = t => {
+            if (n < 4 || t < a[0] || t > a[n - 2]) return null;
+            let lo = 0, hi = n / 2 - 1; while (lo < hi) { const m = (lo + hi + 1) >> 1; if (a[m * 2] <= t) lo = m; else hi = m - 1; }
+            const i = lo * 2; if (i + 3 >= n) return a[i + 1]; if (!okGap(i)) return null;
+            const q0 = a[i + 1], q1 = a[i + 3], f = (t - a[i]) / Math.max(1, a[i + 2] - a[i]);
+            return q1 > q0 ? (f < 0.5 ? q0 : q1) : q0 + (q1 - q0) * f; // a restock comes at once, selling out is gradual
+          };
+          const r = { Z, at }; trendCache.set(ck, r); return r;
+        }
+        // Odds it's there at log minute A when it sold out (or will sell out) at E: { p, n } or null with under 4 past times to go on.
+        // If it's sold out already, only past times that were still sold out after as long as this count.
+        function sinceOut(code, it, need, E, A) {
+          const now = minNow(), d = Math.round((A - E) / 5) * 5, e = E < now ? Math.round((now - E) / 5) * 5 : 0; if (d < 0) return null; // in 5-minute steps, so most lookups are answered from the cache
+          const ck = `so:${code}:${it.id}:${need}:${d}:${e}`; if (trendCache.has(ck)) return trendCache.get(ck);
+          const { Z, at } = outSpells(code, it.id); let sum = 0, w = 0, n = 0;
+          Z.forEach(({ z, back }) => {
+            if (z + d > now || z >= E - 1 && E < now) return;
+            if (e && !(back == null || back > z + e)) return;
+            let s1 = 0, w1 = 0; [[-10, 0.5], [-5, 1], [0, 1], [5, 1], [10, 0.5]].forEach(([o, k]) => { if (d + o < e) return; const q = at(z + d + o); if (q == null) return; w1 += k; if (q >= need) s1 += k; });
+            if (w1) { sum += s1 / w1; w++; n++; }
+          });
+          const base = baseShare(code, it.id, A), r = n < 4 ? null : { p: Math.min(0.95, (sum + 1.5 * (base == null ? 0.5 : base)) / (w + 1.5)), n };
+          trendCache.set(ck, r); return r;
+        }
+        // It's in stock and should last `out` more minutes. That guess is often off by half either way (less for things stocked
+        // by the thousand), so the odds are taken over a spread of sell-out times, not just the one. Tuned on 5 days of the log.
+        const outSpread = cap => { const e = cap >= 1000 ? 3.5 : 2.2; return [0.1, 0.3, 0.5, 0.7, 0.9].map(q => 1.3 * Math.pow(q / (1 - q), 1 / e)); };
+        function stillOdds(code, it, need, out, arrive) {
+          const tr = trend(code, it.id), now = minNow(); let sum = 0;
+          for (const f of outSpread((tr && tr.cap) || it.qty)) {
+            const o = Math.max(0, out) * f; if (o >= arrive) { sum += 0.96; continue; }
+            const r = sinceOut(code, it, need, now + o, now + arrive); if (!r) return null; sum += r.p;
+          }
+          return sum / 5;
         }
         // #70 The archive, boiled down per item: minutes in stock per UTC hour over whole days (n days), and the waits and
         // lasting times (with the restock's minute of the day). Loaded at most every 6 hours.
@@ -712,6 +759,7 @@
           const ow = eta != null ? eta : oneWay(code, s), arrive = leaveIn + ow;
           const tr = trend(code, it.id), x = outside(code, it.id);
           const learned = tr && tr.span >= 6 * 60;
+          if (leaveIn > 45) { const m = landOdds(code, it, need, arrive); if (m != null) return { p: m, why: "log", tr }; } // #171 better than the average at any distance (tested to 15 h)
           if (leaveIn > 45) { const b = baseShare(code, it.id, minNow() + arrive); return b != null ? { p: b, why: "share", tr } : { p: prior(ow), why: "prior", tr }; } // #70
           const own = !!tr && tr.span >= 60;                    // this device's log can project the item
           if (!own && !x) return { p: prior(ow), why: "prior", tr };
@@ -720,6 +768,11 @@
           const soft = p => ext && x.rateLow ? 0.5 + (p - 0.5) * 0.7 : p; // a low-confidence outside rate counts for less
           if (it.qty > 0) {
             if (rate) {
+              const so = own ? stillOdds(code, it, Math.min(need, it.qty), Math.max(0, it.qty - need) / rate - age, arrive) : null; // #171
+              if (so != null) {
+                const o2 = it.qty / rate - age, lf = it.qty - rate * (arrive + age), bk = tr.wait != null ? Math.max(0, o2) + tr.wait : null;
+                return { p: soft(so), why: lf > 0 ? "left" : bk != null && bk < arrive - 5 ? "refill" : "gone", left: lf, out: o2, back: bk, tr, rate, ext };
+              }
               const left = it.qty - rate * (arrive + age) * 1.15; // 15% margin for bursts of buyers
               if (left >= need) return { p: soft(0.9), why: "left", left, tr, rate, ext };
               if (left > 0) return { p: 0.55, why: "left", left, tr, rate, ext };
@@ -736,8 +789,9 @@
             return { p: learned ? Math.min(0.95, Math.max(0.8, tr.inStock || 0)) : 0.8, why: "steady", tr };
           }
           if (own && tr.wait != null && tr.emptySince != null) {
-            const back = nextTick(tr.emptySince + tr.wait) - minNow(), fr = back <= arrive - 5 ? fresh(code, it, arrive - back, minNow() + back) : {};
-            const bo = backOdds(code, it, tr.emptySince, minNow() + arrive); // #105 every wait seen, not just the usual one
+            const back = tr.emptySince + tr.wait - minNow(), fr = back <= arrive - 5 ? fresh(code, it, arrive - back, minNow() + back) : {};
+            const so = sinceOut(code, it, need, tr.emptySince, minNow() + arrive); // #171
+            const bo = so || backOdds(code, it, tr.emptySince, minNow() + arrive); // #105 every wait seen, not just the usual one
             if (bo) return Object.assign(fr, { p: bo.p, why: back <= arrive - 5 ? "restock" : "empty", back, win: bo, tr });
             return back <= arrive - 5 ? Object.assign({ p: 0.5, why: "restock", back, tr }, fr) : { p: 0.05, why: "empty", back, tr };
           }
@@ -745,7 +799,7 @@
           return own ? { p: 0.1, why: "empty", tr } : { p: prior(ow), why: "prior", tr };
         }
         // #125 Wait at the shop for a restock. Only for items whose restock timing is predictable: your log has checked its
-        // "back N min after selling out" prediction against at least 4 restocks, usually within one 15-minute restock tick
+        // "back N min after selling out" prediction against at least 4 restocks, usually within 15 minutes
         // (irregular items are off by an hour or more, so they never wait), or a hidden cycle predicts it (#164: Xanax in Japan). Then a sold-out
         // item is worth a short wait (up to the limit in Settings, default 30 min): either its predicted restock is due
         // soon after you land, or (when you'd land in a later sold-out spell) its spells are short enough to sit out.
@@ -773,15 +827,23 @@
             return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
           }
           const tr = P.tr; if (tr.peak != null && tr.peak < need) return null; // its restocks are smaller than your load
+          // #171 From the log: the odds it's back within each wait, and how long you'd stand there on average (you leave as soon
+          // as it's in). The wait that gives the most per minute of trip wins; nothing if waiting barely helps.
+          if (landOdds(code, it, need, arrive) != null) {
+            const p0 = landOdds(code, it, need, arrive), len = 2 * oneWay(code, s); let up = p0, w = 0, b = null;
+            for (let u = 5; u <= mw; u += 5) { w += 5 * (1 - up); const o = landOdds(code, it, need, arrive + u); if (o > up) up = o; const v = up / (len + w); if (!b || v > b.v) b = { v, u, p: up, w }; }
+            if (!b || b.p < p0 + 0.1 || b.v <= p0 / len) return null;
+            const nr = nextRestock(code, it); let at = nr && nr.min; const C = tr.wait + (tr.sellMin || 0);
+            while (at != null && C > 5 && at < arrive - 5 && at + C <= arrive + b.u + 5) at += C;
+            return { wait: Math.max(2, Math.round(b.w)), upTo: b.u, p: b.p, at: at != null && at >= arrive - 15 && at <= arrive + b.u + 5 ? at : undefined, hi: b.u, err: P.err, n: P.n };
+          }
           const now = minNow(), raw = c.back != null ? c.back : c.out != null ? c.out + tr.wait : null;
-          // Restocks land on Torn's 15-minute ticks. A time already on a tick stays there: `now` has moved on a few ms since
-          // `back` was worked out, and outside sources give a time some seconds past the tick.
-          const R = raw == null ? null : nextTick(now + raw - (c.src ? 1 : 0.05)) - now;
+          const R = raw;
           if (R != null && R > arrive - 5) { // the predicted restock is just before (up to 5 min) or after you land
             if (R - arrive > mw) return null;
             const gap = R - arrive;
-            // Due just before you land: it's most likely there; if the restock is a tick late, it comes 15 min later.
-            if (gap < 1) return { wait: Math.min(mw, 3), upTo: Math.min(mw, Math.max(5, R + 15 - arrive)), p: 0.85, at: R, err: P.err, n: P.n };
+            // Due just before you land: it's most likely there; if not, it's late by about its usual error.
+            if (gap < 1) return { wait: Math.min(mw, 3), upTo: Math.min(mw, Math.max(5, Math.round(gap + 2 * P.err))), p: 0.85, at: R, err: P.err, n: P.n };
             return { wait: Math.min(mw, gap + 3), upTo: Math.min(mw, gap + Math.max(5, P.err)), p: 0.85, at: R, err: P.err, n: P.n };
           }
           // you'd land in a sold-out spell whose start isn't known: on average you wait half a spell, at most the longest seen
@@ -847,6 +909,7 @@
           const after = r.lasts ? ` You'd land about ${dur(r.gap)} after it, and a restock usually sells out within ${dur(r.lasts)}${r.lsrc === "guess" ? " (a guess until your log sees it)" : ""}, so it ${pp >= 0.75 ? "is likely still there" : pp >= 0.45 ? "may be gone" : "is likely gone again"} by then.` : "";
           let t;
           if (r.why === "prior") t = `Still learning ${nm}'s stock (needs about an hour of readings for a projection, 6 h for patterns). Until then it assumes a ${Math.round(pp * 100)}% chance it's there ${r.eta == null ? `after a ${ow}` : land}.`;
+          else if (r.why === "log") t = `${nm}: ${Math.round(pp * 100)}% likely there when you land, from how often it was in stock that long after selling out.`;
           else if (r.why === "share") t = `${nm} was in stock ${Math.round(pp * 100)}% of the time over the last ${Math.round(tr.span / 60)} h.`;
           else if (r.why === "left") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}. About ${Math.max(0, Math.round(r.left)).toLocaleString()} left ${land} (${ow})${r.left < r.top.n ? `, less than your ${r.top.n}` : ""}.`;
           else if (r.why === "gone") t = `${nm}: ${r.top.it.qty.toLocaleString()} in stock, selling about ${rate}, so it likely sells out around ${at(r.out)}, ${pre} (${ow}).`;
@@ -887,9 +950,27 @@
 
         // ---------- Restock-timed departures ----------
         // For an item, when should you take off? Uses the log's sell rate, how long a restock lasts and the usual
-        // wait between selling out and restocking. Restocks land on quarter-hour ticks; aim to land just after one.
+        // wait between selling out and restocking; aim to land just after a restock.
         // Minutes after the expected restock to land (your setting; negative = land early and wait there).
-        const landAfter = () => { const n = Number(cfg.landAfter); return cfg.landAfter === "" || cfg.landAfter == null || !isFinite(n) ? 2 : Math.max(-30, Math.min(60, n)); };
+        // Blank = land when the item is most likely there, by the log (#171).
+        const landSet = () => { const n = Number(cfg.landAfter); return cfg.landAfter === "" || cfg.landAfter == null || !isFinite(n) ? null : Math.max(-30, Math.min(60, n)); };
+        const landAfter = () => { const n = landSet(); return n == null ? 2 : n; };
+        // #171 Odds it's there if you land `m` minutes from now, straight from the log; null without enough past sell-outs.
+        function landOdds(code, it, need, m) {
+          const tr = trend(code, it.id); if (!tr) return null;
+          if (it.qty > 0) { if (!tr.rate) return null; return stillOdds(code, it, Math.min(need, it.qty), Math.max(0, it.qty - need) / tr.rate - Math.max(0, minNow() - tr.last), m); }
+          if (tr.emptySince == null) return null;
+          const r = sinceOut(code, it, need, tr.emptySince, minNow() + m); return r && r.p;
+        }
+        // The earliest landing from `from` to `to` (minutes from now) with about the best odds: { m, p } or null.
+        function bestLand(code, it, need, from, to) {
+          const step = to - from > 480 ? 10 : 5, pts = []; let top = 0;
+          const now = minNow(), first = Math.ceil((now + from) / step) * step - now; // on fixed clock marks, so the advice doesn't creep as you watch
+          for (let m = from; m <= to; m = m < first ? first : m + step) { const p = landOdds(code, it, need, m); if (p == null) continue; pts.push([m, p]); if (p > top) top = p; }
+          const hit = pts.find(x => x[1] >= top - LTOL); if (!hit) return null; let i = pts.indexOf(hit); for (let k = i + 1; k < pts.length && pts[k][0] - hit[0] <= 20; k++) if (pts[k][1] > pts[i][1] + 0.005) i = k; return { m: pts[i][0], p: pts[i][1] };
+        }
+        const LTOL = 0.04;
+        const fullNeed = (code, it, s) => { const tr = trend(code, it.id), pk = tr && tr.peak ? Math.max(1, Math.floor(tr.peak * 0.5)) : Infinity; return Math.max(1, Math.min(s.general || 1, pk)); };
         const gapWord = m => { const n = Math.round(m); return n > 0 ? `${n} min after` : n < 0 ? `${-n} min before` : "right on"; };
         const gapTxt = m => { const n = Math.round(m); return n > 0 ? `${n} min after it` : n < 0 ? `${-n} min before it` : "right as it restocks"; };
         // Sell rate and restock timing come from this device's log once it has watched the item restock; until
@@ -929,15 +1010,25 @@
             if (!rate) return Object.assign(base, { kind: tr ? "steady" : "open" });
             out = it.qty / rate - age;                          // minutes from now until it sells out
             if (out >= ow * 1.15 + 5) return Object.assign(base, { kind: "lasts", out, leaveBy: out / 1.15 - 5 - ow });
-            if (own) restock = nextTick(now + Math.max(0, out) + tr.wait) - now;
+            if (own) restock = Math.max(0, out) + tr.wait;
             else if (x && x.next != null) { restock = x.next; ext = true; }
             else return Object.assign(base, { kind: "sellsout", out });
           } else if (own && tr.emptySince != null) {
-            restock = nextTick(tr.emptySince + tr.wait) - now;
-            if (restock < 0) { overdue = true; restock = nextTick(now) - now; }
+            restock = tr.emptySince + tr.wait - now;
+            if (restock < 0) { overdue = true; restock = 0; }
           } else if (x && x.next != null) { restock = x.next; ext = true; }
           else return Object.assign(base, { kind: "empty" });
           const cycle = ext ? x.interval : lastsFor ? lastsFor + tr.wait : null;
+          if (landSet() == null && !ext) { // #171 land when it's most likely there
+            const from = ow + Math.max(0, win ? win.min : 0), cy2 = cycle || tr.wait * 1.3;
+            const to = Math.min(from + 24 * 60, Math.max(from + cy2 * 1.2, restock - tr.wait + (tr.waitHi || tr.wait) + (lastsFor || 0)));
+            const b = bestLand(code, it, fullNeed(code, it, s), from, to);
+            if (b) {
+              let R = restock, j = 0; while (cycle && R + cycle <= b.m + 5 && j < 200) { R += cycle; j++; }
+              const leaveIn = b.m - ow;
+              return Object.assign(base, { kind: "timed", restock: R, leaveIn, landIn: b.m, odds: b.p, overdue: overdue && !j, lastsFor, out, ext, skipped: j > 0, after: !!win && leaveIn > win.max });
+            }
+          }
           let leaveIn = restock + landAfter() - ow;
           // Too late to land on this restock? Fine if it should still have stock when you land; otherwise aim for the next one.
           if (leaveIn < 0) {
@@ -945,8 +1036,7 @@
             if (lastsFor && late <= lastsFor * 0.5) leaveIn = 0;
             else if (cycle) {
               let g = 0; while (leaveIn < 0 && g++ < 50) { restock += cycle; leaveIn += cycle; }
-              if (!ext) restock = nextTick(now + restock) - now;
-              leaveIn = Math.max(0, restock + landAfter() - ow); skipped = true;
+              skipped = true;
             }
             else return Object.assign(base, { kind: "miss", restock, ext });
           }
@@ -955,7 +1045,6 @@
             if (lastsFor && late <= lastsFor * 0.5) leaveIn = win.min;
             else if (cycle) {
               let g = 0; while (leaveIn < win.min && g++ < 200) { restock += cycle; leaveIn += cycle; }
-              if (!ext) { restock = nextTick(now + restock) - now; leaveIn = Math.max(win.min, restock + landAfter() - ow); }
               skipped = true; overdue = false;
             }
             else return Object.assign(base, { kind: "miss", restock, ext });
@@ -994,7 +1083,8 @@
             const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}${p.cyc ? ` ±${Math.max(1, Math.round(p.cyc.err))} min` : ""}.`;
             if (p.after) return `${what} ${when}<br>That's outside your flying hours (${endWord()} ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
             const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
-            return `${what} ${when}<br>${go}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
+            const od = p.odds != null ? ` <b>${Math.round(p.odds * 100)}%</b> likely it's there then.` : "";
+            return `${what} ${when}<br>${go}${od}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
           }
           if (p.kind === "there") {
             const here = p.eta < 1, land = here ? "You're there now." : `You land at <b>${at(p.eta)}</b>.`, rs = p.rs;
@@ -1018,7 +1108,7 @@
           if (!rows.length) return `${destHTML(s)}<p class="msg">Nothing profitable in your picked destinations.</p>`;
           return `${destHTML(s)}
             <div class="card"><div class="fg">
-              <label for="ttp-land">Land after restock (minutes)<span class="h">Below 0 = land early and wait</span></label><span class="fx"><button type="button" class="stp" data-a="landstep" data-d="-1" aria-label="One minute earlier">−</button><input id="ttp-land" type="number" min="-30" max="60" step="1" data-f="landAfter" value="${esc(landAfter())}"><button type="button" class="stp" data-a="landstep" data-d="1" aria-label="One minute later">+</button></span>
+              <label for="ttp-land">Land after restock (minutes)<span class="h">Blank = when it's most likely there. Below 0 = land early and wait</span></label><span class="fx"><button type="button" class="stp" data-a="landstep" data-d="-1" aria-label="One minute earlier">−</button><input id="ttp-land" type="number" min="-30" max="60" step="1" data-f="landAfter" placeholder="auto" value="${landSet() == null ? "" : esc(landSet())}"><button type="button" class="stp" data-a="landstep" data-d="1" aria-label="One minute later">+</button></span>
             </div></div>
             <div class="list">${rows.map(r => {
               const on = isDepart(r.code, r.it.id), can = r.p.kind === "timed" && !r.p.after && r.p.leaveIn > 0.5;
@@ -1043,7 +1133,7 @@
           const due = list.map(d => { const it = shop(d.code).find(x => x.id === d.id); return it ? { d, it, p: predict(d.code, it, s, flyWin(d.code, s)) } : null; })
             .filter(x => x && x.p.kind === "timed" && !x.p.after && x.p.leaveIn <= lead).sort((a, b) => a.p.leaveIn - b.p.leaveIn);
           if (!due.length) return hide();
-          const x = due[0], key = x.d.code + ":" + x.d.id + ":" + Math.round((hist.base + minNow() + x.p.restock) / 15);
+          const x = due[0], key = x.d.code + ":" + x.d.id;
           if (!depEl) {
             depEl = document.createElement("div"); depEl.id = "ttp-depbar"; depEl.setAttribute("role", "status");
             depEl.addEventListener("click", e => { const b = e.target.closest("[data-d]"); if (!b) return; cfg.departs = (cfg.departs || []).filter(d => !(d.code === b.dataset.code && d.id === +b.dataset.id)); save(); hide(); render(); });
@@ -1051,7 +1141,7 @@
           }
           depEl.innerHTML = `<div><b>✈ ${x.p.leaveIn <= 0.5 ? "Leave now" : "Leave " + inTxt(x.p.leaveIn)} for ${esc(COUNTRIES[x.d.code].name)}</b><br><span class="m">Lands ${clock(nowSec() + x.p.landIn * 60)}, ${gapWord(x.p.landIn - x.p.restock)} the ${esc(x.it.name)} restock expected about ${clock(nowSec() + x.p.restock * 60)}.</span></div>
             <div class="a"><a class="go" href="${TRAVEL_URL}">Travel agency</a><button type="button" data-d="1" data-code="${x.d.code}" data-id="${x.d.id}">Done</button></div>`;
-          if (!depFired[key]) { depFired[key] = 1; try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) {} depBeep(); }
+          if (!(Date.now() - depFired[key] < 45 * 60e3)) { depFired[key] = Date.now(); try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) {} depBeep(); }
         }
         let depAudio = null;
         function depBeep() {
@@ -1122,8 +1212,8 @@
             if (watch !== w0) return; // stopped or changed while checking
             watch.checked = Date.now();
             if (q > 0) hitWatch(q, how);
-            else if (watch.due && Date.now() > watch.due + 60e3) { // past the predicted restock and not back: move the backup to the next tick
-              const next = (Math.floor(Date.now() / 9e5) + 1) * 9e5 + 60e3;
+            else if (watch.due && Date.now() > watch.due + 60e3) { // past the predicted restock and not back: try again in 15 minutes
+              const next = Date.now() + 15 * 60e3;
               if (next < watch.until) { watch.due = next - 60e3; bookDue(next, false); }
             }
             LS.set("ttp_watch", watch);
@@ -1223,7 +1313,14 @@
         const ageMin = code => yata && yata.stocks[code] && yata.stocks[code].update ? (Date.now() / 1000 - yata.stocks[code].update) / 60 : null;
 
         // All shop items in a country with your numbers.
+        // Drawing a page asks for the same country lists thousands of times: within one calculation they're kept (shopM).
+        let shopM = null;
+        const oneCalc = fn => { if (shopM) return fn(); shopM = new Map(); try { return fn(); } finally { shopM = null; } };
         function shop(code) {
+          if (!shopM) return shopList(code);
+          const k = code + saleMode; let l = shopM.get(k); if (!l) shopM.set(k, l = shopList(code)); return l;
+        }
+        function shopList(code) {
           const st = yata && yata.stocks[code] && yata.stocks[code].stocks || [];
           return st.map(s => {
             const info = items && items.map[s.id];
@@ -1263,7 +1360,8 @@
         }
         const enabledCountries = () => Object.keys(COUNTRIES).filter(c => cfg.countries[c]);
         // Trips leaving Torn now, best first (by expected profit per hour in Safe mode).
-        function trips(s) { return enabledCountries().map(c => withOut(withRisk(loadout(c, s), s, 0), s)).sort((a, b) => valHour(b) - valHour(a)); }
+        const trips = s => oneCalc(() => trips0(s));
+        function trips0(s) { return enabledCountries().map(c => withOut(withRisk(loadout(c, s), s, 0), s)).sort((a, b) => valHour(b) - valHour(a)); }
 
         // Work something out as if every item were in stock (for showing what a sold-out item would make).
         const anyStock = fn => { const rs = cfg.respectStock; cfg.respectStock = false; try { return fn(); } finally { cfg.respectStock = rs; } };
@@ -1362,8 +1460,10 @@
           const now = Date.now() / 1000;
           const code = t && DEST_CODE[String(t.destination || "").toLowerCase()];
           if (t && t.time_left > 0) {
-            if (!code) return { state: "returning", landAt: now + t.time_left };
-            return { state: "outbound", code, landAt: now + t.time_left };
+            // time_left counts from when it was read, not from now; once it's up, you've landed.
+            const landAt = (me.fetched || Date.now()) / 1000 + t.time_left;
+            if (landAt > now) return code ? { state: "outbound", code, landAt } : { state: "returning", landAt };
+            return code ? { state: "abroad", code } : { state: "home" };
           }
           const ss = String((st && st.state) || "");
           const here = /abroad|hospital/i.test(ss) ? placeIn(st.description) : null; // "In Cayman Islands", "In a Caymanian hospital for 12 mins"
@@ -1411,7 +1511,8 @@
 
         // Plan: the most profit you can make before your end time, coming back to Torn (or with the last trip landing
         // abroad by then, if you chose that: its flight home and the time after your end time don't count against it).
-        function plan(s) {
+        const plan = s => oneCalc(() => plan0(s));
+        function plan0(s) {
           const w = where(), now = Date.now() / 1000;
           const steps = [];
           const cycCache = new Map();
@@ -1441,10 +1542,28 @@
             const w = timed ? 1 : Math.exp(-Math.max(0, j) / (cy.k || 3)), aim = restockOdds(since / 60, cy.D / 60, cy.Dsrc === "guess");
             return Math.max(0, Math.min(1, base + (aim - base) * w));
           };
-          const nextLand = (cy, earliest) => {
+          // The best odds you can get by timing an item from the moment it sells out, and how long after its usual restock that is.
+          const tpCache = new Map();
+          const timedPeak = (code, it, n) => {
+            const k = code + ":" + it.id + ":" + n; if (tpCache.has(k)) return tpCache.get(k);
+            const tr = trend(code, it.id), E = minNow() + 0.01; let r = null, top = 0;
+            if (tr && tr.wait != null) for (let d = Math.max(10, Math.ceil(oneWay(code, s) / 5) * 5), end = (tr.waitHi || tr.wait) + (tr.sellMin || 0); d <= end; d += 5) {
+              const o = sinceOut(code, it, n, E, E + d); if (o && o.p > top + 0.02) { top = o.p; r = { p: o.p, after: d - tr.wait }; } }
+            tpCache.set(k, r); return r;
+          };
+          const nextLand = (cy, earliest, code, it) => {
             if (cy.hidden) { // #164 land early by each restock's own error, and only as far ahead as the cycle can be trusted
               for (let j = 0, k = cy.k1; k <= cy.hc.K; j++, k++) { const R = cy.R1 + j * cy.C, land = R - cycEarly(cy.hc.errK[k]) * 60; if (land >= earliest) return { land, restock: R }; }
               return null;
+            }
+            if (landSet() == null) { // #171 the landing in the next cycle that earns the most per minute at its odds
+              const need = fullNeed(code, it, s), m0 = (earliest - now) / 60, len = 2 * oneWay(code, s); let b = null;
+              for (let d = 10; d <= Math.min(cy.C / 60 * 1.1, 600); d += 10) { const p = landOdds(code, it, need, m0 + d); if (p == null) break; if (p >= SURE && (!b || p / (len + d) > b.v)) b = { v: p / (len + d), d }; }
+              const tp = cy.steady ? timedPeak(code, it, need) : null; // #157
+              if (tp && tp.p >= SURE) { const L1 = cy.R1 + tp.after * 60, j = Math.max(0, Math.ceil((earliest - L1) / cy.C)), land = L1 + j * cy.C, d = (land - earliest) / 60;
+                if ((land - cy.R1) / 60 > 60 && (!b || tp.p / (len + d) > b.v)) return { land, restock: cy.R1 + j * cy.C }; }
+              if (b) { const land = earliest + b.d * 60, j = Math.max(0, Math.floor((land + 300 - cy.R1) / cy.C)); return { land, restock: cy.R1 + j * cy.C }; }
+              if (landOdds(code, it, need, m0) != null) return null;
             }
             const j = Math.max(0, Math.ceil((earliest - cy.R1 - landAfter() * 60) / cy.C)); return { land: cy.R1 + j * cy.C + landAfter() * 60, restock: cy.R1 + j * cy.C };
           };
@@ -1463,7 +1582,12 @@
             }
             const T = dep + oneWay(code, s) * 60, c0 = chance(code, it, n, s, leaveIn), cy = cyc(code, it);
             let c = c0;
-            if (cy) { const j = Math.floor((T - cy.R1) / cy.C), prev = cy.R1 + j * cy.C; c = Object.assign({}, c0, { p: pAt(cy, T, c0.p), cy: { j, prev, next: prev + cy.C, lasts: cy.D / 60, src: cy.Dsrc } }); }
+            if (cy && c0.why === "log" && !cy.hidden) {
+              // #157 A trip timed to a later restock of a steady item (Bearer Bonds) keeps the odds of timing it from a fresh
+              // sell-out, however far ahead: that's what you'll do when you go. Any other landing gets its odds as seen from now.
+              const tp = cy.steady ? timedPeak(code, it, n) : null, j = Math.floor((T - cy.R1) / cy.C);
+              if (tp && tp.p > c.p && (T - cy.R1) / 60 > 60 && Math.abs((T - cy.R1 - j * cy.C) / 60 - tp.after) <= 6) c = Object.assign({}, c0, { p: tp.p });
+            } else if (cy) { const j = Math.floor((T - cy.R1) / cy.C), prev = cy.R1 + j * cy.C; c = Object.assign({}, c0, { p: pAt(cy, T, c0.p), cy: { j, prev, next: prev + cy.C, lasts: cy.D / 60, src: cy.Dsrc } }); }
             const w = c.p < SURE ? waitPlan(code, it, n, s, {}, (T - now) / 60) : null;
             return w && w.p > c.p ? { p: w.p, c, w } : { p: c.p, c };
           };
@@ -1545,7 +1669,7 @@
           const opts = enabledCountries().map(c => withOut(withRisk(anyStock(() => loadout(c, s)), s, 60), s)).filter(t => val(t) > 0 && (endsAbroad() ? oneWay(t.code, s) : t.mins) <= W);
           // #91 Restock timing. For a trip whose main item restocks on a pattern (your log or the community
           // model), its odds depend on when you land: high just after a restock, low once it usually sells out.
-          // Each step picks the best profit per minute among: leave now, or wait so you land just after the next
+          // Each step picks the best profit per minute among: leave now, or wait so you land at a good moment after the next
           // restock (and fly a short trip in the wait if one fits). Odds drift back to the usual average for
           // restocks further ahead, since each predicted restock is less certain than the one before (not for steady,
           // well-predicted items: #157).
@@ -1583,7 +1707,7 @@
               opts.forEach((o, i) => {
                 if (nowV[i] && fits(o, t, spanMin(nowV[i].l) * 60)) consider(nowV[i].v, inWin(o, t, spanMin(nowV[i].l) * 60), { o, dep: t, r: nowV[i] });
                 const cy = safe() && o.risk ? cyc(o.code, o.risk.top.it) : null; if (!cy) return;
-                const nl = nextLand(cy, t + oneWay(o.code, s) * 60); if (!nl) return;
+                const nl = nextLand(cy, t + oneWay(o.code, s) * 60, o.code, o.risk.top.it); if (!nl) return;
                 const dep = nl.land - oneWay(o.code, s) * 60;
                 if (dep - t < 5 * 60 || dep - t > cy.C || !fits(o, dep, o.mins * 60)) return;
                 const r = valAt(o, dep); if (!r.l.picks.some(p => p.it.id === o.risk.top.it.id)) return; // still unlikely: not worth timing
@@ -2070,10 +2194,10 @@
             return;
           }
           const s = setup();
-          body.innerHTML = statusHTML(s) +
+          body.innerHTML = oneCalc(() => statusHTML(s) +
             `<div class="seg tabsrow" role="tablist">${[["trips", "Overview"], ["timing", "Timing"], ["plan", "Plan"]].map(([k, l]) => `<button type="button" data-a="tab" data-v="${k}" class="${cfg.tab === k ? "on" : ""}" role="tab" aria-selected="${cfg.tab === k}">${l}</button>`).join("")}</div>` +
             (!yata || !items ? `<p class="msg">${loading ? "Loading abroad stock and prices…" : "No data yet. Tap Refresh."}</p>` :
-              cfg.tab === "trips" ? tripsHTML(s) : cfg.tab === "timing" ? timingHTML(s) : cfg.tab === "plan" ? planHTML(s) : settingsHTML(s));
+              cfg.tab === "trips" ? tripsHTML(s) : cfg.tab === "timing" ? timingHTML(s) : cfg.tab === "plan" ? planHTML(s) : settingsHTML(s)));
           body.scrollTop = y;
         }
 
@@ -2188,11 +2312,10 @@
             const t0 = a[i - 2], q0 = a[i - 1], t1 = a[i], q1 = a[i + 1], close = t1 - t0 <= 90;
             if (q0 > 0 && q1 === 0) zero = close ? hist.base + (t0 + t1) / 2 : null;
             else if (q0 === 0 && q1 === 0 && !sameSpell(t0, t1)) zero = null;
-            else if (q0 === 0 && rise(q0, q1, cap)) { if (close) out.push({ at: hist.base + Math.min(nextTick(t0), t1), zero }); zero = null; }
+            else if (q0 === 0 && rise(q0, q1, cap)) { if (close) out.push({ at: hist.base + (t0 + t1) / 2, zero }); zero = null; }
           }
           return out;
         }
-        const absTick = m => Math.ceil(m / 15) * 15;
         const scoreCache = new Map();
         function score(code, id) {
           const k = code + ":" + id, a = hist.s[k] || [], pp = preds.p[k] || [];
@@ -2204,7 +2327,7 @@
           rs.forEach((r, i) => {
             if (r.zero != null) {
               const others = waits.slice(); others.splice(others.indexOf(r.at - r.zero), 1);
-              if (others.length >= 2) errs.own.push(Math.abs(absTick(r.zero + median(others)) - r.at));
+              if (others.length >= 2) errs.own.push(Math.abs(r.zero + median(others) - r.at));
             }
             if (mi && mi[0] > 0) { const I = mi[0] / 60, L = mi[1] / 60; errs.model.push(Math.abs(L + Math.round((r.at - L) / I) * I - r.at)); }
             const prev = i ? rs[i - 1].at : -Infinity, made = pp.filter(x => x[0] <= r.at - 5 && x[0] > prev);
@@ -2221,8 +2344,8 @@
           const tr = trend(code, it.id), now = minNow(), own = !!tr && tr.wait != null, k = code + ":" + it.id, nowS = Date.now() / 1000;
           const cand = {};
           if (own) {
-            if (it.qty <= 0) { if (tr.emptySince != null) { const r = nextTick(tr.emptySince + tr.wait) - now; cand.own = { min: Math.max(0, r), due: r < 0 }; } }
-            else { const rate = tr.rate || ((outside(code, it.id) || {}).rate) || null; if (rate) cand.own = { min: nextTick(now + Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait) - now }; }
+            if (it.qty <= 0) { if (tr.emptySince != null) { const r = tr.emptySince + tr.wait - now; cand.own = { min: Math.max(0, r), due: r < 0 }; } }
+            else { const rate = tr.rate || ((outside(code, it.id) || {}).rate) || null; if (rate) cand.own = { min: Math.max(0, it.qty / rate - Math.max(0, now - tr.last)) + tr.wait }; }
           }
           { const n = cycNext(code, it.id, 0); if (n) cand.cyc = { min: n.min, err: n.err }; } // #164
           if (cfg.outside) {
@@ -2410,6 +2533,7 @@
           let t = `Lands ${clock(x.abroad)}${x.n > 1 ? " on the first trip" : ""}. `;
           if (c && (c.j >= 0 || x.abroad - c.prev < c.lasts * 60)) t += `${nm} restocks about ${clock(c.prev)}, ${dur((x.abroad - c.prev) / 60)} before you land, and a restock usually sells out within ${dur(c.lasts)}${c.src === "guess" ? " (a guess until your log sees it)" : ""}, so it ${r.p < 0.45 ? "is likely gone again" : "may be gone"} by then (${pct}%). Next restock about ${clock(c.next)}${c.j >= 1 ? "; restocks this far ahead are less certain" : ""}.`;
           else if (c) t += `You land before ${nm}'s next restock, expected about ${clock(c.next)} (${pct}%).`;
+          else if (r.why === "log") t += `${nm} is ${pct}% likely there then, from how often it was in stock that long after selling out.`;
           else if (r.why === "share") t += `${nm} was in stock ${pct}% of the time over the last ${Math.round(r.tr.span / 60)} h, and its restocks can't be timed yet, so that's the chance used.`;
           else if (r.why === "prior") t += `${nm}'s stock is still being learned, so ${pct}% is a guess for a ${dur(oneWay(x.code, s))} flight.`;
           else t += `${nm}: ${pct}% chance it's there.`;
@@ -2452,7 +2576,7 @@
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.wait ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}${wBtn(x.now || x.l)}</div>` : ""}
               ${laterWhy(x, s)}
               ${x.picked ? `<div class="bk" data-stop="1">You switched to this safer trip; the rest of the day is planned around it. <button type="button" data-a="undosafer">Undo</button></div>` : ""}
-              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land ${x.timed.early ? `${x.timed.early} min before` : "just after"} the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>${x.timed.early ? " and wait for it" : ""}.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
+              ${x.timed ? `<div class="bk" data-stop="1">${x.wait >= 1 ? `Wait ${dur(x.wait)}, then leave` : "Leave"} ${clock(x.leave)} to land ${x.timed.early ? `${x.timed.early} min before` : (x.abroad - x.timed.restock) / 60 > 5 ? `${Math.round((x.abroad - x.timed.restock) / 60)} min after` : "just after"} the ${esc(x.timed.it.name)} restock expected about <b>${clock(x.timed.restock)}</b>${x.timed.early ? " and wait for it" : ""}.${x.timed.lasts ? ` It usually sells out within ${dur(x.timed.lasts)}${x.timed.src === "guess" ? " (a guess until your log sees it)" : ""}.` : ""}${x.l.risk && x.l.risk.p < 0.75 ? ` Counted at a ${Math.round(x.l.risk.p * 100)}% chance${x.l.risk.cy && x.l.risk.cy.j >= 1 ? ", since restocks this far ahead are less certain" : ""}.` : ""}</div>` : ""}
               ${x.fixed ? `<div class="bk" data-stop="1">Timed to land ${gapWord((x.abroad - x.fixed.restock) / 60)} the ${esc(x.fixed.it.name)} restock expected about <b>${clock(x.fixed.restock)}</b>. The other trips are planned around it; the time moves if the prediction does. <button type="button" data-a="depart" data-code="${x.code}" data-id="${x.fixed.it.id}" style="margin-left:6px">Remove</button></div>` : ""}
               <div class="r2">${x.n > 1 ? `${short(x.l.net + outProfit(x.l))} profit a trip, ${dur(spanMin(x.l))} each${x.l.wait ? " (with the wait)" : ""}` : x.first ? `Home ${clock(x.back)}` : `Land ${clock(x.abroad)}, home ${clock(x.back)}`}</div>
               <div class="hint">${isOpen ? "Hide items ▾" : "All items here ▸"}</div>
@@ -2558,7 +2682,7 @@
           else if (act === "undosafer") { cfg.firstPick = null; save(); render(); }
           else if (act === "fromnow") { try { document.activeElement && document.activeElement.blur(); } catch (e2) {} cfg.from = ""; save(); render(); }
           else if (act === "destall") { Object.keys(COUNTRIES).forEach(c => { cfg.countries[c] = true; }); save(); render(); }
-          else if (act === "clearhist") { hist = newHist(); trendCache.clear(); saveHist(); render(); }
+          else if (act === "clearhist") { hist = newHist(); trendCache.clear(); saveHist(); rlog = null; try { localStorage.removeItem("ttp_rlog"); } catch (e2) {} render(); }
           else if (act === "tab") {
             // The cog opens Settings; tapping it again goes back to the tab you were on.
             const v = a.dataset.v;
