@@ -62,7 +62,9 @@ function take(got) {
       const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
       const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap);
       if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 60) a[n - 2] = t;           // extend a flat run (a point at least hourly)
-      else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
+      // Too soon: replace the last point, so points stay about 10 minutes apart. Measured from the point before it: with a
+      // reading every 5 minutes, measuring from the last point replaced it every time and nothing in between was kept (Dec 17-24).
+      else if (t - a[n - 4] <= 12 && t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; }
       else a.push(t, q);
     }
   }

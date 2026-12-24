@@ -308,7 +308,7 @@
           if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) return;
           const fresh = rlog && rlog.repo === repo;
           if (fresh && !rlog.err && Date.now() - rlog.got < (force ? 2 : 15) * 60e3) return;
-          const file = fresh && rlog.full ? "recent.json" : "history.json";
+          const file = fresh && rlog.full === 2 ? "recent.json" : "history.json"; // 2: read since the Dec 24 repair of the log
           let d;
           try { d = await timed(crossGet(`https://raw.githubusercontent.com/${repo}/main/${file}?t=${Math.floor(Date.now() / 60e3)}`), 20000); }
           catch (e) { rlog = Object.assign({}, fresh ? rlog : { repo }, { got: Date.now(), err: "not reached" }); LS.set("ttp_rlog", rlog); return; }
@@ -326,7 +326,7 @@
           });
           Object.entries(d.up || {}).forEach(([code, t]) => { const r = t - hist.base; if (COUNTRIES[code] && (hist.up[code] == null || r > hist.up[code])) hist.up[code] = r; });
           pruneHist(KEEP_MIN); trendCache.clear(); saveHist();
-          rlog = { repo, got: Date.now(), ts: Number(d.ts) || 0, full: true, err: "" };
+          rlog = { repo, got: Date.now(), ts: Number(d.ts) || 0, full: 2, err: "" };
           LS.set("ttp_rlog", rlog);
         }
         async function refresh(force) {
@@ -443,7 +443,7 @@
               const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
               const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap); // sold out / back / restock
               if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 30) a[n - 2] = t;     // extend a flat run
-              else if (t - lt < 10 && (q === 0) === (lq === 0) && !rise(lq, q, cap) && !lastSig) { a[n - 2] = t; a[n - 1] = q; } // too soon: replace
+              else if (t - lt < 10 && !lastSig && t - a[n - 4] <= 12 && (q === 0) === (lq === 0) && !rise(lq, q, cap)) { a[n - 2] = t; a[n - 1] = q; } // too soon: replace (never moving it over 12 min from the point before)
               else a.push(t, q);
             });
           });
@@ -2285,7 +2285,7 @@
           let path = "", gaps = "", marks = "";
           pts.forEach((p, i) => {
             const prev = pts[i - 1];
-            if (prev && p[0] - prev[0] > 90) { gaps += `<line x1="${X(prev[0]).toFixed(1)}" y1="${H}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--mu)" stroke-dasharray="2 3"/>`; path += ` M${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`; }
+            if (prev && !sameSpell(prev[0], p[0])) { gaps += `<line x1="${X(prev[0]).toFixed(1)}" y1="${H}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--mu)" stroke-dasharray="2 3"/>`; path += ` M${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`; }
             else path += `${i ? " L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`;
             if (prev && p[0] - prev[0] <= 90 && rise(prev[1], p[1], cap)) marks += `<line x1="${X(p[0]).toFixed(1)}" y1="${top}" x2="${X(p[0]).toFixed(1)}" y2="${H}" stroke="var(--ok)" stroke-dasharray="3 3" opacity=".7"/>`;
           });
