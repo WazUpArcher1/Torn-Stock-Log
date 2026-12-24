@@ -54,13 +54,15 @@
         // ---------- Settings ----------
         const DEFAULTS = {
           tab: "trips", method: "auto", book: "auto", capOverride: "", special: "auto", tourism: false,
-          tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 80,
+          tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 70,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
           blacklist: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: "", timingHours: true, outside: true, logRepo: "", hideLoss: true,
         };
         let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
         if (cfg.landV !== 1) { if (Number(cfg.landAfter) === 2) cfg.landAfter = ""; cfg.landV = 1; } // Dec 24: 2 was the old default, now it picks the best landing itself
+        // Dec 24: 80 was the default for the old odds (padded guesses of 85-90%). With odds measured on the log, 70 earned the most.
+        if (cfg.sureV !== 1) { if (Number(cfg.sureMin) === 80) cfg.sureMin = 70; cfg.sureV = 1; }
         cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
         cfg.countries = Object.assign({}, DEFAULTS.countries, cfg.countries);
         const save = () => LS.set("ttp_cfg", cfg);
@@ -804,7 +806,7 @@
         // item is worth a short wait (up to the limit in Settings, default 30 min): either its predicted restock is due
         // soon after you land, or (when you'd land in a later sold-out spell) its spells are short enough to sit out.
         // #126 How likely an item must be (in stock when you land, or after your wait) for the Plan to buy it.
-        const sureMin = () => { const v = cfg.sureMin; return v === "" || v == null ? 0.8 : Math.max(0.5, Math.min(0.95, (Number(v) || 80) / 100)); };
+        const sureMin = () => { const v = cfg.sureMin; return v === "" || v == null ? 0.7 : Math.max(0.5, Math.min(0.95, (Number(v) || 70) / 100)); };
         const maxWait = () => { const v = cfg.maxWait; return v === "" || v == null ? 30 : Math.max(0, Math.min(120, Number(v) || 0)); };
         function predictable(code, it) {
           const tr = trend(code, it.id), sc = score(code, it.id).own, hc = hiddenCycle(code, it.id); // #164
@@ -1511,8 +1513,10 @@
 
         // Plan: the most profit you can make before your end time, coming back to Torn (or with the last trip landing
         // abroad by then, if you chose that: its flight home and the time after your end time don't count against it).
-        const plan = s => oneCalc(() => plan0(s));
-        function plan0(s) {
+        // Nothing likely enough anywhere? Then the best of what's at least 50% likely, rather than an empty plan.
+        const plan = s => oneCalc(() => { const p = plan0(s, sureMin()); if (p.steps.length || !safe() || sureMin() <= 0.5) return p;
+          const q = plan0(s, 0.5); return q.steps.length ? Object.assign(q, { loose: true }) : p; });
+        function plan0(s, SURE) {
           const w = where(), now = Date.now() / 1000;
           const steps = [];
           const cycCache = new Map();
@@ -1570,7 +1574,6 @@
           // #126 Consistent plan: a trip only buys items at least SURE likely to be there when you land, or after a
           // planned wait at the shop (#125). The most valuable item leads only when it's likely; otherwise the trip is
           // planned around what is, so there's no "if it's gone, buy this instead" to work out at the shop.
-          const SURE = sureMin();
           // Odds for one item: live stock for a trip leaving within 45 min; later, its restock pattern, else its
           // in-stock share. A wait at the shop counts when it lifts the odds.
           const itemOdds = (code, it, n, dep) => {
@@ -2591,8 +2594,9 @@
             <div class="hero"><div><div class="big">${short(p.total)}</div><div class="sub">${safe() ? "expected, " : ""}${p.steps.length} trip${p.steps.length === 1 ? "" : "s"}</div></div>
               <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})${(() => { const b = p.steps.length ? p.steps[p.steps.length - 1].back : 0; return b > p.end + 60 ? `, home ${clock(b)}` : ""; })()}<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
             ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
+            ${p.loose ? `<p class="msg">Nothing is ${Math.round(sureMin() * 100)}% likely to be there, so these are the best of what's at least 50% likely.</p>` : ""}
             ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No ${safe() ? `trip with items at least ${Math.round(sureMin() * 100)}% likely to be there` : "profitable round trip"} fits before ${clock(p.end)}. Try ${safe() ? "more countries, a later end time, or a lower <b>Plan: how sure</b> in ⚙" : "a later end time"}.</p>`}
-            ${p.steps.length && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}`;
+            ${p.steps.length && !p.loose && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}`;
         }
 
         // Which outside downloads worked last time (also the quickest way to check them on a new device).

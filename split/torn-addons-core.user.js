@@ -496,7 +496,7 @@
           ["Max cash per trip", "What every trip may spend. Blank = no limit (in the shop abroad, your cash on hand)"],
           ["Market tax %", "Taken off Item Market sell prices"],
           ["Wait abroad", "How long a trip may wait at the shop for a restock, only for items your log predicts well. 0 = never"],
-          ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there"],
+          ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there (70% by default). If nothing is, the Plan takes the best of what's at least 50% likely and says so"],
           ["Safe ranking", "Rank trips by expected profit, counting the chance the main item is gone. Off = assume everything is in stock"],
           ["Count exports", "Add the best export to each trip"],
           ["Sell through my bazaar", "Value an import at your bazaar price (no market fee) when it's listed there"],
