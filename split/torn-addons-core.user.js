@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons Core
 // @namespace    torn-addons-alan
-// @version      1.85.0
+// @version      1.86.0
 // @description  The base for the separate Torn Addons tools: API key, shared API budget, menu, Guide and Settings. Install it plus the tools you want.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
@@ -427,6 +427,7 @@
         ["Tags", gT([["Passive", "Comes with time. Just keep playing"], ["Grind", "Repeat an action until you hit the number"], ["Money", "Mostly spending, buying or holding money"], ["Event", "Only during a yearly event or competition, or no longer available"], ["Legacy", "Old Crimes 1.0 award. Crimes 2.0 doesn't count toward it"]])],
         ["Nerve plan tab", gP("The big number is the days to earn every merit that nerve can buy, at your Nerve / day. Under it: merits by week 1, month 1 and so on.")
           + gP("The plan uses the least total nerve for every merit. Skill honors need many attempts at one crime anyway, and those count toward its category's medals and Total offenses too, so they're used for them. What's left goes on the cheapest crime per success. Then it orders those attempts so the quickest merits come first.")
+          + gP("Crimes at skill 100 have nothing left to train, so medals are filled with crimes still under 100 first. What can only be done past 100 comes last and says so. This can cost more nerve; ⚙ → Past skill 100 → Least nerve turns it off.")
           + gT([
             ["Your nerve use", "Nerve a day all time, lately, and natural regen (1 every 5 minutes, 288 a day). Use plans with that number. Busts count as 5 nerve each"],
             ["Where the nerve goes", "Each crime's share of the plan. Off leaves a crime out; awards only that crime counts toward drop out too"],
@@ -446,6 +447,7 @@
         ["Settings (⚙)", gT([
           ["Nerve / day", "What the plan spends each day. Raise it if you use refills"],
           ["Estimate", "My success rate, or All succeed (the minimum)"],
+          ["Past skill 100", "Last resort: crimes at skill 100 are only used when nothing under 100 counts. Least nerve: the cheapest crimes, whatever their skill"],
           ["Crimes to plan with", "Same as Off in Where the nerve goes"],
           ["Awards list", "Progress weight, the score with no progress known, the money penalty, and the player count behind % have"],
           ["Copy debug data", "Award wording and your stat names, to fix progress matching. No API key in it"],
@@ -729,7 +731,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.85.0";
+  const GM_VERSION = "1.86.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

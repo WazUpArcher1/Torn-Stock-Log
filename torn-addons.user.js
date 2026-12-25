@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.85.0
+// @version      1.86.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -777,7 +777,18 @@
         //   attempts. Without caps it's the old order: quickest merits, but it can spend nerve twice (theft medals
         //   filled with Search for Cash, then Pickpocketing's skill-honor attempts overshoot them).
         // Skill honors use your measured skill gain per attempt (rough: gains usually slow down at higher skill).
-        function leastNerve(acts, pending, cnt) {
+        // Alan, Dec 25: don't train past skill 100 if possible. Attempts at a crime already at 100 raise no skill, so (unless
+        // "Past skill 100" is set to Least nerve) every medal is filled with crimes still under 100 first, and what can't be
+        // comes at the very end. soft = attempts left to skill 100 per crime. A crime without a measured gain counts as taking
+        // as many attempts in all as your other crimes do.
+        function toHundred(acts) {
+          const xs = Object.values(acts).map(o => o.x).filter(x => x.k !== "bust"), left = x => Math.max(0, Math.ceil((100 - x.skill) / x.gain - 1e-9));
+          const all = xs.filter(x => x.gain && x.skill < 100).map(x => (x.total || 0) + left(x)).sort((a, b) => a - b), mid = all.length ? all[all.length >> 1] : null;
+          const soft = { bust: Infinity };
+          xs.forEach(x => { soft[x.k] = x.skill >= 100 ? 0 : x.gain ? left(x) : mid == null ? Infinity : Math.max(0, mid - (x.total || 0)); });
+          return soft;
+        }
+        function leastNerve(acts, pending, cnt, soft) {
           const n = {}, need = {};
           Object.keys(acts).forEach(k => { n[k] = 0; });
           pending.forEach(p => { need[p.counter] = Math.max(need[p.counter] || 0, p.target - cnt[p.counter]); });
@@ -785,9 +796,13 @@
           const movers = c => Object.values(acts).filter(o => o.counters[c] > 0);
           Object.keys(need).forEach(c => { const m = movers(c); if (m.length === 1 && need[c] > 0) n[m[0].k] = Math.max(n[m[0].k], Math.ceil(need[c] / m[0].counters[c] - 1e-9)); });
           const fill = c => {
-            const short = need[c] - got(c), m = movers(c); if (short <= 1e-9 || !m.length) return;
-            const o = m.reduce((b, x) => x.per / x.counters[c] < b.per / b.counters[c] ? x : b);
-            n[o.k] += Math.ceil(short / o.counters[c] - 1e-9);
+            let short = need[c] - got(c); const m = movers(c).sort((a, b) => a.per / a.counters[c] - b.per / b.counters[c]); if (short <= 1e-9 || !m.length) return;
+            if (soft) for (const o of m) {
+              const k = Math.min(Math.max(0, soft[o.k] - n[o.k]), Math.ceil(short / o.counters[c] - 1e-9));
+              if (k > 0) { n[o.k] += k; short -= k * o.counters[c]; }
+              if (short <= 1e-9) return;
+            }
+            n[m[0].k] += Math.ceil(short / m[0].counters[c] - 1e-9);
           };
           Object.keys(need).filter(c => c !== "criminaloffenses" && movers(c).length > 1).forEach(fill);
           if (need.criminaloffenses) fill("criminaloffenses");
@@ -801,15 +816,18 @@
           Object.values(acts).forEach(o => Object.keys(o.counters).forEach(c => { cnt0[c] = counterValue(ctx, c); }));
           const pending0 = awards.filter(a => !a.have && NERVE[a.key] && a.prog && Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0))
             .map(a => ({ a, counter: NERVE[a.key].counter, target: a.prog.target }));
-          function run(caps) {
+          const soft = state.past100 === "any" ? null : toHundred(acts);
+          // With soft: first everything that still raises a skill, then what's left past 100.
+          function run(caps, soft) {
             const cnt = Object.assign({}, cnt0), done = {};
             let pending = pending0.slice();
             const steps = [], byAction = {};
-            let cum = 0, merits = 0, guard = 0;
-            const roomOf = o => caps ? (caps[o.k] || 0) - (done[o.k] || 0) : Infinity;
+            let cum = 0, merits = 0, guard = 0, late = !soft, pastCost = 0;
+            const roomOf = o => { const d = done[o.k] || 0, r = caps ? (caps[o.k] || 0) - d : Infinity; return late ? r : Math.min(r, Math.max(0, soft[o.k] - d)); };
             // Do `attempts` of crime o: move its counters, collect the awards it finishes, add or extend a step.
             const apply = (o, attempts) => {
-              const cost = Math.ceil(attempts * o.per);
+              const cost = Math.ceil(attempts * o.per), past = !!soft && (done[o.k] || 0) >= soft[o.k];
+              if (past) pastCost += cost;
               done[o.k] = (done[o.k] || 0) + attempts;
               Object.entries(o.counters).forEach(([c, g]) => { cnt[c] += attempts * g; });
               const earned = pending.filter(p => cnt[p.counter] >= p.target - 1e-6);
@@ -819,7 +837,7 @@
               const ba = byAction[o.k] || (byAction[o.k] = { name: o.name, attempts: 0, cost: 0, merits: 0, per: o.per, rate: x.rate, known: !!x.rate, measured: x.measured !== false });
               ba.attempts += attempts; ba.cost += cost; ba.merits += earned.length;
               let last = steps[steps.length - 1];
-              if (!last || last.k !== o.k) steps.push(last = { k: o.k, action: o.name, url: o.url, attempts: 0, cost: 0, cum, merits, earned: [], at: {} });
+              if (!last || last.k !== o.k || last.past !== past) steps.push(last = { k: o.k, past, action: o.name, url: o.url, attempts: 0, cost: 0, cum, merits, earned: [], at: {} });
               // the attempt in this step where each award lands
               earned.forEach(p => { const g = o.counters[p.counter] || 1; last.at[p.a.key] = last.attempts + Math.max(1, Math.min(attempts, Math.ceil((attempts * g - (cnt[p.counter] - p.target)) / g - 1e-9))); });
               last.attempts += attempts; last.cost += cost; last.cum = cum; last.merits = merits; last.earned.push(...earned.map(p => p.a));
@@ -852,15 +870,21 @@
                 }
                 if (need <= 1e-9 && (!combo || cost < combo.cost)) combo = { use, cost };
               }
+              if (!combo && !late) {
+                // Nothing more can be finished under 100: use up those attempts (they count toward the rest), then go past it.
+                Object.values(acts).forEach(o => { const n = roomOf(o); if (n > 0 && isFinite(n) && pending.some(p => o.counters[p.counter] > 0)) apply(o, n); });
+                late = true; continue;
+              }
               if (!combo) break;
               combo.use.forEach(([o, n]) => { if (n > 0) apply(o, n); });
             }
-            return { steps, total: cum, merits, byAction, left: pending.length };
+            return { steps, total: cum, merits, byAction, left: pending.length, pastCost };
           }
           const quick = run(null), least = run(leastNerve(acts, pending0, cnt0));
-          const use = least.left <= quick.left && least.total <= quick.total ? least : quick;
+          let use = least.left <= quick.left && least.total <= quick.total ? least : quick, extra = 0;
+          if (soft) { const u = run(leastNerve(acts, pending0, cnt0, soft), soft); if (u.left <= use.left) { extra = Math.max(0, u.total - use.total); use = u; } }
           const blocked = awards.filter(a => !a.have && NERVE[a.key] && a.prog && !Object.values(acts).some(o => o.counters[NERVE[a.key].counter] > 0) && Object.values(all).some(o => o.counters[NERVE[a.key].counter] > 0)).length;
-          return Object.assign({}, use, { blocked, all, saved: Math.max(0, quick.total - use.total) });
+          return Object.assign({}, use, { blocked, all, extra, saved: Math.max(0, quick.total - use.total) });
         }
 
         const segHTML = (f, opts) => `<div class="seg" role="group">${opts.map(([v, label]) => { const on = String(state[f] == null || state[f] === "" ? opts[0][0] : state[f]) === v; return `<button type="button" data-a="set" data-f="${f}" data-v="${v}" class="${on ? "on" : ""}" aria-pressed="${on}">${label}</button>`; }).join("")}</div>`;
@@ -1014,7 +1038,7 @@
           const path = groups.map(g => `<div class="ph"><span>${g.label}</span><span>${g.merits} merit${g.merits === 1 ? "" : "s"}</span></div>
             <ol class="tl">${g.steps.map(s => `<li>
               <div class="tl-top"><b>${esc(s.action)}</b><span class="tl-r"><span class="day">Day ${fmt(dayOf(s.cum))}</span>${s.url ? `<a class="go" href="${esc(s.url)}">Go</a>` : ""}</span></div>
-              <div class="tl-sub">${fmt(s.attempts)} attempts · ${fmt(s.cost)} nerve · ${short(s.cum)} total</div>
+              <div class="tl-sub">${fmt(s.attempts)} attempts · ${fmt(s.cost)} nerve · ${short(s.cum)} total${s.past ? " · past skill 100" : ""}${s.earned.length ? "" : " · for the steps below"}</div>
               <div class="aw">${s.earned.map(a => { const k = s.cum + ":" + a.key; return `<button type="button" class="pill ${a.kind}${awOpen === k ? " on" : ""}" data-a="awinfo" data-k="${esc(k)}" aria-expanded="${awOpen === k}">${esc(a.name)}${s.at && s.at[a.key] && s.earned.length > 1 ? ` <small style="opacity:.7">· ${fmt(s.at[a.key])}</small>` : ""}</button>`; }).join("")}</div>
               ${(() => { const a = awOpen && s.earned.find(x => s.cum + ":" + x.key === awOpen); return a ? awInfo(a) : ""; })()}
             </li>`).join("")}</ol>`).join("");
@@ -1022,7 +1046,7 @@
           return `<div class="plan">
             <div class="hero">
               <div class="hero-main"><span class="big">${fmt(totalDays)}</span><span class="unit">days</span></div>
-              <div class="hero-sub">to earn all <b>${plan.merits}</b> nerve merits<br><b>${short(plan.total)}</b> nerve at ${fmt(budget)}/day${plan.saved >= 1 ? `<br>Least nerve: ${short(plan.saved)} less than chasing the next merit each step` : ""}</div>
+              <div class="hero-sub">to earn all <b>${plan.merits}</b> nerve merits<br><b>${short(plan.total)}</b> nerve at ${fmt(budget)}/day${plan.pastCost >= 1 ? `<br>${short(plan.pastCost)} of it is past skill 100, done last` : ""}${plan.extra >= 1 ? `<br>Avoiding skill 100 adds ${short(plan.extra)} nerve` : ""}${plan.saved >= 1 && state.past100 === "any" ? `<br>Least nerve: ${short(plan.saved)} less than chasing the next merit each step` : ""}</div>
             </div>
             <div class="miles">${miles}</div>
             ${useHTML(budget)}
@@ -1392,8 +1416,8 @@
         // ---------- State ----------
         let awards = [], player = null, loading = false, popInfo = { n: 0, src: "" };
         let awOpen = null; // Nerve plan: the award bubble that's open ("<step>:<award key>")
-        const SAVED = ["status", "kind", "tag", "sort", "hideLimited", "customPop", "nerveMode", "nerveBudget", "planScope", "wProg", "wUnk", "moneyPen", "nerveBanner", "meritFocus", "mainWeapon", "showFilters", "skillSort", "lastView", "skipCrimes"];
-        const state = Object.assign({ status: "missing", kind: "all", tag: "all", sort: "ease", hideLimited: true, q: "", customPop: 0, nerveMode: "rate", nerveBudget: 288, planScope: "all",
+        const SAVED = ["status", "kind", "tag", "sort", "hideLimited", "customPop", "nerveMode", "nerveBudget", "planScope", "past100", "wProg", "wUnk", "moneyPen", "nerveBanner", "meritFocus", "mainWeapon", "showFilters", "skillSort", "lastView", "skipCrimes"];
+        const state = Object.assign({ status: "missing", kind: "all", tag: "all", sort: "ease", hideLimited: true, q: "", customPop: 0, nerveMode: "rate", nerveBudget: 288, planScope: "all", past100: "last",
           wProg: 60, wUnk: 75, moneyPen: 10, nerveBanner: true, meritFocus: "balanced", mainWeapon: "", showFilters: false, skillSort: "merits", skipCrimes: [] }, LS.get("tmt_filters", {}));
         state.q = "";
         if (state.status === "settings") state.status = "plan";
@@ -1856,6 +1880,7 @@
             <div class="pset">
               <label class="fld" for="tmt-budget"><span>Nerve / day</span><input id="tmt-budget" class="num" type="number" min="1" inputmode="numeric" data-f="nerveBudget" value="${budget}"></label>
               <div class="fld"><span>Estimate</span>${segHTML("nerveMode", [["rate", "My success rate"], ["min", "All succeed"]])}</div>
+              <div class="fld"><span>Past skill 100</span>${segHTML("past100", [["last", "Last resort"], ["any", "Least nerve"]])}</div>
               <div class="fld"><span>Show</span>${segHTML("planScope", [["all", "Full path"], ["next", "Next 25"]])}</div>
             </div>
             <p class="msg" style="margin-top:8px">Crimes to plan with:</p>
@@ -7445,6 +7470,7 @@
         ["Tags", gT([["Passive", "Comes with time. Just keep playing"], ["Grind", "Repeat an action until you hit the number"], ["Money", "Mostly spending, buying or holding money"], ["Event", "Only during a yearly event or competition, or no longer available"], ["Legacy", "Old Crimes 1.0 award. Crimes 2.0 doesn't count toward it"]])],
         ["Nerve plan tab", gP("The big number is the days to earn every merit that nerve can buy, at your Nerve / day. Under it: merits by week 1, month 1 and so on.")
           + gP("The plan uses the least total nerve for every merit. Skill honors need many attempts at one crime anyway, and those count toward its category's medals and Total offenses too, so they're used for them. What's left goes on the cheapest crime per success. Then it orders those attempts so the quickest merits come first.")
+          + gP("Crimes at skill 100 have nothing left to train, so medals are filled with crimes still under 100 first. What can only be done past 100 comes last and says so. This can cost more nerve; ⚙ → Past skill 100 → Least nerve turns it off.")
           + gT([
             ["Your nerve use", "Nerve a day all time, lately, and natural regen (1 every 5 minutes, 288 a day). Use plans with that number. Busts count as 5 nerve each"],
             ["Where the nerve goes", "Each crime's share of the plan. Off leaves a crime out; awards only that crime counts toward drop out too"],
@@ -7464,6 +7490,7 @@
         ["Settings (⚙)", gT([
           ["Nerve / day", "What the plan spends each day. Raise it if you use refills"],
           ["Estimate", "My success rate, or All succeed (the minimum)"],
+          ["Past skill 100", "Last resort: crimes at skill 100 are only used when nothing under 100 counts. Least nerve: the cheapest crimes, whatever their skill"],
           ["Crimes to plan with", "Same as Off in Where the nerve goes"],
           ["Awards list", "Progress weight, the score with no progress known, the money penalty, and the player count behind % have"],
           ["Copy debug data", "Award wording and your stat names, to fix progress matching. No API key in it"],
@@ -7747,7 +7774,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.85.0";
+  const GM_VERSION = "1.86.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
