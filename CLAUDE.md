@@ -9,6 +9,7 @@
 - Every change to the hub: bump `// @version` in `00-header.js` and `GM_VERSION` in `85-guide.js` (build fails if they differ), run `node build.mjs && node --check torn-addons.user.js`, commit source and built files (`torn-addons.user.js` and `split/`) together.
 - War Radar (`torn-war-radar.user.js`) is still one hand-edited file: bump `// @version` and `document.documentElement.dataset.twr` together.
 - `log.mjs` / `war.mjs` run in GitHub Actions (`stock-log.yml`, two parallel jobs; `log.mjs` reads the stock twice, 5 minutes apart); they commit data files every 10 minutes, so pull/rebase before pushing.
+- `health.mjs` runs after `log.mjs` and checks both logs (`health.json`; the hub shows a problem as one banner). When a log's format or timing changes, check it still says ok. The jobs check out `main` itself (`ref: main`), not the commit that started them: a run that waited its turn would otherwise save over an old copy and lose its readings.
 - New tools register with `HUB.add({ id, name, icon, desc, init, open, status })`; add their Guide entry in `85-guide.js`.
 
 ## Rules the scripts must keep
