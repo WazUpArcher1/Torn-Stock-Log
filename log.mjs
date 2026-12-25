@@ -39,26 +39,34 @@ if (AGAIN > 0) {
 
 function take(got) {
   const nowS = Date.now() / 1000;
+  // When each feed last had something new (for health.mjs): the newest country time in it, or, not seen yet, from now on.
+  h.fd = h.fd || {};
+  for (const k of Object.keys(FEEDS)) {
+    const up = Object.values((got[k] && got[k].stocks) || {}).map(c => secs(c && c.update)).filter(t => t && t < nowS + 600);
+    h.fd[k] = Math.round(up.length ? Math.max(h.fd[k] || 0, ...up) : h.fd[k] || nowS);
+  }
   for (const code of COUNTRIES) {
-    // Newest feed for this country, with items it left out filled in from the other feed.
+    // Newest feed for this country, with items it left out filled in from the other feed (at that feed's own time, so a feed
+    // that froze can't keep adding "still the same" readings).
     let best = null; const all = [];
     for (const d of Object.values(got)) {
       const c = d && d.stocks && d.stocks[code];
       if (!c || !Array.isArray(c.stocks)) continue;
       const update = secs(c.update);
       if (!update || update > nowS + 600) continue;
-      const list = c.stocks.map(it => ({ id: Number(it.id), q: Math.max(0, Math.round(Number(it.quantity) || 0)) })).filter(it => it.id > 0);
+      const list = c.stocks.map(it => ({ id: Number(it.id), q: Math.max(0, Math.round(Number(it.quantity) || 0)), t: Math.round(update / 60) })).filter(it => it.id > 0);
       all.push({ update, list });
       if (!best || update > best.update) best = { update, list };
     }
     if (!best) continue;
     all.forEach(o => { if (o !== best && o.update > nowS - 24 * 3600) o.list.forEach(it => { if (!best.list.some(b => b.id === it.id)) best.list.push(it); }); });
-    const t = Math.round(best.update / 60); // epoch minutes
-    if (h.up[code] != null && t <= h.up[code]) continue;
-    h.up[code] = t; changed++;
+    const t0 = Math.round(best.update / 60); // epoch minutes
+    if (h.up[code] != null && t0 <= h.up[code]) continue;
+    h.up[code] = t0; changed++;
     for (const it of best.list) {
-      const k = code + ":" + it.id, q = it.q, a = h.s[k] || (h.s[k] = []), n = a.length;
+      const k = code + ":" + it.id, q = it.q, t = it.t, a = h.s[k] || (h.s[k] = []), n = a.length;
       if (!n) { a.push(t, q); continue; }
+      if (it.t <= a[n - 2]) continue;
       const lt = a[n - 2], lq = a[n - 1], pq = n >= 4 ? a[n - 3] : null, cap = Math.max(q, capOf(a));
       const lastSig = pq == null || (lq === 0) !== (pq === 0) || rise(pq, lq, cap);
       if (n >= 4 && lq === q && pq === q && t - a[n - 4] < 60) a[n - 2] = t;           // extend a flat run (a point at least hourly)

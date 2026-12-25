@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main # the newest log: a run that waited its turn would otherwise start from an old copy, and its save would clash
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -21,11 +23,15 @@ jobs:
       - run: node log.mjs
         env:
           STOCK_AGAIN: 300
+      # Checks both logs and writes what's wrong to health.json, which the hub shows as a banner. Never stops the log.
+      - run: node health.mjs
+        continue-on-error: true
       - name: Save stock log
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add history.json recent.json
+          if [ -f health.json ]; then git add health.json; fi
           if [ -d archive ]; then git add archive; fi
           git diff --cached --quiet && exit 0
           git commit -m "stock log"
@@ -43,6 +49,8 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main # the newest log: a run that waited its turn would otherwise start from an old copy, and its save would clash
       - uses: actions/setup-node@v5
         with:
           node-version: 24
