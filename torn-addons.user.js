@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.86.0
+// @version      1.86.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2653,12 +2653,12 @@
             let inT = 0, tot = 0; // share of time in stock, from the full-detail window only
             P.forEach(([t, q], i) => { if (t < now - FULL_MIN) return; const d = Math.min(90, (i + 1 < P.length ? P[i + 1][0] : now) - t); if (d > 0) { tot += d; if (q > 0) inT += d; } });
             // Completed cycles: restock → sold out (sell rate, how long a restock lasts), sold out → restock (wait).
-            const rates = [], waits = [], peaks = [], lasts = [], lastsT = [], ups = [];
+            const rates = [], waits = [], peaks = [], lasts = [], lastsT = [], ups = [], upGap = [];
             let peak = null, zeroAt = null;
             for (let i = 1; i < P.length; i++) {
               const [t0, q0] = P[i - 1], [t1, q1] = P[i];
               if (rise(q0, q1, cap)) {
-                if (q0 === 0 && t1 - t0 <= 20) ups.push(t0 + (t1 - t0) / 2); // #164 when it restocked, to the nearest few minutes
+                if (q0 === 0 && t1 - t0 <= 20) upGap.push(t1 - t0), ups.push(t0 + (t1 - t0) / 2); // #164 when it restocked, to the nearest few minutes
                 if (q0 === 0 && zeroAt != null && t1 - t0 <= 90) waits.push(Math.max(0, t0 + (t1 - t0) / 2 - zeroAt)); // restocks come at any minute (checked on 3,710 of them, Dec 24), not on quarter hours
                 if (t1 - t0 <= 90) { peak = [t0 + (t1 - t0) / 2, q1]; peaks.push(q1); } else peak = null; // long gap: restock time unknown
                 zeroAt = null;
@@ -2685,7 +2685,8 @@
             if (last[1] === 0) { let i = P.length - 1; while (i > 0 && P[i - 1][1] === 0 && sameSpell(P[i - 1][0], P[i][0])) i--; emptySince = i > 0 && P[i - 1][1] === 0 ? null : i > 0 ? P[i - 1][0] + (P[i][0] - P[i - 1][0]) / 2 : P[i][0]; }
             const histRate = median(rates);
             r = { q: last[1], last: last[0], span: tot, inStock: tot > 0 ? inT / tot : null, rateNow, histRate, rate: rateNow || histRate, wait: median(waits), cycles: Math.max(rates.length, waits.length), emptySince,
-              peak: median(peaks), sellMin: median(lasts), lastsT, cap, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null, ups };
+              peak: median(peaks), sellMin: median(lasts), lastsT, cap, restocks: waits.length, waits: waits.slice(), waitLo: waits.length ? Math.min(...waits) : null, waitHi: waits.length ? Math.max(...waits) : null, ups,
+              upGap: median(upGap), big: peaks.length >= 2 ? Math.max(...peaks.slice(-12)) : null, days: (last[0] - P[0][0]) / 1440 };
           }
           trendCache.set(k, r);
           return r;
@@ -2791,11 +2792,26 @@
                 if (k === 1) one.push(...e);
               }
               let K = 0; while (K < 8 && errK[K + 1] <= HC_ERR) K++;
-              if (K >= 1) r = { P, last: U[U.length - 1], errK, K, n: U.length, one };
+              // Restocks the log's checks catch only now and then are gone long before the next check: life = about how many minutes they last.
+              const seen = (U.length - 1) / Math.max(1, (U[U.length - 1] - U[0]) / P), life = seen < 0.8 && tr.upGap ? seen * tr.upGap : null;
+              if (K >= 1) r = { P, last: U[U.length - 1], errK, K, n: U.length, one, life };
             }
           }
           trendCache.set(ck, r); return r;
         }
+        // The most you could buy after a restock (Alan, Dec 25: Neumune Tablets come 3 at a time, and the Plan counted on 22).
+        // The biggest of its last 12 restocks in the log (smaller readings are mostly players selling some back), or the most
+        // seen in at least 3 days of log; never less than what's there now. No limit without a log.
+        function restockSize(code, it) {
+          const tr = trend(code, it.id); if (!tr) return Infinity;
+          return Math.max((tr.big != null ? tr.big : tr.days >= 3 ? tr.cap : 0) || Infinity, it.qty || 0);
+        }
+        // A small restock that's gone within 2 minutes is a race with everyone else waiting there: { size, life } or null.
+        function raceFor(code, it) {
+          const hc = hiddenCycle(code, it.id), size = hc && hc.life != null && hc.life < 2 ? restockSize(code, it) : null;
+          return size != null && size < 100 ? { size, life: hc.life } : null;
+        }
+        const raceTxt = r => `only ${r.size} per restock, gone within about ${r.life <= 1.2 ? "a minute" : "2 minutes"}`;
         // The first predicted restock at or after `after` minutes from now: { min (from now), k (cycles after the last seen), err }.
         function cycNext(code, id, after) {
           const hc = hiddenCycle(code, id); if (!hc) return null;
@@ -3041,7 +3057,7 @@
           if (P.hc) { // #164 land a little before the predicted restock and wait for it (it sells out within minutes)
             const n = cycNext(code, it.id, arrive - 1); if (!n) return null;
             const gap = n.min - arrive; if (gap > mw) return null;
-            return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
+            return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: raceFor(code, it) ? 0.45 : gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
           }
           const tr = P.tr; if (tr.peak != null && tr.peak < need) return null; // its restocks are smaller than your load
           // #171 From the log: the odds it's back within each wait, and how long you'd stand there on average (you leave as soon
@@ -3302,7 +3318,7 @@
           enabledCountries().forEach(code => {
             const mins = tripMin(code, s), ticket = ticketCost(code, s);
             shop(code).filter(it => usable(it) && it.unit > 0).map(it => {
-              const cap = s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0);
+              const cap = Math.min(restockSize(code, it), s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0));
               const n = Math.max(0, Math.min(cap, isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : cap));
               const net = n * it.unit - ticket;
               return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket };
@@ -3324,12 +3340,13 @@
           const seen = tr && tr.restocks ? ` Seen ${tr.restocks} restock${tr.restocks === 1 ? "" : "s"}${tr.waitLo != null && tr.waitHi > tr.waitLo ? `, ${Math.round(tr.waitLo)}–${Math.round(tr.waitHi)} min after selling out` : `, about ${Math.round(tr.wait)} min after selling out`}.` : "";
           const xNext = x && x.next != null ? `${at(x.next)} (${x.src})` : "";
           if (p.kind === "timed") {
+            const race = raceFor(r.code, r.it);
             const what = r.it.qty > 0 ? `${qty} left${p.out != null ? `, likely gone by ${at(Math.max(0, p.out))}` : ""}.` : p.overdue ? "Sold out, restock due any time." : "Sold out.";
             const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}${p.cyc ? ` ±${Math.max(1, Math.round(p.cyc.err))} min` : ""}.`;
             if (p.after) return `${what} ${when}<br>That's outside your flying hours (${endWord()} ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
             const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
             const od = p.stay ? ` <b>Wait there up to ${p.stay.w} min</b> (about ${Math.max(1, Math.round(p.stay.avg))} on average): <b>${Math.round(p.odds * 100)}%</b> likely you get it, ${Math.round(p.stay.p0 * 100)}% without waiting.` : p.odds != null ? ` <b>${Math.round(p.odds * 100)}%</b> likely it's there then.` : "";
-            return `${what} ${when}<br>${go}${od}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
+            return `${what} ${when}<br>${go}${od}${race ? ` It's a race: ${raceTxt(race)}.` : p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
           }
           if (p.kind === "there") {
             const here = p.eta < 1, land = here ? "You're there now." : `You land at <b>${at(p.eta)}</b>.`, rs = p.rs;
@@ -3584,7 +3601,7 @@
           const tryOrder = order => {
             let gen = s.general, fl = s.flower, pl = s.plushie, cash = s.cash; const picks = [];
             for (const it of [...pool].sort(order)) {
-              const stock = cfg.respectStock && !soon.has(it.id) ? it.qty : Infinity;
+              const stock = cfg.respectStock && !soon.has(it.id) ? it.qty : restockSize(code, it);
               const special = it.group === "flower" ? fl : it.group === "plushie" ? pl : 0;
               const n = Math.min(stock, special + gen, it.cost > 0 ? Math.floor(cash / it.cost) : Infinity);
               if (n <= 0) continue;
@@ -3851,7 +3868,7 @@
               odds = l.picks.map(pk => Object.assign({ pk }, itemOdds(code, pk.it, pk.n, dep)));
               const bad = odds.filter(o => o.p < SURE || (noWait && o.w));
               if (!bad.length) break;
-              bad.forEach(o => { ex.add(o.pk.it.id); skipped.push({ it: o.pk.it, p: o.w ? o.c.p : o.p, wait: o.p >= SURE && o.w ? o.w.wait : 0 }); });
+              bad.forEach(o => { ex.add(o.pk.it.id); skipped.push({ it: o.pk.it, p: o.w ? o.c.p : o.p, wait: o.p >= SURE && o.w ? o.w.wait : 0, race: raceFor(code, o.pk.it) }); });
               l = null;
             }
             let r = null;
@@ -4792,7 +4809,7 @@
           const sk = l && l.skipped; if (!sk || !sk.length || !l.picks.length) return "";
           const floor = Math.min(...l.picks.map(p => p.it.unit)), seen = new Set();
           const list = sk.filter(x => x.it.unit > floor && !seen.has(x.it.id) && seen.add(x.it.id)).sort((a, b) => b.it.unit - a.it.unit).slice(0, 3);
-          return list.length ? `<div class="r2">Left out: ${list.map(x => `${esc(x.it.name)} (${x.wait ? `waiting ${dur(x.wait)} for it makes less` : `${Math.round(x.p * 100)}% likely when you land`})`).join(", ")}</div>` : "";
+          return list.length ? `<div class="r2">Left out: ${list.map(x => `${esc(x.it.name)} (${x.race ? raceTxt(x.race) : x.wait ? `waiting ${dur(x.wait)} for it makes less` : `${Math.round(x.p * 100)}% likely when you land`})`).join(", ")}</div>` : "";
         }
         function planHTML(s) {
           const p = plan(s);
@@ -7523,14 +7540,15 @@
           ])
           + gP("<b>Export</b> (Count exports on): buy on the Item Market, sell to this country's shop on the way out. Only listings cheaper than the shop pays count, so Market is your real average cost. Unchecked = a guess until you tap Refresh market prices, and isn't counted; neither is an export only one cheap listing pays for. Checked listings count for 5 minutes.")],
         ["Timing tab", gP("When to leave so the item is most likely there when you land, for the best two items per country: Leave now, Leave 3:40, In stock, You're here or Can't time yet. The % is measured on your log: of the past times it sold out, how often it was in stock that long after. That's often some way after the expected restock, since restocks come early or late. When something sells out within minutes and waiting makes it at least 10 points surer, it says to land early and <b>wait there</b>, for how long at most (Wait abroad in ⚙ is the limit), how long on average, and the odds with and without waiting. Land after restock: blank does this; a number lands that many minutes after the expected restock instead (below 0 = land early and wait). Alert me when it's time puts a banner on any Torn page (Departure alert lead in ⚙ sets how early) and adds the trip to the Plan. Times are estimates from your stock history.")],
-        ["Hidden restock cycle", gP("Some items sell out within minutes of a restock (Xanax in Japan), so the stock log, which reads the stock about every 5 minutes, sees only some of their restocks and their timing looks random. When the gaps between the restocks it did see are whole multiples of one cycle (Japan Xanax: about 2h06m), the planner predicts the next restocks from the last one seen, with an error (±N min) measured on your log, and only as far ahead as that stays within 15 minutes (about 4 cycles). The Timing tab and the Plan then land you that error plus 3 minutes before the restock, to wait for it in the shop.")],
+        ["Hidden restock cycle", gP("Some items sell out within minutes of a restock (Xanax in Japan), so the stock log, which reads the stock about every 5 minutes, sees only some of their restocks and their timing looks random. When the gaps between the restocks it did see are whole multiples of one cycle (Japan Xanax: about 2h06m), the planner predicts the next restocks from the last one seen, with an error (±N min) measured on your log, and only as far ahead as that stays within 15 minutes (about 4 cycles). The Timing tab and the Plan then land you that error plus 3 minutes before the restock, to wait for it in the shop. When a restock is small and gone within about 2 minutes (Neumune Tablets in Switzerland: 3 at a time), other buyers may beat you to it, so the Plan leaves it out and the Timing tab says it's a race.")],
         ["Plan tab", gP("Your trips from From until Fly until, back to back: the total, profit per hour of flying, time in the air and the most cash a trip needs. Last trip lands: In Torn = every trip is home by Fly until; Abroad = the last trip only has to land abroad by then (you fly home after, overnight say, and sell when you're back), so a long trip can end the day. The Timing tab's take-off times follow the same choice.")
           + gT([
             ["Each trip", "Leave → home, what to buy, profit (expected, with Safe ranking), $/hr and cost. Tap it for every item there"],
             ["Heads up", "The main item may be gone when you land, and the backup to buy instead"],
             ["Safer option", "A trip more likely to have stock: Switch plans the day around it, Undo goes back"],
             ["Alert set", "Timed to a Timing alert's restock; the rest of the day fits around it"],
-            ["Left out", "Better items skipped because they're unlikely to be there"],
+            ["Left out", "Better items skipped because they're unlikely to be there, or because a restock is tiny and gone within a minute or two"],
+            ["Amounts", "Never more than the biggest recent restock in your log, even when you have room for more"],
           ])
           + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. The odds come from the log: how fast it's selling now, and how often it was in stock that long after selling out. The further ahead, the closer they get to the item's average, except for a trip timed to a steady restock (like Bearer Bonds): it keeps those odds, since you time each one from the latest sell-out when you go. Later take-off times are estimates.")
           + gP("Prices: opening the Plan looks up live Item Market prices (the average of the five cheapest listings) for what it buys, the best other trips and anything that would beat the plan at 10% over Torn's average, then plans again: up to 10 calls a round, at most 3 rounds, each item again after 15 minutes at the earliest. Anything not looked up uses Torn's market value, an average that trails the live price. The market fee is taken off either way.")],
@@ -7774,7 +7792,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.86.0";
+  const GM_VERSION = "1.86.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
