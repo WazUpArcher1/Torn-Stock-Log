@@ -1,7 +1,8 @@
 // Torn abroad stock logger. Runs on GitHub Actions every 10 minutes: reads the public YATA and Prombot
 // stock feeds and keeps a 10-day history of each item's stock. No Torn API key is used.
-// With STOCK_AGAIN=300 (set by the workflow) it reads the feeds a second time 5 minutes later, so the log sees the stock
-// about every 5 minutes: Xanax in Japan sells out within minutes and was caught in stock only about 1 restock in 3.
+// With STOCK_EVERY=120 and STOCK_FOR=480 (set by the workflow) it reads the feeds every 2 minutes for 8 minutes, 5 reads a run:
+// Xanax in Japan sells out within minutes, and with reads every 5 minutes (Dec 20-27) most restocks were seen only once or
+// not at all. The feeds themselves update about every minute. (STOCK_AGAIN=300 alone: one more read 5 minutes later.)
 // Files: history.json (10 days) and recent.json (last 36 hours, small, what the planner downloads often), plus
 // archive/YYYY-MM.json: one summary per UTC day, kept for good (see the end of this file).
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
@@ -16,7 +17,7 @@ const capOf = a => { let m = 0; for (let i = 1; i < a.length; i += 2) if (a[i] >
 const secs = v => { let n = typeof v === "string" && !/^\d+(\.\d+)?$/.test(v.trim()) ? Date.parse(v) / 1000 : Number(v); if (n > 1e11) n /= 1000; return isFinite(n) && n > 0 ? n : 0; };
 
 async function get(url) {
-  const r = await fetch(url, { headers: { "User-Agent": "torn-stock-log (GitHub Actions, every 5 min)" }, signal: AbortSignal.timeout(20000) });
+  const r = await fetch(url, { headers: { "User-Agent": "torn-stock-log (GitHub Actions, every 2 min)" }, signal: AbortSignal.timeout(20000) });
   if (!r.ok) throw new Error(url + " " + r.status);
   return r.json();
 }
@@ -30,11 +31,17 @@ async function readFeeds() {
 }
 let changed = 0;
 take(await readFeeds());
-const AGAIN = Number(process.env.STOCK_AGAIN) || 0; // seconds after the first read
-if (AGAIN > 0) {
-  const wait = started + AGAIN * 1000 - Date.now();
-  if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  take(await readFeeds());
+// Read again every EVERY seconds until FOR seconds after the start, then save once. The last read starts at least a minute
+// before the next run is due (cron-job.org starts one every 10 minutes, on the 10s), so a run that started late can't hold
+// up the next one.
+const EVERY = Number(process.env.STOCK_EVERY) || Number(process.env.STOCK_AGAIN) || 0, FOR = Number(process.env.STOCK_FOR) || EVERY;
+if (EVERY > 0) {
+  const due = Math.ceil((started + 120e3) / 600e3) * 600e3, stopBy = Math.min(started + FOR * 1000, due - 60e3);
+  for (let k = 1; started + k * EVERY * 1000 <= stopBy; k++) {
+    const wait = started + k * EVERY * 1000 - Date.now();
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    take(await readFeeds());
+  }
 }
 
 function take(got) {

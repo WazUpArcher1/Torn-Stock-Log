@@ -19,10 +19,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      # Reads the stock now and again 5 minutes later (about every 5 minutes in all), then saves once.
+      # Reads the stock every 2 minutes for 8 minutes (5 reads), then saves once.
       - run: node log.mjs
         env:
-          STOCK_AGAIN: 300
+          STOCK_EVERY: 120
+          STOCK_FOR: 480
       # Checks both logs and writes what's wrong to health.json, which the hub shows as a banner. Never stops the log.
       - run: node health.mjs
         continue-on-error: true
@@ -43,7 +44,7 @@ jobs:
             sleep $((i * 10))
           done
           exit 1
-  # A job of its own, so its 8 minutes run alongside the stock log's 5.
+  # A job of its own, so its 8 minutes run alongside the stock log's.
   war:
     runs-on: ubuntu-latest
     timeout-minutes: 12

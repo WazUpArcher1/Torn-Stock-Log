@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Travel planner
 // @namespace    torn-addons-alan
-// @version      1.87.1
+// @version      1.87.2
 // @description  Best trips, a day plan, stock trends and the abroad shop helper. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.87.1";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.87.2";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -746,13 +746,13 @@
         }
         // #171 Straight from the log: after each time this item sold out, was it in stock (with `need` left) d minutes later?
         // Checked on 5 days of the log, this beats working it out from the usual wait and the usual selling time.
-        // Of the last 8 restocks the log saw (4 or more), how many were gone by its next check, within 6 minutes: { k, n } when
-        // that's at least half of them, else null.
+        // Of the last 8 restocks the log saw (4 or more), how many were gone within 6 minutes of being seen (with reads every
+        // 5 minutes, by the next one): { k, n } when that's at least half of them, else null.
         function goneFast(code, id) {
           const a = hist.s[code + ":" + id] || [], ups = [];
           for (let i = 2; i + 3 < a.length; i += 2) if (a[i - 1] === 0 && a[i + 1] > 0 && sameSpell(a[i - 2], a[i])) ups.push(i);
           const last = ups.slice(-8); if (last.length < 4) return null;
-          const k = last.filter(i => a[i + 3] === 0 && a[i + 2] - a[i] <= 6).length;
+          const k = last.filter(i => { let j = i + 2; while (j + 1 < a.length && a[j + 1] > 0 && a[j] - a[i] <= 6) j += 2; return j + 1 < a.length && a[j + 1] === 0 && a[j] - a[i] <= 6; }).length;
           return k * 2 >= last.length ? { k, n: last.length } : null;
         }
         function outSpells(code, id) {
