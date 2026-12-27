@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.87.0
+// @version      1.87.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2841,6 +2841,15 @@
         }
         // #171 Straight from the log: after each time this item sold out, was it in stock (with `need` left) d minutes later?
         // Checked on 5 days of the log, this beats working it out from the usual wait and the usual selling time.
+        // Of the last 8 restocks the log saw (4 or more), how many were gone by its next check, within 6 minutes: { k, n } when
+        // that's at least half of them, else null.
+        function goneFast(code, id) {
+          const a = hist.s[code + ":" + id] || [], ups = [];
+          for (let i = 2; i + 3 < a.length; i += 2) if (a[i - 1] === 0 && a[i + 1] > 0 && sameSpell(a[i - 2], a[i])) ups.push(i);
+          const last = ups.slice(-8); if (last.length < 4) return null;
+          const k = last.filter(i => a[i + 3] === 0 && a[i + 2] - a[i] <= 6).length;
+          return k * 2 >= last.length ? { k, n: last.length } : null;
+        }
         function outSpells(code, id) {
           const k = code + ":" + id, ck = "sp:" + k; if (trendCache.has(ck)) return trendCache.get(ck);
           const a = hist.s[k] || [], n = a.length, Z = [];
@@ -4719,12 +4728,16 @@
           const L = lasts(code, it, cyc);
           const rg = regularity(code, it.id);
           const reg = rg ? `${rg.label} (back ${dur(Math.max(1, rg.lo))}–${dur(Math.max(1, rg.hi))} after selling out, ${rg.n} restocks)` : tr && tr.restocks ? "too few restocks to tell how steady" : "";
-          // #105 When it's sold out now: the window most restocks have come in, and the odds by the time you'd land if you left now.
+          // #105 When it's sold out now: the window most restocks have come in (once that has passed, how long it's been out),
+          // and the odds by the time you'd land if you left now.
           let win = "";
           if (it.qty <= 0 && tr && tr.emptySince != null) {
             const land = etaMin(code), A = minNow() + (land != null ? land : oneWay(code, setup())), bo = backOdds(code, it, tr.emptySince, A), abs = m => (hist.base + m) * 60;
-            if (bo) win = `. Back between ${clockS(abs(bo.lo))} and ${clockS(abs(bo.hi))} (8 in 10 restocks); ${land != null ? "when you land" : "if you left now, when you'd land"} (${clockS(abs(A))}): ${Math.round(bo.p * 100)}% it's there`;
+            if (bo) win = `. ${minNow() > bo.hi ? `Out ${dur(minNow() - tr.emptySince)}, longer than 9 in 10 of its waits` : `Back between ${clockS(abs(bo.lo))} and ${clockS(abs(bo.hi))} (8 in 10 restocks)`}; ${land != null ? "when you land" : "if you left now, when you'd land"} (${clockS(abs(A))}): ${Math.round(bo.p * 100)}% it's there`;
           }
+          // Japan Xanax, Dec 27: lately most restocks were gone by the log's next check, so some come and go unseen.
+          const fast = goneFast(code, it.id);
+          if (fast) win += `. Lately ${fast.k} of its last ${fast.n} restocks were gone within 5 min, so some come and go between the log's checks`;
           const line = [cyc ? `Restocks about every ${dur(cyc)}${src === "community model" ? " (community model)" : ""}` : "No restock pattern yet",
             L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ")
             + (() => { const nr = nextRestock(code, it); return nr && nr.err != null ? `. Next restock from ${nr.src}, usually within ${dur(Math.max(5, nr.err))} (${nr.n} checked)` : ""; })() + win;
@@ -7622,7 +7635,7 @@
             ["Blue name", "In your plan. Tap a name for the Item Market"],
             ["2× $1.2m → +$300k", "Load, cash to bring and profit; then profit each"],
             ["Stock", "In stock now; out = sold out"],
-            ["Restock", "Next expected restock (~ = irregular). Tap it for the stock chart: the last 36 hours, and how often it's in stock by hour"],
+            ["Restock", "Next expected restock (~ = irregular). Tap it for the stock chart: the last 36 hours, and how often it's in stock by hour. Under it, when sold out: when it's usually back, or, once that's passed, how long it's been out. \"Lately N of its last M restocks were gone within 5 min\" means restocks can come and go between the log's checks unseen"],
             ["Buy", "The abroad price"],
             ["Market", "Item Market: average of the 5 cheapest listings"],
             ["City", "What a shop back in Torn pays (no fee); — = no shop buys it. Bright = the better place to sell"],
@@ -7885,7 +7898,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.87.0";
+  const GM_VERSION = "1.87.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

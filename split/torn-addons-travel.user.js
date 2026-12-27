@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Travel planner
 // @namespace    torn-addons-alan
-// @version      1.87.0
+// @version      1.87.1
 // @description  Best trips, a day plan, stock trends and the abroad shop helper. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.87.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.87.1";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -746,6 +746,15 @@
         }
         // #171 Straight from the log: after each time this item sold out, was it in stock (with `need` left) d minutes later?
         // Checked on 5 days of the log, this beats working it out from the usual wait and the usual selling time.
+        // Of the last 8 restocks the log saw (4 or more), how many were gone by its next check, within 6 minutes: { k, n } when
+        // that's at least half of them, else null.
+        function goneFast(code, id) {
+          const a = hist.s[code + ":" + id] || [], ups = [];
+          for (let i = 2; i + 3 < a.length; i += 2) if (a[i - 1] === 0 && a[i + 1] > 0 && sameSpell(a[i - 2], a[i])) ups.push(i);
+          const last = ups.slice(-8); if (last.length < 4) return null;
+          const k = last.filter(i => a[i + 3] === 0 && a[i + 2] - a[i] <= 6).length;
+          return k * 2 >= last.length ? { k, n: last.length } : null;
+        }
         function outSpells(code, id) {
           const k = code + ":" + id, ck = "sp:" + k; if (trendCache.has(ck)) return trendCache.get(ck);
           const a = hist.s[k] || [], n = a.length, Z = [];
@@ -2624,12 +2633,16 @@
           const L = lasts(code, it, cyc);
           const rg = regularity(code, it.id);
           const reg = rg ? `${rg.label} (back ${dur(Math.max(1, rg.lo))}–${dur(Math.max(1, rg.hi))} after selling out, ${rg.n} restocks)` : tr && tr.restocks ? "too few restocks to tell how steady" : "";
-          // #105 When it's sold out now: the window most restocks have come in, and the odds by the time you'd land if you left now.
+          // #105 When it's sold out now: the window most restocks have come in (once that has passed, how long it's been out),
+          // and the odds by the time you'd land if you left now.
           let win = "";
           if (it.qty <= 0 && tr && tr.emptySince != null) {
             const land = etaMin(code), A = minNow() + (land != null ? land : oneWay(code, setup())), bo = backOdds(code, it, tr.emptySince, A), abs = m => (hist.base + m) * 60;
-            if (bo) win = `. Back between ${clockS(abs(bo.lo))} and ${clockS(abs(bo.hi))} (8 in 10 restocks); ${land != null ? "when you land" : "if you left now, when you'd land"} (${clockS(abs(A))}): ${Math.round(bo.p * 100)}% it's there`;
+            if (bo) win = `. ${minNow() > bo.hi ? `Out ${dur(minNow() - tr.emptySince)}, longer than 9 in 10 of its waits` : `Back between ${clockS(abs(bo.lo))} and ${clockS(abs(bo.hi))} (8 in 10 restocks)`}; ${land != null ? "when you land" : "if you left now, when you'd land"} (${clockS(abs(A))}): ${Math.round(bo.p * 100)}% it's there`;
           }
+          // Japan Xanax, Dec 27: lately most restocks were gone by the log's next check, so some come and go unseen.
+          const fast = goneFast(code, it.id);
+          if (fast) win += `. Lately ${fast.k} of its last ${fast.n} restocks were gone within 5 min, so some come and go between the log's checks`;
           const line = [cyc ? `Restocks about every ${dur(cyc)}${src === "community model" ? " (community model)" : ""}` : "No restock pattern yet",
             L && L.src !== "guess" ? `lasts ~${dur(L.min)}` : "", reg, tr && tr.restocks ? `${tr.restocks} restock${tr.restocks === 1 ? "" : "s"} seen` : ""].filter(Boolean).join(" · ")
             + (() => { const nr = nextRestock(code, it); return nr && nr.err != null ? `. Next restock from ${nr.src}, usually within ${dur(Math.max(5, nr.err))} (${nr.n} checked)` : ""; })() + win;
