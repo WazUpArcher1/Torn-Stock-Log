@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Travel planner
 // @namespace    torn-addons-alan
-// @version      1.86.1
+// @version      1.86.2
 // @description  Best trips, a day plan, stock trends and the abroad shop helper. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-travel.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.86.1";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.86.2";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -712,6 +712,7 @@
           return Math.max((tr.big != null ? tr.big : tr.days >= 3 ? tr.cap : 0) || Infinity, it.qty || 0);
         }
         // A small restock that's gone within 2 minutes is a race with everyone else waiting there: { size, life } or null.
+        // Alan, Dec 27: has never once seen Neumune Tablets in stock. So no trip, wait or take-off time counts on these.
         function raceFor(code, it) {
           const hc = hiddenCycle(code, it.id), size = hc && hc.life != null && hc.life < 2 ? restockSize(code, it) : null;
           return size != null && size < 100 ? { size, life: hc.life } : null;
@@ -951,18 +952,18 @@
         }
         // A sold-out item that's predictable and due back before you'd land, or within your wait: it can be planned.
         function backSoon(code, it, s) {
-          const mw = maxWait(); if (!mw || !predictable(code, it)) return false;
+          const mw = maxWait(); if (!mw || !predictable(code, it) || raceFor(code, it)) return false;
           const nr = nextRestock(code, it); if (!nr) return false;
           const eta = etaMin(code), arrive = eta != null ? eta : oneWay(code, s);
           return nr.min <= arrive + mw;
         }
         // c: the odds result (out = minutes until it sells out, back = restock time, both from now); arrive: minutes until you land.
         function waitPlan(code, it, need, s, c, arrive) {
-          const mw = maxWait(), P = mw && c ? predictable(code, it) : null; if (!P) return null;
+          const mw = maxWait(), P = mw && c ? predictable(code, it) : null; if (!P || raceFor(code, it)) return null;
           if (P.hc) { // #164 land a little before the predicted restock and wait for it (it sells out within minutes)
             const n = cycNext(code, it.id, arrive - 1); if (!n) return null;
             const gap = n.min - arrive; if (gap > mw) return null;
-            return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: raceFor(code, it) ? 0.45 : gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
+            return { wait: Math.min(mw, Math.max(0, gap) + 2), upTo: Math.min(mw, Math.max(0, gap) + n.err + 2), p: gap >= n.err ? 0.85 : 0.6, at: n.min, err: n.err, n: P.n, cyc: true };
           }
           const tr = P.tr; if (tr.peak != null && tr.peak < need) return null; // its restocks are smaller than your load
           // #171 From the log: the odds it's back within each wait, and how long you'd stand there on average (you leave as soon
@@ -1222,7 +1223,7 @@
           const rows = [];
           enabledCountries().forEach(code => {
             const mins = tripMin(code, s), ticket = ticketCost(code, s);
-            shop(code).filter(it => usable(it) && it.unit > 0).map(it => {
+            shop(code).filter(it => usable(it) && it.unit > 0 && !raceFor(code, it)).map(it => {
               const cap = Math.min(restockSize(code, it), s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0));
               const n = Math.max(0, Math.min(cap, isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : cap));
               const net = n * it.unit - ticket;
@@ -1245,13 +1246,12 @@
           const seen = tr && tr.restocks ? ` Seen ${tr.restocks} restock${tr.restocks === 1 ? "" : "s"}${tr.waitLo != null && tr.waitHi > tr.waitLo ? `, ${Math.round(tr.waitLo)}–${Math.round(tr.waitHi)} min after selling out` : `, about ${Math.round(tr.wait)} min after selling out`}.` : "";
           const xNext = x && x.next != null ? `${at(x.next)} (${x.src})` : "";
           if (p.kind === "timed") {
-            const race = raceFor(r.code, r.it);
             const what = r.it.qty > 0 ? `${qty} left${p.out != null ? `, likely gone by ${at(Math.max(0, p.out))}` : ""}.` : p.overdue ? "Sold out, restock due any time." : "Sold out.";
             const when = `${p.skipped ? "The next restock comes too soon to reach, so aim for the one about" : "Next restock expected about"} <b>${at(p.restock)}</b>${p.ext ? ` (${x.src})` : ""}${p.cyc ? ` ±${Math.max(1, Math.round(p.cyc.err))} min` : ""}.`;
             if (p.after) return `${what} ${when}<br>That's outside your flying hours (${endWord()} ${clock(flyHours(s).end)}), so no take-off is suggested.${seen}`;
             const go = p.leaveIn <= 0.5 ? `<b>Leave now</b>: you'd land ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.` : `<b>Leave at ${at(p.leaveIn)}</b> (${inTxt(p.leaveIn)}) to land at ${at(p.landIn)}, ${gapTxt(p.landIn - p.restock)}.`;
             const od = p.stay ? ` <b>Wait there up to ${p.stay.w} min</b> (about ${Math.max(1, Math.round(p.stay.avg))} on average): <b>${Math.round(p.odds * 100)}%</b> likely you get it, ${Math.round(p.stay.p0 * 100)}% without waiting.` : p.odds != null ? ` <b>${Math.round(p.odds * 100)}%</b> likely it's there then.` : "";
-            return `${what} ${when}<br>${go}${od}${race ? ` It's a race: ${raceTxt(race)}.` : p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
+            return `${what} ${when}<br>${go}${od}${p.lastsFor ? ` A restock usually lasts about ${dur(p.lastsFor)}.` : ""}${p.ext && x.interval ? ` Restocks about every ${dur(x.interval)}.` : ""}${seen}${!p.ext && xNext ? ` Outside estimate: ${xNext}.` : ""}`;
           }
           if (p.kind === "there") {
             const here = p.eta < 1, land = here ? "You're there now." : `You land at <b>${at(p.eta)}</b>.`, rs = p.rs;
