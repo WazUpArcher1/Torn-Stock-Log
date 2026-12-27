@@ -57,7 +57,7 @@
           tax: 5, transfer: 2, maxCash: "", respectStock: true, tct: false, maxWait: 30, sureMin: 70,
           types: { plushie: true, flower: true, drug: true, weapon: true, other: true },
           countries: Object.fromEntries(Object.keys(COUNTRIES).map(c => [c, true])),
-          blacklist: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: "", timingHours: true, outside: true, logRepo: "", hideLoss: true,
+          blacklist: [], bring: [], until: "23:00", untilAbroad: false, from: "", safeRank: true, learn: true, shopHelper: true, shopBar: true, autoFill: true, departs: [], departLead: 2, landAfter: "", timingHours: true, outside: true, logRepo: "", hideLoss: true,
         };
         let cfg = Object.assign({}, DEFAULTS, LS.get("ttp_cfg", {}));
         if (cfg.landV !== 1) { if (Number(cfg.landAfter) === 2) cfg.landAfter = ""; cfg.landV = 1; } // Dec 24: 2 was the old default, now it picks the best landing itself
@@ -65,6 +65,8 @@
         if (cfg.sureV !== 1) { if (Number(cfg.sureMin) === 80) cfg.sureMin = 70; cfg.sureV = 1; }
         cfg.types = Object.assign({}, DEFAULTS.types, cfg.types);
         cfg.countries = Object.assign({}, DEFAULTS.countries, cfg.countries);
+        // ⚙ You bring: [{ id, n }], items you take abroad (Alan, Dec 27: a medical item, in case he's hospitalized before he can shop).
+        cfg.bring = (Array.isArray(cfg.bring) ? cfg.bring : []).map(b => ({ id: Number(b && b.id) || 0, n: Math.max(0, Math.min(10, Math.round(Number(b && b.n) || 0))) })).filter(b => b.id > 0 && b.n > 0);
         const save = () => LS.set("ttp_cfg", cfg);
 
         // ---------- Network ----------
@@ -396,7 +398,7 @@
         const PLAN_MIN = 15; let ppRun = false; const ppTry = {};
         function planWants() {
           const s = setup(), ids = [], add = l => ((l && l.picks) || []).forEach(x => ids.push(x.it.id));
-          const P = plan(s).steps; P.forEach(x => add(x.l)); trips(s).slice(0, 5).forEach(add);
+          const P = plan(s).steps; P.forEach(x => add(x.l)); (cfg.bring || []).forEach(b => ids.push(b.id)); trips(s).slice(0, 5).forEach(add);
           // Also what would beat the plan's weakest trip if it sold for 10% more than Torn's average: the average trails the live
           // price, so something can look like a loss and isn't (Xanax on Dec 24: average $854k, listed at $905k).
           const floor = P.length ? Math.min(...P.map(x => x.l.net / Math.max(1, x.l.mins))) : 0, pot = [];
@@ -1197,10 +1199,15 @@
           enabledCountries().forEach(code => {
             const mins = tripMin(code, s), ticket = ticketCost(code, s);
             shop(code).filter(it => usable(it) && it.unit > 0 && !raceFor(code, it)).map(it => {
-              const cap = Math.min(restockSize(code, it), s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0));
-              const n = Math.max(0, Math.min(cap, isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : cap));
-              const net = n * it.unit - ticket;
-              return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket };
+              const slots = s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0), cap = Math.min(restockSize(code, it), slots);
+              const afford = isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : Infinity;
+              let n = Math.max(0, Math.min(cap, afford)), net = n * it.unit - ticket, trash = null;
+              if (s.bring > 0 && n > 0 && n >= slots) { // ⚙ You bring: trash it for more of this when that pays
+                const room = Math.min(restockSize(code, it), afford) - n, who = []; let cost = 0;
+                for (const u of bringLoss(code)) { if (who.length >= room || !(it.unit > u.loss)) break; who.push(u); cost += u.loss; }
+                if (who.length) { trash = { k: who.length, gain: who.length * it.unit, cost, who, more: [{ it, n: who.length }] }; n += who.length; net += who.length * it.unit - cost; }
+              }
+              return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket, trash };
             }).filter(r => r.n > 0 && r.net > 0).sort((a, b) => b.net - a.net).slice(0, 2).forEach(r => {
               // Already there or flying there: no take-off to time. What matters is the next restock against when you land.
               const eta = etaMin(code);
@@ -1255,7 +1262,7 @@
               const tag = r.p.kind === "there" ? `<span class="tag here">${r.p.eta < 1 ? "You're here" : "On your way"}</span>` : r.p.kind === "timed" && r.p.after ? '<span class="tag mu">After hours</span>' : r.p.kind === "timed" ? (r.p.leaveIn <= 0.5 ? '<span class="tag live">Leave now</span>' : `<span class="tag here">Leave ${clock(nowSec() + r.p.leaveIn * 60)}</span>`)
                 : r.p.kind === "lasts" || r.p.kind === "steady" ? '<span class="tag live">In stock</span>' : r.p.kind === "open" ? '<span class="tag mu">In stock now</span>' : '<span class="tag mu">Can\'t time yet</span>';
               return `<div class="row"><div class="r1"><span class="nm">${flagName(r.code)}${tag}</span><span class="ph">${short(r.perHour)}/hr</span></div>
-                <div class="r2">${r.n}× ${esc(r.it.name)} · <b>${short(r.net)}</b> a trip · costs ${short(r.need)} · ${dur(r.p.ow)} flight</div>
+                <div class="r2">${r.n}× ${esc(r.it.name)}${trashTag(r.trash)} · <b>${short(r.net)}</b> a trip · costs ${short(r.need)} · ${dur(r.p.ow)} flight</div>
                 <div class="r2">${timingText(r, s)}</div>
                 ${can || on ? `<div class="acts" style="margin-top:8px"><button type="button" data-a="depart" data-code="${r.code}" data-id="${r.it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "Alert set ✓" : "Alert me when it's time"}</button></div>` : ""}</div>`;
             }).join("")}</div>
@@ -1371,7 +1378,10 @@
         // ---------- Model ----------
         // #157 Cash: Max cash per trip for every trip; blank = no limit (you take what the trip needs). Only the
         // foreign shop (`atShop`, where you're buying now) stops at your cash on hand when the setting is blank.
-        function setup(atShop) {
+        // Everything you take abroad uses a travel slot (Torn, June 2026), so loads get that many fewer. In the shop abroad
+        // the page's own count of free slots already has it (`pageCap`).
+        function bringSlots() { return (cfg.bring || []).reduce((t, b) => t + b.n, 0); }
+        function setup(atShop, pageCap) {
           const p = (me && me.perks) || (meLast && meLast.perks);
           const method = cfg.method === "auto" ? (p ? p.method : "standard") : cfg.method;
           const book = cfg.book === "auto" ? !!(p && p.book) : cfg.book === "on";
@@ -1380,8 +1390,10 @@
           if (cfg.special !== "auto") { flower = cfg.special === "flower" ? 5 : 0; plushie = cfg.special === "plushie" ? 5 : 0; }
           if (cfg.capOverride !== "" && Number(cfg.capOverride) > 0) general = Number(cfg.capOverride);
           if (cfg.tourism) general *= 2;
+          const bring = atShop && pageCap ? 0 : bringSlots();
+          general = Math.max(0, general - bring);
           const cash = cfg.maxCash !== "" && Number(cfg.maxCash) >= 0 ? Number(cfg.maxCash) : atShop && me && me.cash != null ? me.cash : Infinity;
-          return { method, book, general, flower, plushie, cash, mult: METHODS[method].mult * (book ? BOOK_MULT : 1) };
+          return { method, book, general, flower, plushie, cash, bring, mult: METHODS[method].mult * (book ? BOOK_MULT : 1) };
         }
         // #63 Your real flight times: each flight's length (departed -> landing, from the travel data) per destination, travel
         // method and book, return flights included. With 2+ flights the median replaces the table's time (flights vary about 3%).
@@ -1476,8 +1488,8 @@
         function loadout(code, s, onlyId, exclude) {
           const soon = new Set(); // #125 sold out now, but predictably back by the time you land or within your wait
           const pool = shop(code).filter(it => usable(it) && it.unit > 0 && (onlyId == null || it.id === onlyId) && !(exclude && exclude.has(it.id)) && (!cfg.respectStock || it.qty > 0 || (backSoon(code, it, s) && soon.add(it.id))));
-          const tryOrder = order => {
-            let gen = s.general, fl = s.flower, pl = s.plushie, cash = s.cash; const picks = [];
+          const tryOrder = (order, extra) => {
+            let gen = s.general + (extra || 0), fl = s.flower, pl = s.plushie, cash = s.cash; const picks = [];
             for (const it of [...pool].sort(order)) {
               const stock = cfg.respectStock && !soon.has(it.id) ? it.qty : restockSize(code, it);
               const special = it.group === "flower" ? fl : it.group === "plushie" ? pl : 0;
@@ -1490,10 +1502,24 @@
               if (gen <= 0 && fl <= 0 && pl <= 0) break;
             }
             const profit = picks.reduce((t, p) => t + p.n * p.it.unit, 0);
-            return { picks, profit, spend: picks.reduce((t, p) => t + p.n * p.it.cost, 0) };
+            return { picks, profit, spend: picks.reduce((t, p) => t + p.n * p.it.cost, 0), gen };
           };
-          const a = tryOrder((x, y) => y.unit - x.unit), b = tryOrder((x, y) => y.unit / y.cost - x.unit / x.cost);
-          const best = b.profit > a.profit ? b : a;
+          const fill = extra => { const a = tryOrder((x, y) => y.unit - x.unit, extra), b = tryOrder((x, y) => y.unit / y.cost - x.unit / x.cost, extra); return b.profit > a.profit ? b : a; };
+          let best = fill(0);
+          // ⚙ You bring: trashing it at the shop frees its slot. Worth it when the extra units earn more than a new one costs.
+          if (s.bring > 0 && best.gen <= 0 && best.picks.length) {
+            const units = bringLoss(code); let acc = 0, top = null;
+            for (let k = 1; k <= Math.min(units.length, 5); k++) {
+              acc += units[k - 1].loss; const f = fill(k), gain = f.profit - best.profit;
+              if (gain - acc > (top ? top.gain - top.cost : 0)) top = { f, k, gain, cost: acc };
+              if (f.gen > 0) break; // nothing left to put in more slots
+            }
+            if (top) {
+              const was = new Map(best.picks.map(p => [p.it.id, p.n]));
+              const more = top.f.picks.map(p => ({ it: p.it, n: p.n - (was.get(p.it.id) || 0) })).filter(p => p.n > 0);
+              best = Object.assign(top.f, { profit: top.f.profit - top.cost, trash: { k: top.k, gain: top.gain, cost: top.cost, who: units.slice(0, top.k), more } });
+            }
+          }
           const ticket = ticketCost(code, s), mins = tripMin(code, s);
           const net = best.profit - ticket;
           return Object.assign(best, { code, ticket, net, mins, perHour: net / (mins / 60), units: best.picks.reduce((t, p) => t + p.n, 0) });
@@ -1533,6 +1559,30 @@
         const noExport = it => it.type === "Car" || /suitcase|halloween basket|parcel|\bpresent\b/i.test(String(it.name || ""));
         const isBlack = it => it.type === "Drug" || CONTRABAND.has(String(it.name || "").toLowerCase());
         const tornPrice = id => liveP(id) || (items && items.map[id] ? Number(items.map[id][2]) || 0 : 0); // what it costs to buy in Torn
+        const nameOf = id => (items && items.map[id] ? items.map[id][0] : "Item " + id);
+        // ⚙ You bring, one entry per unit, cheapest to lose first: a new one at Torn's price, less what this country's shop pays
+        // for it (shops abroad buy back what they sell). No price known = never trashed.
+        function bringLoss(code) {
+          const out = [];
+          (cfg.bring || []).forEach(b => {
+            const price = tornPrice(b.id); if (!(price > 0)) return;
+            const it = shop(code).find(x => x.id === b.id), back = it ? (isBlack(it) ? it.bms || it.cost : Math.floor(it.cost * 0.75)) : 0;
+            for (let i = 0; i < b.n; i++) out.push({ id: b.id, loss: Math.max(0, price - back), back });
+          });
+          return out.sort((a, b) => a.loss - b.loss);
+        }
+        // "your Morphine", "2× Morphine", "Morphine and Blood Bag : A+".
+        function bringNames(who) {
+          const m = new Map(); who.forEach(u => m.set(u.id, (m.get(u.id) || 0) + 1));
+          return (who.length === 1 ? "your " : "") + [...m].map(([id, n]) => `${n > 1 ? n + "× " : ""}${esc(nameOf(id))}`).join(" and ");
+        }
+        const sells = t => t.who.some(u => u.back > 0);
+        const moreTxt = t => t.more.map(p => `${p.n} more ${esc(p.it.name)}`).join(" + ") || `${t.k} more`;
+        const trashTag = t => t ? ` (${sells(t) ? "sell" : "trash"} ${bringNames(t.who)})` : "";
+        function trashLine(l) {
+          const t = l && l.trash; if (!t) return "";
+          return `<div class="r2">🗑 ${sells(t) ? "Sell" : "Trash"} ${bringNames(t.who)} ${sells(t) ? "to" : "at"} the shop and buy ${moreTxt(t)}: <b>+${short(t.gain - t.cost)}</b> after replacing ${t.k > 1 ? "them" : "it"}</div>`;
+        }
         // Each row: buy on the Item Market in Torn, carry out, sell to the shop abroad. `alt` = another country
         // that sells the item cheaper than Torn's market right now (needs a trip there first to bring it home).
         // The Item Market's real listings for an item, if looked up in the last 15 minutes: [[price, amount], …].
@@ -2159,7 +2209,7 @@
         }
         function shopPlan() {
           const w = where(); if (w.state !== "abroad" || !yata || !items) return null;
-          const s = setup(true);
+          const s = setup(true, !!capLeft()); // the page counts what you brought; without it, ⚙ You bring does
           // The Plan tab's own "Buy here" step for this country, so the shop and the planner always agree.
           const here = () => { try { const x = plan(s).steps.find(y => y.first === "abroad" && y.code === w.code); if (x) return x.l; } catch (e) {} return withRisk(loadout(w.code, s), s, 0); };
           const top = l => l.picks.length ? l.picks.slice().sort((a, b) => b.n * b.it.unit - a.n * a.it.unit)[0].it : null;
@@ -2177,7 +2227,28 @@
           const wt = l.wait > 0 && l.risk ? { it: (l.risk.wait && l.risk.wait.it) || (l.risk.top && l.risk.top.it), wait: l.wait } : null;
           const b = wt && wt.it ? withRisk(loadout(w.code, s, null, new Set([wt.it.id])), s, 0) : l.risk && l.risk.backup, take2 = slotter(cap);
           const backup = !main.length ? [] : b && b.picks ? b.picks.filter(p => !main.some(m => m.it.id === p.it.id) && !have.has(p.it.id)).map(p => ({ it: p.it, n: take2(p) })).filter(p => p.n > 0) : [];
-          return { code: w.code, main, backup, got, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), full: !!cap && cap.gen === 0, capKey: slotKey(), gone, shelf: !!shelf };
+          const trash = cap ? shopTrash(w.code, l, main, have) : l.trash || null;
+          return { code: w.code, main, backup, got, l, wt: wt && wt.it ? wt : null, cap: capTotal(cap), full: !!cap && cap.gen === 0, capKey: slotKey(), gone, shelf: !!shelf, trash };
+        }
+        // ⚙ You bring, at the shop: it's in your slots. When the plan wants more than fits, trash it for the rest if that
+        // earns more than a new one costs; otherwise keep it. The inventory strip says whether you still have it.
+        function shopTrash(code, l, main, have) {
+          if (!bringSlots()) return null;
+          const strip = !!invPanel(), seen = new Map();
+          const units = bringLoss(code).filter(u => { const n = (seen.get(u.id) || 0) + 1; seen.set(u.id, n); return !strip || n <= (have.get(u.id) || 0); });
+          if (!units.length) return null;
+          const fit = new Map(main.map(p => [p.it.id, p.n])), cut = [];
+          [...l.picks].sort((a, b) => b.n * b.it.unit - a.n * a.it.unit).forEach(p => {
+            const c = Math.max(0, p.n - (have.get(p.it.id) || 0)) - (fit.get(p.it.id) || 0);
+            for (let i = 0; i < c && cut.length < units.length; i++) cut.push(p.it);
+          });
+          if (!cut.length) return null;
+          let gain = 0, cost = 0, top = null;
+          for (let k = 1; k <= cut.length; k++) { gain += cut[k - 1].unit; cost += units[k - 1].loss; if (gain - cost > (top ? top.gain - top.cost : 0)) top = { k, gain, cost }; }
+          if (!top) return { keep: true, k: 1, who: units.slice(0, 1), more: [{ it: cut[0], n: 1 }], gain: cut[0].unit, cost: units[0].loss };
+          const more = [];
+          cut.slice(0, top.k).forEach(it => { const m = more.find(x => x.it.id === it.id); if (m) m.n++; else more.push({ it, n: 1 }); });
+          return { k: top.k, gain: top.gain, cost: top.cost, who: units.slice(0, top.k), more };
         }
         function annotate() {
           const p = shopUI.plan; if (!p) return;
@@ -2213,8 +2284,10 @@
           const wIt = p.gone || p.main.map(x => x.it).find(it => qtyNow(p.code, it.id) === 0) || null, wOn = wIt && watching(p.code, wIt.id);
           const wB = wIt ? `<button type="button" data-b="watch" data-id="${wIt.id}"${wOn ? ' class="pri"' : ""}>${wOn ? "🔔 Alert on ✓" : "🔔 Alert when back"}</button>` : "";
           const gotTxt = (p.got || []).length ? `<div class="m">Bought: ${list(p.got)} ✓</div>` : "";
-          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${(p.got || []).length ? `${p.full ? "your slots are full. Bought" : "plan bought"}: ${list(p.got)} ✓` : p.cap === 0 || p.full ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div><div class="a">${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
-            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>${gotTxt}
+          const t = p.trash, brTxt = !t ? "" : t.keep ? `<div class="m">Keep ${bringNames(t.who)}: 1 more ${esc(t.more[0].it.name)} makes ${short(t.gain)}, replacing it costs ${short(t.cost)}.</div>`
+            : `<div><b>${sells(t) ? "Sell" : "Trash"} ${bringNames(t.who)} first</b> and buy ${moreTxt(t)}: +${short(t.gain - t.cost)} after replacing ${t.k > 1 ? "them" : "it"}.</div>`;
+          shopUI.bar.innerHTML = !p.main.length ? `<div><b>Travel planner:</b> ${(p.got || []).length ? `${p.full ? "your slots are full. Bought" : "plan bought"}: ${list(p.got)} ✓` : p.cap === 0 || p.full ? "your slots are full." : "nothing here is worth buying with your settings."}${p.gone ? ` ${esc(p.gone.name)} is sold out.` : ""}</div>${brTxt}<div class="a">${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`
+            : `${p.gone ? `<div><b>${esc(p.gone.name)} is sold out.</b> Best from what's on the shelf instead:</div>` : ""}${p.wt ? `<div><b>Wait ~${Math.round(p.wt.wait)}m</b> here for the ${esc(p.wt.it.name)} restock, then:</div>` : ""}<div><b>Plan:</b> ${list(p.main)} for <b>${short(cost(p.main))}</b>${p.cap != null ? ` <span class="m">(${p.cap} slots left)</span>` : ""}${p.backup.length ? `<br><span class="m">${p.wt ? "If it doesn't restock" : "Backup if sold out"}: ${list(p.backup)} for ${short(cost(p.backup))}</span>` : ""}</div>${gotTxt}${brTxt}
               ${missing.length ? `<div class="m">Couldn't find ${missing.map(x => esc(x.it.name)).join(", ")} on this page${p.l.risk && p.l.risk.p < 0.45 ? ": it may be sold out" : ""}.</div>` : noInput ? `<div class="m">${shopUI.note || `Tap the ${esc((p.mainFound.find(x => x.found && !x.input) || p.mainFound[0]).it.name)} row (or its cart) to open its quantity box. The amount is filled in when it opens.`}</div>` : cfg.autoFill ? `<div class="m">Quantity filled in. Check it, then tap Torn's Buy yourself.</div>` : ""}
               <div class="a"><button type="button" class="pri" data-b="main">Fill plan</button>${p.backup.length ? `<button type="button" data-b="backup">Fill backup</button>` : ""}${wB}<button type="button" data-b="info">Page info</button><button type="button" class="x" data-b="x" aria-label="Close">✕</button></div>`;
         }
@@ -2416,7 +2489,7 @@
           const r = l.risk;
           return `<div class="row ${here ? "here" : ""} ${val(l) <= 0 ? "neg" : ""}" data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
             <div class="r1"><span class="nm">${flagName(l.code)}${here ? `<span class="tag here">${w.state === "abroad" ? "You're here" : "Landing here"}</span>` : ""}${riskTag(r)}${low ? '<span class="tag warn">Low stock</span>' : ""}</span><span class="ph">${val(l) > 0 ? short(valHour(l)) + "/hr" : "—"}</span></div>
-            <div class="r2">${outProfit(l) ? "Import: " : ""}${loadText(l)}</div>${outLine(l)}
+            <div class="r2">${outProfit(l) ? "Import: " : ""}${loadText(l)}${trashTag(l.trash)}</div>${outLine(l)}
             <div class="r2">${outProfit(l) ? `<b>${short(l.net + outProfit(l))}</b> both ways (${short(outProfit(l))} export + ${short(l.net)} import)` : `<b>${short(l.net)}</b> a trip`} · costs ${short(Math.max(l.spend, outProfit(l) ? l.out.need : 0) + l.ticket)}</div>
             ${safe() && r ? `<div class="r2">Expect <b>${short(l.exp)}</b>: ${Math.round(r.p * 100)}% chance of the full plan${r.wait ? ` after waiting up to ${dur(r.wait.upTo)} for the restock` : ""}, otherwise ${r.backup.picks.length ? `${short(r.backup.exp)} without ${esc(r.top.it.name)}` : `nothing worth buying (${short(r.backup.net)})`}</div>` : ""}
             ${isOpen ? shopHTML(l.code, s, l) : ""}
@@ -2710,7 +2783,7 @@
             const key = "p:" + i + ":" + x.code, isOpen = open.has(key), cost = Math.max(x.l.spend, outProfit(x.l) ? x.l.out.need : 0) + x.l.ticket;
             return `<li data-a="toggle" data-k="${key}" tabindex="0" aria-expanded="${isOpen}">
               <div class="tl-top"><b>${flagName(x.code)}${x.n > 1 ? ` × ${x.n}` : ""}${x.fixed ? '<span class="tag here">Alert set</span>' : x.picked ? '<span class="tag here">Your pick</span>' : riskTag((x.now || x.l).risk, x.first === "abroad" ? null : x.abroad)}</b><span class="t">${x.first === "abroad" ? "now" : x.first ? "land " + clock(x.abroad) : clock(x.leave) + dayTag(x.leave)} → ${clock(x.back)}${dayTag(x.back)}</span></div>
-              <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${outLine(x.l)}${leftOut(x.l)}
+              <div class="r2">${x.first === "abroad" ? "Buy here, then fly home. " : x.first ? "Buy when you land, then fly home. " : x.n > 1 ? "Each trip: " : ""}${outProfit(x.l) ? "import " : ""}${loadText(x.l)}</div>${trashLine(x.l)}${outLine(x.l)}${leftOut(x.l)}
               <div class="r2"><b>${short(x.total)}</b>${safe() ? " expected" : ""} · <b>${rate(val(x.l), spanMin(x.l))}</b> · costs <b>${short(cost)}</b>${x.n > 1 ? " a trip" : ""}</div>
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p < 0.45 ? `<div class="bk warn" data-stop="1"><b>Heads up:</b> ${outlook(x.now || x.l, s)} ${(() => { const b = (x.now || x.l).risk.backup; return b.picks.length ? `Backup: ${loadText(b)} for ${short(b.exp)}. ${backupWhy(x.code, b, x.abroad)}` : "No backup likely in stock here."; })()}</div>${saferHTML(x, s, x.spare)}` : ""}
               ${(x.now || x.first) && (x.now || x.l).risk && (x.now || x.l).risk.p >= 0.45 && (x.now || x.l).risk.p < 0.75 && (x.now || x.l).risk.why !== "prior" ? `<div class="bk" data-stop="1">${outlook(x.now || x.l, s)}</div>` : ""}
@@ -2760,6 +2833,21 @@
           }
           return t + ".";
         }
+        // ⚙ You bring: what you take abroad (medical items), how many, and what each costs.
+        function bringHTML() {
+          const list = cfg.bring || [], slots = bringSlots(), nm = id => esc(nameOf(id)), pr = id => tornPrice(id) > 0 ? short(tornPrice(id)) : "";
+          const med = items ? Object.keys(items.map).filter(id => items.map[id][1] === "Medical").sort((a, b) => String(items.map[a][0]).localeCompare(String(items.map[b][0]))) : [];
+          return `<div class="card"><b>You bring</b><div class="fg">
+              ${list.map(b => `<label for="ttp-br${b.id}">${nm(b.id)}<span class="h">${pr(b.id) ? pr(b.id) + " each" : "No price, so never trashed"}</span></label><span class="fx"><input class="n" id="ttp-br${b.id}" type="number" min="0" max="10" inputmode="numeric" data-bring="${b.id}" value="${b.n}"><button type="button" data-a="unbring" data-id="${b.id}" aria-label="Remove ${nm(b.id)}">✕</button></span>`).join("")}
+              <label for="ttp-bringAdd">${list.length ? "Add another" : "Add an item"}<span class="h">${slots ? `Uses ${slots} slot${slots === 1 ? "" : "s"}` : "Uses a travel slot"}</span></label><select id="ttp-bringAdd" data-bring="add"><option value="">${med.length ? "Medical items" : "Item list not loaded"}</option>${med.map(id => `<option value="${id}">${nm(id)}${pr(id) ? " · " + pr(id) : ""}</option>`).join("")}</select>
+            </div></div>`;
+        }
+        function onBring(el) {
+          const list = (cfg.bring || []).map(b => Object.assign({}, b)), k = el.dataset.bring;
+          if (k === "add") { const id = Number(el.value); if (!id) return; const b = list.find(x => x.id === id); if (b) b.n = Math.min(10, b.n + 1); else list.push({ id, n: 1 }); }
+          else { const b = list.find(x => x.id === Number(k)); if (b) b.n = Math.max(0, Math.min(10, Math.round(Number(el.value) || 0))); }
+          cfg.bring = list.filter(b => b.n > 0); save(); render();
+        }
         function settingsHTML(s) {
           const p = me && me.perks;
           const sel = (f, opts) => `<select data-f="${f}" id="ttp-${f}">${opts.map(([v, l]) => `<option value="${v}"${String(cfg[f]) === v ? " selected" : ""}>${l}</option>`).join("")}</select>`;
@@ -2773,6 +2861,7 @@
               <label for="ttp-tourism">Tourism Day<span class="h">Doubles capacity</span></label><input id="ttp-tourism" type="checkbox" data-f="tourism"${cfg.tourism ? " checked" : ""}>
             </div>${p && p.lines.length ? `<details><summary>Capacity perks found</summary><p class="msg" style="margin-top:6px">${p.lines.map(esc).join("<br>")}</p></details>` : ""}</div>
 
+            ${bringHTML()}
             <div class="card"><b>Money</b><div class="fg">
               <label for="ttp-maxCash">Max cash per trip<span class="h">Blank = no limit</span></label><input class="n" id="ttp-maxCash" type="number" min="0" placeholder="cash" data-f="maxCash" value="${esc(cfg.maxCash)}">
               <label for="ttp-tax">Market tax %<span class="h">Taken off sell prices</span></label><input class="n" id="ttp-tax" type="number" min="0" max="50" step="0.5" data-f="tax" value="${esc(cfg.tax)}">
@@ -2844,6 +2933,7 @@
           else if (act === "tog") { cfg[a.dataset.o][a.dataset.k] = !cfg[a.dataset.o][a.dataset.k]; save(); render(); }
           else if (act === "hide") { const id = +a.dataset.id; if (!cfg.blacklist.includes(id)) cfg.blacklist.push(id); save(); render(); }
           else if (act === "unhide") { cfg.blacklist = cfg.blacklist.filter(x => x !== +a.dataset.id); save(); render(); }
+          else if (act === "unbring") { cfg.bring = (cfg.bring || []).filter(x => x.id !== +a.dataset.id); save(); render(); }
           else if (act === "live") checkLive(a.dataset.ids.split(",").filter(Boolean).map(Number), a.dataset.code);
           else if (act === "savekey") {
             const v = root.querySelector("#ttp-key").value.trim();
@@ -2852,6 +2942,7 @@
           }
         }
         function onChange(e) {
+          if (e.target.dataset.bring != null) return onBring(e.target);
           const f = e.target.dataset.f; if (!f) return;
           cfg[f] = e.target.type === "checkbox" ? e.target.checked : e.target.value;
           save(); render();
@@ -2879,7 +2970,7 @@
               if (!yata || !items || !METHODS[method]) return null;
               const s0 = setup(), p = (me && me.perks) || (meLast && meLast.perks);
               const s = Object.assign({}, s0, { method, mult: METHODS[method].mult * (s0.book ? BOOK_MULT : 1) });
-              if (!(cfg.capOverride !== "" && Number(cfg.capOverride) > 0)) { s.general = METHODS[method].base + (p ? p.bonus : 0); if (cfg.tourism) s.general *= 2; }
+              if (!(cfg.capOverride !== "" && Number(cfg.capOverride) > 0)) { s.general = METHODS[method].base + (p ? p.bonus : 0); if (cfg.tourism) s.general *= 2; s.general = Math.max(0, s.general - (s0.bring || 0)); }
               const t = anyStock(() => trips(s)).find(x => valHour(x) > 0);
               return t ? { perHour: valHour(t), name: COUNTRIES[t.code].name, flag: COUNTRIES[t.code].flag, mins: t.mins } : null;
             } catch (e) { return null; }
