@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.87.2
+// @version      1.88.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -3328,9 +3328,10 @@
         function timingRows(s) {
           const rows = [];
           enabledCountries().forEach(code => {
-            const mins = tripMin(code, s), ticket = ticketCost(code, s);
+            const mins = tripMin(code, s), ticket = ticketCost(code, s), side = sideLoad(code, s);
             shop(code).filter(it => usable(it) && it.unit > 0 && !raceFor(code, it)).map(it => {
-              const slots = s.general + (it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0), cap = Math.min(restockSize(code, it), slots);
+              const own = it.group === "flower" ? s.flower : it.group === "plushie" ? s.plushie : 0;
+              const slots = s.general + own, cap = Math.min(restockSize(code, it), slots);
               const afford = isFinite(s.cash) ? Math.floor(Math.max(0, s.cash - ticket) / it.cost) : Infinity;
               let n = Math.max(0, Math.min(cap, afford)), net = n * it.unit - ticket, trash = null;
               if (s.bring > 0 && n > 0 && n >= slots) { // ⚙ You bring: trash it for more of this when that pays
@@ -3338,7 +3339,9 @@
                 for (const u of bringLoss(code)) { if (who.length >= room || !(it.unit > u.loss)) break; who.push(u); cost += u.loss; }
                 if (who.length) { trash = { k: who.length, gain: who.length * it.unit, cost, who, more: [{ it, n: who.length }] }; n += who.length; net += who.length * it.unit - cost; }
               }
-              return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket, trash };
+              const add = !own && side && side.picks.length ? side : null; // the special slots take flowers on this trip too
+              if (add) net += add.profit;
+              return { code, it, n, net, perHour: net / (mins / 60), mins, need: n * it.cost + ticket + (add ? add.spend : 0), trash, add };
             }).filter(r => r.n > 0 && r.net > 0).sort((a, b) => b.net - a.net).slice(0, 2).forEach(r => {
               // Already there or flying there: no take-off to time. What matters is the next restock against when you land.
               const eta = etaMin(code);
@@ -3393,7 +3396,7 @@
               const tag = r.p.kind === "there" ? `<span class="tag here">${r.p.eta < 1 ? "You're here" : "On your way"}</span>` : r.p.kind === "timed" && r.p.after ? '<span class="tag mu">After hours</span>' : r.p.kind === "timed" ? (r.p.leaveIn <= 0.5 ? '<span class="tag live">Leave now</span>' : `<span class="tag here">Leave ${clock(nowSec() + r.p.leaveIn * 60)}</span>`)
                 : r.p.kind === "lasts" || r.p.kind === "steady" ? '<span class="tag live">In stock</span>' : r.p.kind === "open" ? '<span class="tag mu">In stock now</span>' : '<span class="tag mu">Can\'t time yet</span>';
               return `<div class="row"><div class="r1"><span class="nm">${flagName(r.code)}${tag}</span><span class="ph">${short(r.perHour)}/hr</span></div>
-                <div class="r2">${r.n}× ${esc(r.it.name)}${trashTag(r.trash)} · <b>${short(r.net)}</b> a trip · costs ${short(r.need)} · ${dur(r.p.ow)} flight</div>
+                <div class="r2">${r.n}× ${esc(r.it.name)}${r.add ? " + " + loadText(r.add) : ""}${trashTag(r.trash)} · <b>${short(r.net)}</b> a trip · costs ${short(r.need)} · ${dur(r.p.ow)} flight</div>
                 <div class="r2">${timingText(r, s)}</div>
                 ${can || on ? `<div class="acts" style="margin-top:8px"><button type="button" data-a="depart" data-code="${r.code}" data-id="${r.it.id}" class="${on ? "pri" : ""}" aria-pressed="${on}">${on ? "Alert set ✓" : "Alert me when it's time"}</button></div>` : ""}</div>`;
             }).join("")}</div>
@@ -3618,13 +3621,16 @@
         // Best load for one trip: fill flower/plushie bonus slots first, then general slots, within stock and cash.
         function loadout(code, s, onlyId, exclude) {
           const soon = new Set(); // #125 sold out now, but predictably back by the time you land or within your wait
-          const pool = shop(code).filter(it => usable(it) && it.unit > 0 && (onlyId == null || it.id === onlyId) && !(exclude && exclude.has(it.id)) && (!cfg.respectStock || it.qty > 0 || (backSoon(code, it, s) && soon.add(it.id))));
+          // A trip for one item (onlyId) still fills your Flower / Toy Shop special slots with flowers (or plushies), as any
+          // trip can (Alan, Dec 28: flowers looked best only because they got 5 more slots than everything else).
+          const side = it => onlyId != null && it.id !== onlyId && ((it.group === "flower" && s.flower > 0) || (it.group === "plushie" && s.plushie > 0));
+          const pool = shop(code).filter(it => usable(it) && it.unit > 0 && (onlyId == null || it.id === onlyId || side(it)) && !(exclude && exclude.has(it.id)) && (!cfg.respectStock || it.qty > 0 || (backSoon(code, it, s) && soon.add(it.id))));
           const tryOrder = (order, extra) => {
             let gen = s.general + (extra || 0), fl = s.flower, pl = s.plushie, cash = s.cash; const picks = [];
             for (const it of [...pool].sort(order)) {
               const stock = cfg.respectStock && !soon.has(it.id) ? it.qty : restockSize(code, it);
               const special = it.group === "flower" ? fl : it.group === "plushie" ? pl : 0;
-              const n = Math.min(stock, special + gen, it.cost > 0 ? Math.floor(cash / it.cost) : Infinity);
+              const n = Math.min(stock, special + (side(it) ? 0 : gen), it.cost > 0 ? Math.floor(cash / it.cost) : Infinity);
               if (n <= 0) continue;
               const fromSpecial = Math.min(n, special);
               if (it.group === "flower") fl -= fromSpecial; else if (it.group === "plushie") pl -= fromSpecial;
@@ -3665,6 +3671,8 @@
         // Every item every picked country sells, in four groups: buyable now, sold out, more than your cash,
         // and not worth it (loses money, type switched off, hidden, or no price known).
         function itemRows(s, codes) {
+          // Compared on your general slots only: the special slots take flowers (or plushies) on any trip (sideLine).
+          s = s.flower || s.plushie ? Object.assign({}, s, { flower: 0, plushie: 0 }) : s;
           const rows = [], rich = Object.assign({}, s, { cash: Infinity });
           // Types switched off in Settings (e.g. weapons & armor) are left out completely.
           (codes || enabledCountries()).forEach(c => shop(c).filter(it => it.cost > 0 && cfg.types[it.group]).forEach(it => {
@@ -4772,12 +4780,18 @@
               ${lab(from, "start", clockS(abs(from)))}${lab(from + 18 * 60, "middle", clockS(abs(from + 18 * 60)))}${lab(nowM, "end", "now")}
             </svg><p class="msg">${line}.</p>${hours}</div>`;
         }
+        // Your Flower / Toy Shop special slots on their own: what fills them on any trip to this country.
+        function sideLoad(code, s) { return s.flower || s.plushie ? loadout(code, Object.assign({}, s, { general: 0, bring: 0 })) : null; }
+        function sideLine(code, s) {
+          const b = sideLoad(code, s); if (!b) return "";
+          return `<p class="msg">Your ${s.flower ? s.flower + " flower" : s.plushie + " plushie"} slots: ${b.picks.length ? `${loadText(b)} on any trip here, +${short(b.profit)}` : "none in stock here"}. The rows use your other ${s.general}.</p>`;
+        }
         function itemTable(code, s, l, extra) {
           const rows = itemRows(s, [code]), planned = new Set(((l && l.picks) || []).map(p => p.it.id));
           const WHY = { loss: "loses money", type: "type off", hidden: "hidden", noprice: "no price" };
           const run = liveRun && liveRun.code === code;
           // Two lines per item: its name (tap it for the Item Market), tags and full-load profit; then the numbers.
-          return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div><div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>City</th><th>/hr</th></tr></thead><tbody>
+          return `<div class="sec">Import from ${esc(COUNTRIES[code].name)}</div>${sideLine(code, s)}<div class="tw"><table class="it c6"><thead><tr><th>Stock</th><th>Restock</th><th>Buy</th><th>Market</th><th>City</th><th>/hr</th></tr></thead><tbody>
             ${rows.map(r => { const it = r.it, mkt = tornPrice(it.id), npc = npcOf(it.id), hid = cfg.blacklist.includes(it.id), dim = r.g ? " out" : "", rs = nextRestock(code, it), rg = regularity(code, it.id);
               const load = r.g === 3 ? WHY[r.why] : r.g === 2 ? `need ${short(r.need)}` : `${r.n}× ${short(r.need)} → +${short(r.net)}`;
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
@@ -7640,6 +7654,7 @@
             ["Market", "Item Market: average of the 5 cheapest listings"],
             ["City", "What a shop back in Torn pays (no fee); — = no shop buys it. Bright = the better place to sell"],
             ["/hr", "That load's profit per hour"],
+            ["Your 5 flower slots", "With the Flower / Toy Shop special: what fills them on any trip there. The rows above compare items on your other slots, so flowers don't look better just for getting 5 more"],
             ["hide", "Leaves the item out (unhide in ⚙)"],
           ])
           + gP("<b>Export</b> (Count exports on): buy on the Item Market, sell to this country's shop on the way out. Only listings cheaper than the shop pays count, so Market is your real average cost. Unchecked = a guess until you tap Refresh market prices, and isn't counted; neither is an export only one cheap listing pays for. Checked listings count for 5 minutes.")],
@@ -7662,7 +7677,7 @@
         ["Log check", gP("The stock and war logs on GitHub check themselves after every run: readings missing in the last day, a country or feed that went quiet, runs that didn't save, a missing daily summary, restock predictions that got worse, and a war log that stopped or can't read. A problem that lasts about half an hour shows as one 📉 banner on any Torn page (looked up at most every 3 hours). Close it and it stays closed until something new goes wrong. ⚙ → Stock feeds shows the current state.")],
         ["Settings (⚙)", gT([
           ["Travel method", "Auto reads your perks: standard, airstrip, private (WLT) or business. Mailing Yourself Abroad = 25% shorter flights"],
-          ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it"],
+          ["Carry capacity", "Auto = the method's base + your perks. Flower / Toy Shop special adds 5; Tourism Day doubles it. The special's 5 slots take only flowers (or plushies): every trip fills them with that country's best, so a country's item rows compare items on your other slots and show the 5 on their own line"],
           ["You bring", "Medical items you take abroad, in case you're hospitalized before you can shop. Since Torn's June 2026 travel change everything you take uses a travel slot, so trips plan that many fewer (in the shop, the page counts them). Weapons and armor you take use slots too: lower Carry capacity for those"],
           ["Max cash per trip", "What every trip may spend. Blank = no limit (in the shop abroad, your cash on hand)"],
           ["Market tax %", "Taken off Item Market sell prices"],
@@ -7898,7 +7913,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.87.2";
+  const GM_VERSION = "1.88.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
