@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.88.0
+// @version      1.89.0
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -2232,6 +2232,41 @@
         Object.entries(LS.get("ttp_live", null) || {}).forEach(([id, l]) => { if (l && l.price > 0 && Date.now() - l.ts < LIVE_KEEP) live[id] = l; });
         const liveP = id => live[id] && Date.now() - live[id].ts < LIVE_KEEP ? live[id].price : 0;
         const saveLive = () => { const o = {}; Object.keys(live).forEach(id => { if (liveP(id)) o[id] = { ts: live[id].ts, price: live[id].price, low: live[id].low, n: live[id].n }; }); LS.set("ttp_live", o); };
+        // Sell through my bazaar: the cheapest listing in other players' bazaars seen in the last hour (weav3r.dev, asked with the
+        // item ID only): id -> { ts, wv } (wv 0 = none), used for 2 hours like the live prices.
+        const bzx = {}, bzTry = {};
+        Object.entries(LS.get("ttp_bz", null) || {}).forEach(([id, b]) => { if (b && Date.now() - b.ts < LIVE_KEEP) bzx[id] = b; });
+        const saveBz = () => { const o = {}; Object.keys(bzx).forEach(id => { if (bzOk(id)) o[id] = bzx[id]; }); LS.set("ttp_bz", o); };
+        const bzOk = id => !!(bzx[id] && Date.now() - bzx[id].ts < LIVE_KEEP);
+        let bzErr = false, cutAt = 0, cutV = 1;
+        const bzCut = () => { // the Bazaar tool's Undercut by (default $1)
+          if (Date.now() - cutAt > 30e3) { cutAt = Date.now(); const c = (LS.get("tah_baz", null) || {}).cut, n = Number(c); cutV = c === "" || c == null || !isFinite(n) || n < 0 ? 1 : Math.round(n); }
+          return cutV;
+        };
+        // What an import sells for in your bazaar: like the Bazaar tool's Fill, the lowest listing (other bazaars or the Item Market)
+        // minus your undercut, once weav3r has been asked; until then your own listed price (Bazaar tool); else 0.
+        const bzP = id => {
+          if (bzOk(id)) {
+            const im = live[id] && Date.now() - live[id].ts < LIVE_KEEP ? Number(live[id].low) || 0 : 0, low = Math.min(bzx[id].wv || Infinity, im || Infinity);
+            if (isFinite(low)) return Math.max(1, low - bzCut());
+          }
+          return HUB.share.baz && HUB.share.baz.price ? Number(HUB.share.baz.price[id]) || 0 : 0;
+        };
+        // One weav3r call at a time, at least 0.7 s apart, counting the Bazaar tool's too: weav3r.dev is shared by every player.
+        const wvSlot = () => { const sh = HUB.share, at = Math.max(Date.now(), sh.wvNext || 0); sh.wvNext = at + 700; return new Promise(r => setTimeout(r, at - Date.now())); };
+        async function lookBz(id) { // true = answered
+          bzTry[id] = Date.now();
+          await wvSlot();
+          try {
+            const w = await timed(HUB.crossGet("https://weav3r.dev/api/marketplace/" + id), 8000), fresh = Date.now() / 1000 - 3600, mine = (me && me.id) || (meLast && meLast.id) || 0;
+            const ps = (w && Array.isArray(w.listings) ? w.listings : [])
+              .filter(l => { const t = l.last_checked ? secs(l.last_checked) : 0; return Number(l.price) > 0 && !(mine && Number(l.player_id != null ? l.player_id : l.user_id) === mine) && (!t || t > fresh); })
+              .map(l => Number(l.price));
+            bzx[id] = { ts: Date.now(), wv: ps.length ? Math.min(...ps) : 0 }; bzErr = false; return true;
+          } catch (e) { bzErr = true; return false; }
+        }
+        // Stops at the first call weav3r doesn't answer (the rest wait their 15 minutes too).
+        async function lookBzAll(ids) { for (const id of ids) if (!(await lookBz(id))) { ids.forEach(x => { bzTry[x] = Date.now(); }); break; } saveBz(); }
         let loading = false, errMsg = "", checkedAt = 0; // checkedAt: when you last tapped Refresh
 
         // Abroad stock comes from two public feeds with the same layout, YATA and Prombot. Per country the newer
@@ -2387,10 +2422,10 @@
           let d;
           try { d = await api("user/?selections=profile,perks,money,travel"); }
           catch (e) { if (e.code === 16 || e.code === 4) d = await api("user/?selections=profile,travel"); else throw e; }
-          me = { cash: d.money_onhand, travel: d.travel || null, status: d.status || null, perks: parsePerks(d), fetched: Date.now() };
+          me = { id: Number(d.player_id) || null, cash: d.money_onhand, travel: d.travel || null, status: d.status || null, perks: parsePerks(d), fetched: Date.now() };
           try { const w0 = where(); if (w0.code) LS.set("ttp_lastabroad", { code: w0.code, t: Date.now() / 1000 }); recordFlight(me.travel); } catch (e) {} // #63
           LS.set("ttp_where", Object.assign({ t: Date.now() }, where())); // lets the shop helper skip API calls when you're home
-          meLast = { perks: me.perks, t: Date.now() }; LS.set("ttp_me", meLast);
+          meLast = { perks: me.perks, id: me.id, t: Date.now() }; LS.set("ttp_me", meLast);
         }
 
         // Has the Sports Administration course been completed (it unlocks the Nikeh shop)? Two small lookups,
@@ -2518,6 +2553,8 @@
         // #174 The Plan at live prices: looks up what it buys and what the best other trips buy, then plans again, and checks what's
         // new in it. Up to 10 calls a round, 3 rounds; each item again after 15 minutes at the earliest.
         const PLAN_MIN = 15; let ppRun = false; const ppTry = {};
+        const needIM = id => !(Date.now() - Math.max(ppTry[id] || 0, (live[id] || {}).ts || 0) < PLAN_MIN * 60e3);
+        const needBz = id => !!cfg.sellBaz && !(Date.now() - Math.max(bzTry[id] || 0, (bzx[id] || {}).ts || 0) < PLAN_MIN * 60e3);
         function planWants() {
           const s = setup(), ids = [], add = l => ((l && l.picks) || []).forEach(x => ids.push(x.it.id));
           const P = plan(s).steps; P.forEach(x => add(x.l)); (cfg.bring || []).forEach(b => ids.push(b.id)); trips(s).slice(0, 5).forEach(add);
@@ -2525,10 +2562,10 @@
           // price, so something can look like a loss and isn't (Xanax on Dec 24: average $854k, listed at $905k).
           const floor = P.length ? Math.min(...P.map(x => x.l.net / Math.max(1, x.l.mins))) : 0, pot = [];
           enabledCountries().forEach(c => { const mins = tripMin(c, s); shop(c).forEach(it => {
-            if (!usable(it) || liveP(it.id)) return;
+            if (!usable(it) || (liveP(it.id) && (!cfg.sellBaz || bzOk(it.id)))) return;
             const v = (it.sell * 1.1 - it.cost) * Math.min(s.general, Math.floor((s.cash || 0) / it.cost)) / mins; if (v > floor && v > 0) pot.push([v, it.id]); }); });
           pot.sort((a, b) => b[0] - a[0]).slice(0, 8).forEach(x => ids.push(x[1]));
-          return [...new Set(ids)].filter(id => !(Date.now() - Math.max(ppTry[id] || 0, (live[id] || {}).ts || 0) < PLAN_MIN * 60e3) && !viaShop(id) && items.map[id] && items.map[id][2] > 0).slice(0, 10);
+          return [...new Set(ids)].filter(id => (needIM(id) || needBz(id)) && !viaShop(id) && items.map[id] && items.map[id][2] > 0).slice(0, 10);
         }
         async function planPrices() {
           if (ppRun || liveRun || cfg.tab !== "plan" || !root || !yata || !items || !me) return;
@@ -2536,9 +2573,11 @@
             for (let k = 0; k < 3; k++) {
               const ids = planWants(); if (!ids.length) break;
               if (!ppRun) { ppRun = true; render(); }
-              ids.forEach(id => { ppTry[id] = Date.now(); });
-              const rs = await Promise.all(ids.map(id => lookLive(id).then(() => 0, e => e.code)));
-              saveLive(); render();
+              const im = ids.filter(needIM), bz = ids.filter(needBz); // bz: what it sells for in bazaars (Sell through my bazaar)
+              im.forEach(id => { ppTry[id] = Date.now(); });
+              const rs = await Promise.all(im.map(id => lookLive(id).then(() => 0, e => e.code)));
+              if (im.length) { saveLive(); render(); }
+              if (bz.length) { await lookBzAll(bz); render(); }
               if (rs.some(c => c === 2 || c === 5)) break;
             }
           } catch (e) { /* the plan keeps Torn's market values */ }
@@ -2548,15 +2587,17 @@
           if (liveRun) return;
           ids = ids.slice(0, 40);
           liveRun = { code, done: 0, total: ids.length }; render();
+          let wv = !!cfg.sellBaz && code !== "auto"; // Sell through my bazaar: weav3r too, until it fails to answer
           for (const id of ids) {
             try {
               if (!(live[id] && Date.now() - live[id].ts < 60e3)) {
                 await lookLive(id);
               }
             } catch (e) { if (e.code === 5 || e.code === 2) break; }
+            if (wv && !(bzx[id] && Date.now() - bzx[id].ts < 60e3)) wv = await lookBz(id);
             liveRun.done++; render();
           }
-          liveRun = null; saveLive(); render();
+          liveRun = null; saveLive(); saveBz(); render();
         }
         // Exports are only trusted once the real listings have been looked at. After a refresh, quietly check the
         // few exports that look profitable on paper (at most 10 lookups, and not again for 15 minutes).
@@ -3586,12 +3627,15 @@
         const lockedName = n => /^Nikeh/.test(shopOfName(n)) && !nikehOn();
         const shopLocked = it => lockedName(it.name);
         const npcUse = id => (items && items.map[id] && lockedName(items.map[id][0]) ? 0 : npcOf(id)); // a shop you can't enter pays nothing
+        // The Item Market price after its fee.
+        const mktNet = id => (liveP(id) || (items && items.map[id] ? items.map[id][2] : 0)) * (1 - (Number(cfg.tax) || 0) / 100);
+        // Sold at your bazaar price: it pays more than the Item Market after its fee, and the city shop isn't better.
+        const bzUsed = id => !!cfg.sellBaz && bzP(id) > mktNet(id) && !viaShop(id);
         const sellOf = id => {
           if (saleMode === "npc") return npcOf(id);
-          const base = liveP(id) || (items && items.map[id] ? items.map[id][2] : 0);
-          let mkt = base * (1 - (Number(cfg.tax) || 0) / 100);
-          // Your bazaar price, with no market fee, when you sell imports there (Bazaar helper's last read of your bazaar).
-          const bz = cfg.sellBaz && HUB.share.baz && HUB.share.baz.price ? Number(HUB.share.baz.price[id]) || 0 : 0;
+          let mkt = mktNet(id);
+          // Sell through my bazaar: what it sells for there, with no market fee (bzP), when that pays more.
+          const bz = cfg.sellBaz ? bzP(id) : 0;
           if (bz > mkt) mkt = bz;
           return saleMode === "best" && cfg.shopSale !== false ? Math.max(mkt, npcUse(id)) : mkt;
         };
@@ -4797,7 +4841,7 @@
               const ea = it.sell > 0 ? `<span class="m"> · ${short(it.unit)} ea</span>` : "";
               return `<tr class="h${dim}"><td colspan="6"><span class="hl"><span class="n"><a href="${marketLink(it.id)}"${planned.has(it.id) ? ' class="pl"' : ""}>${esc(it.name)}</a></span><span class="ld">${load}${ea}<button type="button" class="x" data-a="${hid ? "unhide" : "hide"}" data-id="${it.id}">${hid ? "unhide" : "hide"}</button></span></span></td></tr>
                 <tr class="v${dim}"><td>${it.qty > 0 ? it.qty.toLocaleString() : '<span class="tag warn">out</span>'}</td><td title="${rs ? esc(rs.src + (rs.err != null ? ", usually within " + dur(Math.max(5, rs.err)) : "") + (rg ? `, ${rg.label}` : "")) : ""}"><button type="button" class="rsb" data-a="chart" data-k="ch:${code}:${it.id}" aria-expanded="${open.has("ch:" + code + ":" + it.id)}">${rs ? (rs.due ? "due" : (rg && rg.label === "irregular" ? "~" : "") + clockS(nowSec() + rs.min * 60)) : "—"}</button></td><td>${short(it.cost)}</td>
-                <td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td><td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
+                ${bzUsed(it.id) ? `<td class="best">${short(bzP(it.id))}<span class="m"> bz</span></td>` : `<td class="${mkt > 0 && !it.shop ? "best" : ""}">${mkt > 0 ? short(mkt) : "—"}</td>`}<td class="${it.shop ? "best" : ""}">${npc > 0 && !shopLocked(it) ? short(npc) : "—"}</td>
                 <td class="${r.g < 3 && r.perHour > 0 ? "pos" : "neg"}">${r.g < 3 && r.perHour > 0 ? short(r.perHour) : "—"}</td></tr>
                 ${open.has("ch:" + code + ":" + it.id) ? `<tr class="c"><td colspan="6">${stockChart(code, it)}</td></tr>` : ""}`; }).join("")}
             </tbody></table></div>
@@ -4955,8 +4999,11 @@
               <div class="sub">${clock(p.shownStart)}${dayTag(p.shownStart)} to ${clock(p.end)}${dayTag(p.end)} (${dur(hrs * 60)})${(() => { const b = p.steps.length ? p.steps[p.steps.length - 1].back : 0; return b > p.end + 60 ? `, home ${clock(b)}` : ""; })()}<br><b>${flyMin ? short(p.total / (flyMin / 60)) : "$0"}</b> per hour flying<br>${dur(airMin)} in the air${hrs * 60 - airMin >= 5 ? `, ${dur(hrs * 60 - airMin)} on the ground` : ""}${maxCost ? `<br>Needs up to <b>${short(maxCost)}</b> cash a trip` : ""}</div></div>
             ${p.dropped.length ? `<p class="msg">Not in the plan: your alert for ${p.dropped.map(f => `${esc(f.fixed.it.name)} (${flagName(f.code)}, leave ${clock(f.leave)})`).join(", ")}, because it overlaps another alert trip or ends after your flying hours. The alert itself is still on.</p>` : ""}
             ${(() => { if (ppRun) return '<p class="msg">Checking live prices…</p>';
-              const ids = [...new Set(p.steps.flatMap(x => (x.l.picks || []).map(y => y.it.id)))].filter(id => !viaShop(id)), n = ids.filter(id => liveP(id)).length;
-              return n ? `<p class="msg">Uses live market prices${n === ids.length ? "" : ` for ${n} of ${ids.length} items`}.</p>` : ""; })()}
+              const ids = [...new Set(p.steps.flatMap(x => (x.l.picks || []).map(y => y.it.id)))].filter(id => !viaShop(id)), n = ids.filter(id => liveP(id)).length, b = ids.filter(bzUsed).length;
+              const t = [n ? `Uses live market prices${n === ids.length ? "" : ` for ${n} of ${ids.length} items`}.` : "",
+                b ? `Sells ${b === ids.length ? (b === 1 ? "it" : `all ${b}`) : `${b} of ${ids.length}`} at bazaar prices.` : "",
+                cfg.sellBaz && bzErr ? "weav3r.dev didn't answer." : ""].filter(Boolean).join(" ");
+              return t ? `<p class="msg">${t}</p>` : ""; })()}
             ${p.loose ? `<p class="msg">Nothing is ${Math.round(sureMin() * 100)}% likely to be there, so these are the best of what's at least 50% likely.</p>` : ""}
             ${p.steps.length ? `<ol class="tl">${steps}</ol>` : `<p class="msg">No ${safe() ? `trip with items at least ${Math.round(sureMin() * 100)}% likely to be there` : "profitable round trip"} fits before ${clock(p.end)}. Try ${safe() ? "more countries, a later end time, or a lower <b>Plan: how sure</b> in ⚙" : "a later end time"}.</p>`}
             ${p.steps.length && !p.loose && safe() && p.idle >= 60 && p.idleFits ? `<p class="msg">${dur(p.idle)} of your flying time is left empty: no picked country has items at least ${Math.round(sureMin() * 100)}% likely to be there then. Pick more countries or lower <b>Plan: how sure</b> in ⚙ to fill it.</p>` : ""}`;
@@ -5019,7 +5066,7 @@
               <label for="ttp-sureMin">Plan: how sure (%)<span class="h">Higher = steadier, sometimes less money</span></label><input class="n" id="ttp-sureMin" type="number" min="50" max="95" step="5" data-f="sureMin" value="${esc(cfg.sureMin)}">
               <label for="ttp-safeRank">Safe ranking<span class="h">Off = assume everything is in stock</span></label><input id="ttp-safeRank" type="checkbox" data-f="safeRank"${safe() ? " checked" : ""}>
               <label for="ttp-exports">Count exports<span class="h">Sell on the flight out</span></label><input id="ttp-exports" type="checkbox" data-f="exports"${cfg.exports !== false ? " checked" : ""}>
-              <label for="ttp-sellBaz">Sell through my bazaar<span class="h">Value imports at your bazaar price</span></label><input id="ttp-sellBaz" type="checkbox" data-f="sellBaz"${cfg.sellBaz ? " checked" : ""}>
+              <label for="ttp-sellBaz">Sell through my bazaar<span class="h">At the lowest bazaar or market listing (weav3r) minus your undercut</span></label><input id="ttp-sellBaz" type="checkbox" data-f="sellBaz"${cfg.sellBaz ? " checked" : ""}>
               <label for="ttp-shopSale">Count shop sales<span class="h">When a shop beats the market</span></label><input id="ttp-shopSale" type="checkbox" data-f="shopSale"${cfg.shopSale !== false ? " checked" : ""}>
               <label for="ttp-nikeh">Nikeh shop unlocked<span class="h">Off = value its items at market</span></label><input id="ttp-nikeh" type="checkbox" data-f="nikeh"${nikehOn() ? " checked" : ""}>
               <label for="ttp-hideLoss">Hide imports that lose money</label><input id="ttp-hideLoss" type="checkbox" data-f="hideLoss"${cfg.hideLoss ? " checked" : ""}>
@@ -6156,6 +6203,8 @@
     }
 
     // ---------- Lowest prices: Item Market (Torn API) and other bazaars (weav3r.dev) ----------
+    // One weav3r call at a time, at least 0.7 s apart, counting the travel planner's too.
+    const wvSlot = () => { const sh = H.share, at = Math.max(Date.now(), sh.wvNext || 0); sh.wvNext = at + 700; return new Promise(r => setTimeout(r, at - Date.now())); };
     async function priceOf(id) {
       const r = { ts: Date.now(), im: null, wv: null, il: [], wl: [] };
       const imList = d => { const m = d && d.itemmarket, a = Array.isArray(m) ? m : (m && m.listings) || (d && d.listings);
@@ -6167,6 +6216,7 @@
       if (r.il.length) r.im = r.il[0].p;
       if (st.wv) {
         try {
+          await wvSlot();
           const w = await H.crossGet("https://weav3r.dev/api/marketplace/" + id), fresh = Date.now() / 1000 - 3600;
           const all = (w && Array.isArray(w.listings) ? w.listings : [])
             .map(l => ({ p: Number(l.price) || 0, q: Number(l.quantity) || 0, t: l.last_checked ? secs(l.last_checked) : 0,
@@ -7651,7 +7701,7 @@
             ["Stock", "In stock now; out = sold out"],
             ["Restock", "Next expected restock (~ = irregular). Tap it for the stock chart: the last 36 hours, and how often it's in stock by hour. Under it, when sold out: when it's usually back, or, once that's passed, how long it's been out. \"Lately N of its last M restocks were gone within 5 min\" means restocks can come and go between the log's checks unseen"],
             ["Buy", "The abroad price"],
-            ["Market", "Item Market: average of the 5 cheapest listings"],
+            ["Market", "Item Market: average of the 5 cheapest listings. With Sell through my bazaar on, bz = what it sells for in your bazaar instead, when that pays more than the market after its fee"],
             ["City", "What a shop back in Torn pays (no fee); — = no shop buys it. Bright = the better place to sell"],
             ["/hr", "That load's profit per hour"],
             ["Your 5 flower slots", "With the Flower / Toy Shop special: what fills them on any trip there. The rows above compare items on your other slots, so flowers don't look better just for getting 5 more"],
@@ -7671,7 +7721,7 @@
             ["🗑 Trash", "With ⚙ You bring set: trashing (or using) what you brought frees its slot, so the trip buys 1 more of its best item when that earns more than a new one costs (its market price, less what the shop pays if it sells it back). No line = keep it. Overview and Timing loads say (trash your …) when they count it"],
           ])
           + gP("Each trip only buys items at least <b>Plan: how sure</b> likely to be in stock when you land (or after a short wait), timed to restocks where an item has a pattern. The odds come from the log: how fast it's selling now, and how often it was in stock that long after selling out. The further ahead, the closer they get to the item's average, except for a trip timed to a steady restock (like Bearer Bonds): it keeps those odds, since you time each one from the latest sell-out when you go. Later take-off times are estimates.")
-          + gP("Prices: opening the Plan looks up live Item Market prices (the average of the five cheapest listings) for what it buys, the best other trips and anything that would beat the plan at 10% over Torn's average, then plans again: up to 10 calls a round, at most 3 rounds, each item again after 15 minutes at the earliest. Anything not looked up uses Torn's market value, an average that trails the live price. The market fee is taken off either way.")],
+          + gP("Prices: opening the Plan looks up live Item Market prices (the average of the five cheapest listings) for what it buys, the best other trips and anything that would beat the plan at 10% over Torn's average, then plans again: up to 10 calls a round, at most 3 rounds, each item again after 15 minutes at the earliest. Anything not looked up uses Torn's market value, an average that trails the live price. The market fee is taken off either way. With Sell through my bazaar on it also asks weav3r.dev (item ID only, one at a time) for the cheapest listing in other players' bazaars, for the same items.")],
         ["In the foreign shop", gP("Only on the shop page. The shop helper follows the Plan tab's Buy here step: it outlines the planned items (Plan: buy N), shows a plan box at the top and can fill in the quantity; you still tap Torn's Buy. It reads the stock off the shelf first. When the plan waits for a restock, the box says how long and the item reads After restock: N. The top of the planner also lists your bazaar's sold-out items (from the Bazaar tool). With ⚙ You bring set, the box says whether to trash it first for 1 more of the plan, or keep it.")],
         ["Restock predictions", gP("With Learn stock trends on, the planner logs abroad stock every 10 minutes while a Torn page is open (10 days kept), and your GitHub stock log keeps logging while Torn is closed. Restocks can come at any minute (checked on 3,710 of them), not on quarter hours. Each item uses whichever source has predicted its restocks best: your log, Prombot, or RussianRob's community restock model. ⚙ → Stock trends shows the history and which feeds loaded.")],
         ["Log check", gP("The stock and war logs on GitHub check themselves after every run: readings missing in the last day, a country or feed that went quiet, runs that didn't save, a missing daily summary, restock predictions that got worse, and a war log that stopped or can't read. A problem that lasts about half an hour shows as one 📉 banner on any Torn page (looked up at most every 3 hours). Close it and it stays closed until something new goes wrong. ⚙ → Stock feeds shows the current state.")],
@@ -7685,7 +7735,7 @@
           ["Plan: how sure", "Each Plan trip only buys items at least this likely to be there (70% by default). If nothing is, the Plan takes the best of what's at least 50% likely and says so"],
           ["Safe ranking", "Rank trips by expected profit, counting the chance the main item is gone. Off = assume everything is in stock"],
           ["Count exports", "Add the best export to each trip"],
-          ["Sell through my bazaar", "Value an import at your bazaar price (no market fee) when it's listed there"],
+          ["Sell through my bazaar", "Value imports at what they'd sell for in your bazaar, with no market fee, when that pays more: like the Bazaar tool's Fill, the cheapest listing in other bazaars (weav3r.dev, seen in the last hour) or on the Item Market, minus your Undercut by. Looked up with the Plan's live prices and by Refresh market prices; until then your own listed price, if it's in your bazaar. Works with nothing listed or sold out"],
           ["Count shop sales", "Value an item at a Torn shop's price when that beats the market after tax"],
           ["Nikeh shop unlocked", "Off = value Nikeh items at market. Set from your education until you change it"],
           ["Only buy what's in stock", "Off = assume a full load is always there"],
@@ -7762,7 +7812,7 @@
           + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"], ["−$1 buttons", "In 5 lowest: that listing's price minus your Undercut by. Tap one to type it into the price box. Red = under your warn %"]])],
         ["Sales", gP("Read from your last 100 events (Torn's log has no entry for bazaar sales) and kept here for 30 days. Profit = sale price minus the cheapest abroad price the travel planner knows; — = not sold abroad.")
           + gT([["Fee saved", "What the Item Market's fee (Market tax % in the travel planner, 5%) would have taken from your bazaar sales, added up since your first logged sale. Bazaar sales pay no fee"]])],
-        ["Sold out", gP("Items that sold out of your bazaar, since when, and where they're cheapest abroad. The travel planner shows them too, and with Sell through my bazaar on it values imports at your bazaar price.")],
+        ["Sold out", gP("Items that sold out of your bazaar, since when, and where they're cheapest abroad. The travel planner shows them too, and with Sell through my bazaar on it values imports at what they sell for in bazaars.")],
         ["Settings and key", gT([["Set price to", "Lowest − your undercut, or market value"], ["Undercut by", "Dollars under a listing for Set, Fill and the 5 lowest buttons. Default $1"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
@@ -7913,7 +7963,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.88.0";
+  const GM_VERSION = "1.89.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

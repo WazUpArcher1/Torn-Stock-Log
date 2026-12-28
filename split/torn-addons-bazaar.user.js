@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Bazaar
 // @namespace    torn-addons-alan
-// @version      1.88.0
+// @version      1.89.0
 // @description  Your bazaar against the market, price fill and typo guard, sales and what's sold out. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.88.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.89.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -124,6 +124,8 @@
     }
 
     // ---------- Lowest prices: Item Market (Torn API) and other bazaars (weav3r.dev) ----------
+    // One weav3r call at a time, at least 0.7 s apart, counting the travel planner's too.
+    const wvSlot = () => { const sh = H.share, at = Math.max(Date.now(), sh.wvNext || 0); sh.wvNext = at + 700; return new Promise(r => setTimeout(r, at - Date.now())); };
     async function priceOf(id) {
       const r = { ts: Date.now(), im: null, wv: null, il: [], wl: [] };
       const imList = d => { const m = d && d.itemmarket, a = Array.isArray(m) ? m : (m && m.listings) || (d && d.listings);
@@ -135,6 +137,7 @@
       if (r.il.length) r.im = r.il[0].p;
       if (st.wv) {
         try {
+          await wvSlot();
           const w = await H.crossGet("https://weav3r.dev/api/marketplace/" + id), fresh = Date.now() / 1000 - 3600;
           const all = (w && Array.isArray(w.listings) ? w.listings : [])
             .map(l => ({ p: Number(l.price) || 0, q: Number(l.quantity) || 0, t: l.last_checked ? secs(l.last_checked) : 0,

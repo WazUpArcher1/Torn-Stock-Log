@@ -97,6 +97,8 @@
     }
 
     // ---------- Lowest prices: Item Market (Torn API) and other bazaars (weav3r.dev) ----------
+    // One weav3r call at a time, at least 0.7 s apart, counting the travel planner's too.
+    const wvSlot = () => { const sh = H.share, at = Math.max(Date.now(), sh.wvNext || 0); sh.wvNext = at + 700; return new Promise(r => setTimeout(r, at - Date.now())); };
     async function priceOf(id) {
       const r = { ts: Date.now(), im: null, wv: null, il: [], wl: [] };
       const imList = d => { const m = d && d.itemmarket, a = Array.isArray(m) ? m : (m && m.listings) || (d && d.listings);
@@ -108,6 +110,7 @@
       if (r.il.length) r.im = r.il[0].p;
       if (st.wv) {
         try {
+          await wvSlot();
           const w = await H.crossGet("https://weav3r.dev/api/marketplace/" + id), fresh = Date.now() / 1000 - 3600;
           const all = (w && Array.isArray(w.listings) ? w.listings : [])
             .map(l => ({ p: Number(l.price) || 0, q: Number(l.quantity) || 0, t: l.last_checked ? secs(l.last_checked) : 0,
