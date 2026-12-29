@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Bazaar
 // @namespace    torn-addons-alan
-// @version      1.89.0
+// @version      1.89.1
 // @description  Your bazaar against the market, price fill and typo guard, sales and what's sold out. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-bazaar.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.89.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.89.1";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -199,15 +199,34 @@
       });
       return rows;
     }
-    // Our buttons go on their own line under Torn's price box, never beside it: on Manage the price row is a flex row whose
-    // box takes what's left, so a tag beside it squeezed the box to nothing (Dec 16). Checked once the row is on screen.
+    // Our buttons go on their own line under Torn's price box: on Manage the price row is a flex row whose box takes what's
+    // left, so the full tag beside it squeezed the box to nothing (Dec 16). Checked once the row is on screen.
+    // But Torn's Manage menu on a phone has a fixed height: a line under the price box is cut off there and pushes Torn's own
+    // controls out of sight (Dec 28: removing items couldn't be done). There the buttons go beside the box, small (Fill and ▾
+    // for the 5 lowest), adding no height.
     function fit(r, tag) {
       if (tag.dataset.fit || !r.wrap.getClientRects().length) return;
-      const box = vis(r), cs = getComputedStyle(r.wrap);
-      if (/flex/.test(cs.display)) r.wrap.style.flexWrap = "wrap";
-      if (tag.getBoundingClientRect().bottom > r.wrap.getBoundingClientRect().bottom + 1) Object.assign(r.wrap.style, { height: "auto", maxHeight: "none", overflow: "visible" });
-      if (box && box.type !== "hidden" && box.getBoundingClientRect().width < 60) r.wrap.insertAdjacentElement("afterend", tag); // a layout we don't know: under the row
+      const box = vis(r), cs = getComputedStyle(r.wrap), ws = r.wrap.style, was = [ws.flexWrap, ws.height, ws.maxHeight, ws.overflow];
+      // The boxes around the price row, up to the item's row and 2 more (row-sized ones, not the page or a scroll box).
+      const anc = [];
+      for (let a = r.wrap.parentElement, past = -1; a && a !== document.body && past < 2; a = a.parentElement) {
+        if (past >= 0 && (a.clientHeight > 600 || /auto|scroll/.test(getComputedStyle(a).overflowY))) break;
+        anc.push(a); if (past >= 0 || a === r.row) past++;
+      }
+      const spill = () => anc.map(a => a.scrollHeight - a.clientHeight); // > 0: its content doesn't fit (cut off or spilling over)
+      tag.style.setProperty("display", "none", "important"); const before = spill(); tag.style.removeProperty("display");
+      if (/flex/.test(cs.display)) ws.flexWrap = "wrap";
+      if (tag.getBoundingClientRect().bottom > r.wrap.getBoundingClientRect().bottom + 1) Object.assign(ws, { height: "auto", maxHeight: "none", overflow: "visible" });
+      const pushed = spill().some((v, i) => v > before[i] + 1);
+      const phoneMenu = route() === "manage" && [r.wrap, ...anc.slice(0, anc.indexOf(r.row) + 1)].some(e => /Mobile/.test(String(e.className)));
       tag.dataset.fit = "1";
+      if (pushed || phoneMenu) {
+        [ws.flexWrap, ws.height, ws.maxHeight, ws.overflow] = was;
+        tag.classList.add("cmp"); tag.dataset.h = ""; paint(r);
+        if (box && box.getBoundingClientRect().width < 70) { tag.dataset.narrow = "1"; tag.dataset.h = ""; paint(r); }
+        return;
+      }
+      if (box && box.type !== "hidden" && box.getBoundingClientRect().width < 60) r.wrap.insertAdjacentElement("afterend", tag); // a layout we don't know: under the row
     }
     function paint(r) {
       let tag = r.row.querySelector(".tah-bz");
@@ -218,7 +237,9 @@
       // The label only when it adds to Fill: Fill is market value but someone is listed lower, or there's no Fill.
       const label = !sg ? (low ? `Lowest ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : "") : low && low !== sg && low !== sg + cutAmt() ? `Lowest ${H.money(low)}` : "";
       const note = label + (failed ? `${label ? " · " : ""}lookup failed` : "");
-      const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
+      const html = tag.classList.contains("cmp") // beside the box (fixed-height menu): the red box and the banner still warn
+        ? `${sg ? `<button type="button" data-tahfill="${sg}">${tag.dataset.narrow ? "Fill" : `Fill $${H.fmt(sg)}`}</button>` : ""}<button type="button" data-tahlist="${r.id}" aria-label="5 lowest">▾</button>`
+        : `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
         + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
       if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
       fit(r, tag);

@@ -22,6 +22,7 @@
   .tah-bn a{white-space:nowrap;background:#e2b04a!important;color:#141516!important;border-radius:999px;padding:5px 11px;text-decoration:none!important;font-weight:700;font-size:12px}
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
   .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%;flex:0 0 100%;min-width:0;box-sizing:border-box}
+  .tah-bz.cmp{width:auto!important;flex:0 0 auto!important;flex-wrap:nowrap!important;margin:0 0 0 6px!important;gap:4px!important}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
   .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}

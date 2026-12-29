@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.89.0
+// @version      1.89.1
 // @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -6278,15 +6278,34 @@
       });
       return rows;
     }
-    // Our buttons go on their own line under Torn's price box, never beside it: on Manage the price row is a flex row whose
-    // box takes what's left, so a tag beside it squeezed the box to nothing (Dec 16). Checked once the row is on screen.
+    // Our buttons go on their own line under Torn's price box: on Manage the price row is a flex row whose box takes what's
+    // left, so the full tag beside it squeezed the box to nothing (Dec 16). Checked once the row is on screen.
+    // But Torn's Manage menu on a phone has a fixed height: a line under the price box is cut off there and pushes Torn's own
+    // controls out of sight (Dec 28: removing items couldn't be done). There the buttons go beside the box, small (Fill and ▾
+    // for the 5 lowest), adding no height.
     function fit(r, tag) {
       if (tag.dataset.fit || !r.wrap.getClientRects().length) return;
-      const box = vis(r), cs = getComputedStyle(r.wrap);
-      if (/flex/.test(cs.display)) r.wrap.style.flexWrap = "wrap";
-      if (tag.getBoundingClientRect().bottom > r.wrap.getBoundingClientRect().bottom + 1) Object.assign(r.wrap.style, { height: "auto", maxHeight: "none", overflow: "visible" });
-      if (box && box.type !== "hidden" && box.getBoundingClientRect().width < 60) r.wrap.insertAdjacentElement("afterend", tag); // a layout we don't know: under the row
+      const box = vis(r), cs = getComputedStyle(r.wrap), ws = r.wrap.style, was = [ws.flexWrap, ws.height, ws.maxHeight, ws.overflow];
+      // The boxes around the price row, up to the item's row and 2 more (row-sized ones, not the page or a scroll box).
+      const anc = [];
+      for (let a = r.wrap.parentElement, past = -1; a && a !== document.body && past < 2; a = a.parentElement) {
+        if (past >= 0 && (a.clientHeight > 600 || /auto|scroll/.test(getComputedStyle(a).overflowY))) break;
+        anc.push(a); if (past >= 0 || a === r.row) past++;
+      }
+      const spill = () => anc.map(a => a.scrollHeight - a.clientHeight); // > 0: its content doesn't fit (cut off or spilling over)
+      tag.style.setProperty("display", "none", "important"); const before = spill(); tag.style.removeProperty("display");
+      if (/flex/.test(cs.display)) ws.flexWrap = "wrap";
+      if (tag.getBoundingClientRect().bottom > r.wrap.getBoundingClientRect().bottom + 1) Object.assign(ws, { height: "auto", maxHeight: "none", overflow: "visible" });
+      const pushed = spill().some((v, i) => v > before[i] + 1);
+      const phoneMenu = route() === "manage" && [r.wrap, ...anc.slice(0, anc.indexOf(r.row) + 1)].some(e => /Mobile/.test(String(e.className)));
       tag.dataset.fit = "1";
+      if (pushed || phoneMenu) {
+        [ws.flexWrap, ws.height, ws.maxHeight, ws.overflow] = was;
+        tag.classList.add("cmp"); tag.dataset.h = ""; paint(r);
+        if (box && box.getBoundingClientRect().width < 70) { tag.dataset.narrow = "1"; tag.dataset.h = ""; paint(r); }
+        return;
+      }
+      if (box && box.type !== "hidden" && box.getBoundingClientRect().width < 60) r.wrap.insertAdjacentElement("afterend", tag); // a layout we don't know: under the row
     }
     function paint(r) {
       let tag = r.row.querySelector(".tah-bz");
@@ -6297,7 +6316,9 @@
       // The label only when it adds to Fill: Fill is market value but someone is listed lower, or there's no Fill.
       const label = !sg ? (low ? `Lowest ${H.money(low)}` : mv ? `Mkt ${H.money(mv)}` : "") : low && low !== sg && low !== sg + cutAmt() ? `Lowest ${H.money(low)}` : "";
       const note = label + (failed ? `${label ? " · " : ""}lookup failed` : "");
-      const html = `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
+      const html = tag.classList.contains("cmp") // beside the box (fixed-height menu): the red box and the banner still warn
+        ? `${sg ? `<button type="button" data-tahfill="${sg}">${tag.dataset.narrow ? "Fill" : `Fill $${H.fmt(sg)}`}</button>` : ""}<button type="button" data-tahlist="${r.id}" aria-label="5 lowest">▾</button>`
+        : `${bad ? `<b class="bad">⚠ ${Math.round(cur / mv * 100)}% of market</b>` : ""}${note ? `<span>${note}</span>` : ""}`
         + `${sg ? `<button type="button" data-tahfill="${sg}">Fill $${H.fmt(sg)}</button>` : ""}<button type="button" data-tahlist="${r.id}">5 lowest</button>`;
       if (tag.dataset.h !== html) { tag.dataset.h = html; tag.innerHTML = html; }
       fit(r, tag);
@@ -7491,6 +7512,7 @@
   .tah-bn a{white-space:nowrap;background:#e2b04a!important;color:#141516!important;border-radius:999px;padding:5px 11px;text-decoration:none!important;font-weight:700;font-size:12px}
   .tah-bn.war a{background:#ff7b6b!important} .tah-bn.loot a{background:#6cc28e!important}
   .tah-bz{display:flex!important;flex-wrap:wrap;gap:4px 6px;align-items:center;margin-top:4px;font:600 11px/1.3 ${FONT}!important;color:#a7adb4!important;width:100%;flex:0 0 100%;min-width:0;box-sizing:border-box}
+  .tah-bz.cmp{width:auto!important;flex:0 0 auto!important;flex-wrap:nowrap!important;margin:0 0 0 6px!important;gap:4px!important}
   .tah-bz .bad{color:#ff7b6b!important} .tah-bz button{font:700 11px ${FONT}!important;padding:3px 8px!important;border-radius:999px!important;border:0!important;background:#e2b04a!important;color:#141516!important;cursor:pointer;line-height:1.2!important;height:auto!important;width:auto!important}
   .tah details.cmpd{display:block} .tah details.cmpd>summary{font-size:14px;color:var(--ink)} .tah details.cmpd>summary .cv{float:right;color:var(--ac);font-weight:700}
   .tah button.cmpb{padding:3px 8px;font-size:12px;margin-left:4px} .tah table.cmp td{vertical-align:top}
@@ -7809,7 +7831,7 @@
           ["▸ item", "Tap for its 5 cheapest bazaar and Item Market listings, with sellers. Faded = not seen in the last hour, so not used for Lowest"],
         ])],
         ["On Torn's bazaar pages", gP("On Manage and Add, each price box gets a Fill button with the Set price and turns red when a price is under the warn %. On Add, All N types the whole amount you hold into Qty. Fill and All only type; you press Torn's button. A banner warns if a listed item is underpriced.")
-          + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"], ["−$1 buttons", "In 5 lowest: that listing's price minus your Undercut by. Tap one to type it into the price box. Red = under your warn %"]])],
+          + gT([["Lowest $31k", "The cheapest listing found (Manage looks up your listed items by itself)"], ["Mkt $15k", "Market value, when no lookup has been done or nothing was found (· none found)"], ["5 lowest", "Opens the item's 5 cheapest bazaars, with sellers, and Item Market listings. Looks the item up first if it hasn't been in the last 10 minutes"], ["Fill ▾ beside the box", "Where a line under the price box wouldn't fit (Manage on a phone: the item's menu has a fixed height, and the line pushed Torn's own buttons out of sight), Fill and ▾ (the 5 lowest) sit beside the box instead"], ["−$1 buttons", "In 5 lowest: that listing's price minus your Undercut by. Tap one to type it into the price box. Red = under your warn %"]])],
         ["Sales", gP("Read from your last 100 events (Torn's log has no entry for bazaar sales) and kept here for 30 days. Profit = sale price minus the cheapest abroad price the travel planner knows; — = not sold abroad.")
           + gT([["Fee saved", "What the Item Market's fee (Market tax % in the travel planner, 5%) would have taken from your bazaar sales, added up since your first logged sale. Bazaar sales pay no fee"]])],
         ["Sold out", gP("Items that sold out of your bazaar, since when, and where they're cheapest abroad. The travel planner shows them too, and with Sell through my bazaar on it values imports at what they sell for in bazaars.")],
@@ -7963,7 +7985,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.89.0";
+  const GM_VERSION = "1.89.1";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
