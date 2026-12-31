@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons Core
 // @namespace    torn-addons-alan
-// @version      1.89.1
+// @version      1.90.0
 // @description  The base for the separate Torn Addons tools: API key, shared API budget, menu, Guide and Settings. Install it plus the tools you want.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
@@ -13,6 +13,7 @@
 // @connect      raw.githubusercontent.com
 // @connect      api.torn.com
 // @connect      weav3r.dev
+// @connect      ffscouter.com
 // ==/UserScript==
 
 /*
@@ -406,7 +407,7 @@
       intro: "Tap the round button on the right edge of any Torn page to open this menu. Each row is a tool: the grey line under its name is its live status, and a red number means something needs you.",
       s: [
         ["Your API key", gP("Torn PDA hands the tools its own key. In a browser, paste a 16-character key from Torn → Settings → API Keys. A <b>Limited</b> key unlocks every tool; <b>Public</b> works for some parts.")
-          + gP("The key is kept only in this browser and only sent to api.torn.com. YATA, Prombot, weav3r.dev and GitHub never see it.")],
+          + gP("The key is kept only in this browser and only sent to api.torn.com. YATA, Prombot, weav3r.dev, FF Scouter and GitHub never see it.")],
         ["What the tools never do", gP("No tool clicks, buys, attacks, travels, leases or lists anything for you. The shop and bazaar helpers only type a number into Torn's box; you press Torn's button.")],
         ["Reading the numbers", gT([["$900k", "$900,000. Money is rounded to keep it short; amounts under $10k are exact"], ["$1.1m", "$1,100,000"], ["Times", "Your phone's time, unless a tool says TCT (Torn time)"], ["—", "Not known, or doesn't apply"]])],
         ["API calls", gP("All tools share one queue and stay under 75 calls a minute. Torn allows 100 a minute per player, shared with Torn PDA. Settings → API use shows the last minute.")],
@@ -589,6 +590,22 @@
         ["Settings and key", gT([["Set price to", "Lowest − your undercut, or market value"], ["Undercut by", "Dollars under a listing for Set, Fill and the 5 lowest buttons. Default $1"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
+    { id: "mug", icon: "💰", name: "Mug finder",
+      intro: "Finds players selling the items you pick in their bazaars whose stats look like yours or less and who can be attacked now. What you pay lands on their hand, so after buying you can attack and mug some of it back. You buy and attack on Torn yourself.",
+      s: [
+        ["The table", gT([
+          ["Seller", "Tap for their listings, the mug estimate, stats, faction and profile. 👕 = works at a clothing store (at 7★ its staff keep 75% of a mug)"],
+          ["Selling", "What their listings of your items are worth at or under your price limit (Price up to, % of market value). Only sellers with at least Min spend show"],
+          ["Stats", "FF Scouter's estimate of their total battle stats, as a % of yours. ? = no estimate"],
+          ["Seen", "now = online, idle, or how long since their last action. Offline sellers can't bank what you pay before you hit"],
+          ["Buy · Hit", "Buy opens their bazaar in a new tab, Hit the attack page. You press Torn's buttons"],
+        ])],
+        ["The mug", gP("A mug takes 5–10% of their cash on hand (the higher end is rarer), plus 5% of that per Masterful Looting merit level (7.5–15% at 10). You have to win and choose Mug at the end, and an attack costs 25 energy.")
+          + gP("Less comes back if they were mugged recently (what they held then stays protected for a while; new money isn't), work at a 7★ clothing store (75% less), or bank it or go to hospital before you hit. Their faction may hit back.")],
+        ["Who shows", gP("Searched when you tap Refresh: weav3r.dev's listings for each item (seen in the last hour; asked with the item ID only, one at a time), FF Scouter's estimates, then the profiles of the 40 biggest sellers within your stats limit. Only players who are Okay (not in hospital, jail, flying or abroad) are listed; the rest are counted under Not shown. Statuses change fast: Refresh just before you buy.")],
+        ["Stats", gP("From FF Scouter: its cache on this phone if its script is installed, War Radar's saved estimates, or your FF Scouter key (shared with War Radar; only sent to ffscouter.com, along with the sellers' IDs). Your own total comes from Torn, or from Settings if you type one.")],
+        ["API use", gP("Per search: 1 call for you, 1 per seller checked (up to 40), and Torn's company list once a week.")],
+      ] },
     { id: "armv", icon: "🛡️", name: "Gear value",
       intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, and the best of the cards shown (after Torn's armor, price or other filters) is outlined and named in a banner. The panel covers all listings. You buy on Torn yourself.",
       s: [
@@ -628,6 +645,21 @@
         ["Not comparable", gP("Donator Pack, Lottery Voucher, Casino Pass, Resupply Box and the Arca Fortunae give things that can't be sold (donator days, lotto tickets, casino tokens, ammo, Halloween treats), so they're listed with what opening gives instead of a gain.")],
         ["Rewards", gP("What a referral reward (each time a player you referred reaches level 10, 20 … 100) and the monthly subscriber items are worth on average at today's prices. Packs among them count opened when that's worth more.")],
         ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Check live prices is 1 call per item.")],
+      ] },
+    { id: "stocks", icon: "📈", name: "Stock payouts",
+      intro: "Which stocks pay the most per $ for their benefit block, at today's share prices and market values, and when your payouts are ready. You buy, sell and collect at the Stock Exchange yourself.",
+      s: [
+        ["The table", gT([
+          ["Stock", "×N = benefit blocks you hold. Tap for what it pays, the shares needed and how long until it pays for itself"],
+          ["Pays", "One payout in $: cash, an item at its market value, or points at the points market. ≈ = energy, nerve or happy, valued at what buying them costs: Xanax for energy (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD for happy (2,500)"],
+          ["Every", "Days between payouts"],
+          ["Cost", "The next block: its shares × today's price. The first block costs the requirement; each one after costs double the one before, so its % halves"],
+          ["A year", "A year of payouts ÷ Cost, best first. Share prices move, and selling shares costs 0.1%"],
+        ])],
+        ["Yours", gP("Your blocks, when the next payout is due and what your shares are worth now. Ready = collect it at the Stock Exchange: payouts wait for you, and the next one doesn't start counting until you collect. A perk starts after you've held its shares for 7 days.")],
+        ["Perks", gP("Stocks whose block gives a lasting perk (a discount, bank interest, free courses …) instead of payouts, with what one block costs. ✓ = yours.")],
+        ["Alert", gP("Checks your stocks every 3 hours while Torn is open (1 call; once a day if you hold none) and shows one banner when a payout is ready. Closing it keeps it closed for those payouts.")],
+        ["API use", gP("Opening: Torn's stock list (kept 15 minutes), your stocks, the points market (hourly) and Torn's item list (shared, every 6 hours).")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
@@ -736,7 +768,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.89.1";
+  const GM_VERSION = "1.90.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

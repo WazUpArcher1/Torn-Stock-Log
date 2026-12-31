@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.89.1
-// @description  Torn tools in one: merit tracker, travel planner, gym and happy jump coach, island lease finder and bazaar helper. One button, one shared API budget.
+// @version      1.90.0
+// @description  Torn tools in one: merit tracker, travel planner, gym coach, island leases, bazaar helper, mug finder, gear value, open or sell and stock payouts. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @match        https://www.torn.com/*
@@ -13,6 +13,7 @@
 // @connect      raw.githubusercontent.com
 // @connect      api.torn.com
 // @connect      weav3r.dev
+// @connect      ffscouter.com
 // ==/UserScript==
 
 /*
@@ -6506,6 +6507,234 @@
   })());
 
   // =====================================================================
+  // Mug finder: players selling the items you pick in their bazaars, worth at least your Min spend at your price limit,
+  // whose battle stats look like yours or less (FF Scouter's estimates) and who can be attacked now. What you pay lands
+  // on their hand, and a mug takes 5–10% of their cash (+5% of that per Masterful Looting level). You buy and attack
+  // on Torn yourself: the tool only finds them and links to their bazaar and the attack page.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB, DEFAULT_ITEMS = ["Xanax", "Feathery Hotel Coupon", "Erotic DVD"];
+    const st = Object.assign({ items: null, min: 5000000, cap: 100, stats: 100, mine: "" }, H.LS.get("tah_mug", {}));
+    const save = () => H.LS.set("tah_mug", st);
+    let map = null, res = H.LS.get("tah_mug_res", null), busy = null, err = "", addErr = "", ffErr = "", openId = null;
+    let ffs = H.LS.get("tah_mug_ffs", {}); // FF Scouter estimates: { id: { bs, t (its update, s) } }
+    const ffKey = () => String(H.LS.get("twr_ffkey", "") || ""); // the same key as War Radar's
+    const secs = v => { if (typeof v === "string" && !/^\d+$/.test(v)) return (Date.parse(v) || 0) / 1000; const n = Number(v) || 0; return n > 1e12 ? n / 1000 : n; };
+    const timed = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timed out")), ms))]);
+    // One weav3r call at a time, at least 0.7 s apart, counting the Bazaar tool's and the travel planner's too.
+    const wvSlot = () => { const sh = H.share, at = Math.max(Date.now(), sh.wvNext || 0); sh.wvNext = at + 700; return new Promise(r => setTimeout(r, at - Date.now())); };
+    const bsTxt = n => !n ? "?" : n >= 1e12 ? (n / 1e12).toFixed(n < 1e13 ? 1 : 0) + "t" : n >= 1e9 ? (n / 1e9).toFixed(n < 1e10 ? 1 : 0) + "b"
+      : n >= 1e6 ? (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + "m" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(Math.round(n));
+    const ago = s => { const m = Math.max(0, Date.now() / 1000 - s) / 60; return m < 60 ? Math.round(m) + "m" : m < 1440 ? Math.round(m / 60) + "h" : Math.round(m / 1440) + "d"; };
+
+    // ---------- FF Scouter: its cache on this phone (no key, no calls), War Radar's saved ones, then your key ----------
+    function keepFF(r) {
+      const id = String((r && r.player_id) || ""), bs = Number(r && r.bs_estimate) || 0; if (!id || !bs) return false;
+      const t = Number(r.last_updated) || 0, o = ffs[id]; if (o && o.t >= t) return false;
+      ffs[id] = { bs, t }; return true;
+    }
+    function saveFF() { const ids = Object.keys(ffs); if (ids.length > 800) ids.sort((a, b) => ffs[a].t - ffs[b].t).slice(0, ids.length - 800).forEach(k => delete ffs[k]); H.LS.set("tah_mug_ffs", ffs); }
+    async function readFFCache(ids) {
+      if (!ids.length || !window.indexedDB) return;
+      try { if (indexedDB.databases) { const l = await indexedDB.databases(); if (!l.some(d => d.name === "FFSV3-cache")) return; } } catch (e) {}
+      const db = await new Promise(res => {
+        let r; try { r = indexedDB.open("FFSV3-cache"); } catch (e) { return res(null); }
+        r.onupgradeneeded = () => { try { r.transaction.abort(); } catch (e) {} }; // not there: never create it
+        r.onsuccess = () => res(r.result); r.onerror = () => res(null); r.onblocked = () => res(null);
+      });
+      if (!db) return;
+      try {
+        if (!db.objectStoreNames.contains("cache")) return;
+        const store = db.transaction("cache", "readonly").objectStore("cache");
+        const one = k => new Promise(res => { try { const q = store.get(k); q.onsuccess = () => res(q.result || null); q.onerror = () => res(null); } catch (e) { res(null); } });
+        for (const id of ids) { const r = (await one(Number(id))) || (await one(String(id))); if (r) keepFF(r); }
+      } catch (e) {} finally { db.close(); }
+    }
+    async function loadFF(ids) {
+      await readFFCache(ids).catch(() => {});
+      const wr = H.LS.get("twr_ffs", {}) || {};
+      ids.forEach(id => { const w = wr[id]; if (w && w.bs) keepFF({ player_id: id, bs_estimate: w.bs, last_updated: w.t }); });
+      const key = ffKey(), need = ids.filter(id => !ffs[id] || Date.now() / 1000 - ffs[id].t > 3 * 86400).slice(0, 200);
+      ffErr = "";
+      if (/^[A-Za-z0-9]{16}$/.test(key) && need.length) {
+        try { // your FF Scouter key goes to ffscouter.com only
+          const d = await timed(H.crossGet(`https://ffscouter.com/api/v1/get-stats?key=${encodeURIComponent(key)}&targets=${need.join(",")}`), 15000);
+          if (!d || d.error) ffErr = d && d.error ? "FF Scouter: " + d.error : "FF Scouter didn't answer";
+          else (Array.isArray(d) ? d : Object.values(d)).forEach(keepFF);
+        } catch (e) { ffErr = "Couldn't reach ffscouter.com"; }
+      }
+      saveFF();
+    }
+    // Torn's company type for clothing stores (at 7 stars their staff keep 75% of a mug), looked up once a week.
+    async function clothingType() {
+      let c = H.LS.get("tah_ctypes", null);
+      if (!c || Date.now() - c.ts > 7 * 864e5) {
+        try {
+          const d = await H.api("torn/?selections=companies", "low", "MugFinder"), hit = Object.entries(d.companies || {}).find(([, v]) => /clothing/i.test((v && v.name) || ""));
+          c = { ts: Date.now(), id: hit ? Number(hit[0]) : 0 }; H.LS.set("tah_ctypes", c);
+        } catch (e) { return 0; }
+      }
+      return c.id;
+    }
+
+    async function search() {
+      if (busy) return;
+      busy = { step: "Your stats", done: 0, total: 0 }; err = ""; H.rerender("mug");
+      try {
+        map = await H.itemList();
+        if (!st.items) { st.items = DEFAULT_ITEMS.map(n => H.byName(map, n)).filter(Boolean).map(i => i.id); save(); }
+        if (!st.items.length) throw new Error("Add an item to look for in Settings.");
+        let u = null; // a key that can't read merits or stats still searches (Masterful Looting 0; your total typed in Settings)
+        for (const sel of ["profile,battlestats,merits", "profile,battlestats", "profile"]) {
+          try { u = await H.api("user/?selections=" + sel, "normal", "MugFinder"); break; } catch (e) { if (e.code !== 16) throw e; }
+        }
+        const ml = u.merits && Object.entries(u.merits).find(([k]) => /masterful\s*looting/i.test(k)), typed = Number(String(st.mine).replace(/[^\d.]/g, "")) || 0;
+        const me = { id: Number(u.player_id) || 0, total: typed || ["strength", "defense", "speed", "dexterity"].reduce((a, k) => a + (Number(u[k]) || 0), 0),
+          loot: ml ? Number(ml[1]) || 0 : 0, state: String((u.status && u.status.state) || ""), where: String((u.status && u.status.description) || "") };
+        if (!me.total) throw new Error("Couldn't read your battle stats: enter your total in Settings.");
+        // Their bazaars, from weav3r.dev (asked with the item ID only): listings seen in the last hour at your price limit.
+        const sellers = {}, fresh = Date.now() / 1000 - 3600; let wvFail = 0;
+        Object.assign(busy, { step: "Bazaars", done: 0, total: st.items.length }); H.rerender("mug");
+        for (const id of st.items) {
+          const it = map[id], mv = it ? Number(it[2]) || 0 : 0, cap = mv > 0 ? mv * st.cap / 100 : Infinity;
+          await wvSlot();
+          let w = null; try { w = await timed(H.crossGet("https://weav3r.dev/api/marketplace/" + id), 10000); } catch (e) { wvFail++; }
+          (w && Array.isArray(w.listings) ? w.listings : []).forEach(l => {
+            const pid = Number(l.player_id != null ? l.player_id : l.user_id) || 0, p = Number(l.price) || 0, q = Number(l.quantity) || 0, t = l.last_checked ? secs(l.last_checked) : 0;
+            if (!pid || pid === me.id || p <= 0 || q <= 0 || p > cap || (t && t <= fresh)) return;
+            const s = sellers[pid] = sellers[pid] || { id: pid, name: String(l.player_name || ""), total: 0, items: [] };
+            s.total += p * q; s.items.push({ id, n: it ? it[0] : "#" + id, p, q });
+          });
+          busy.done++; H.rerender("mug");
+        }
+        const pool = Object.values(sellers).filter(s => s.total >= st.min).sort((a, b) => b.total - a.total).slice(0, 200);
+        // Stats first (one FF Scouter call for all), so players stronger than your limit aren't looked up; then the 40
+        // biggest of the rest get their profile read (1 call each).
+        Object.assign(busy, { step: "Stats", done: 0, total: 0 }); H.rerender("mug");
+        await loadFF(pool.map(s => s.id));
+        const lim = me.total * st.stats / 100;
+        pool.forEach(s => { const f = ffs[s.id]; s.bs = f ? f.bs : 0; s.bsT = f ? f.t : 0; });
+        const fit = pool.filter(s => !s.bs || s.bs <= lim), look = fit.slice(0, 40), ct = look.length ? await clothingType() : 0;
+        Object.assign(busy, { step: "Players", done: 0, total: look.length }); H.rerender("mug");
+        await Promise.all(look.map(async s => {
+          try {
+            const p = await H.api(`user/${s.id}?selections=profile`, "low", "MugFinder"), ss = p.status || {}, la = p.last_action || {}, f = p.faction || {}, j = p.job || {};
+            Object.assign(s, { name: p.name || s.name, lvl: Number(p.level) || 0, state: String(ss.state || ""), desc: String(ss.description || ""),
+              seen: String(la.status || ""), seenT: Number(la.timestamp) || 0, fac: Number(f.faction_id) ? String(f.faction_name || "") : "",
+              cloth: !!(ct && Number(j.company_type) === ct), job: String(j.company_name || "") });
+          } catch (e) { s.fail = e.message || "failed"; if (e.code === 2 || e.code === -1) throw e; }
+          busy.done++; H.rerender("mug");
+        }));
+        res = { ts: Date.now(), me, lim, wvFail, ffErr, keyless: !/^[A-Za-z0-9]{16}$/.test(ffKey()), rows: look, stronger: pool.length - fit.length, more: fit.length - look.length };
+        H.LS.set("tah_mug_res", res);
+      } catch (e) { err = e.message; }
+      busy = null; H.rerender("mug");
+    }
+
+    function addItem(name) {
+      addErr = ""; const n = String(name || "").trim(); if (!n) return;
+      if (!map) { addErr = "Loading Torn's item list, try again in a moment."; H.itemList().then(m => { map = m; H.rerender("mug"); }).catch(() => {}); return; }
+      let it = H.byName(map, n);
+      if (!it) {
+        const low = n.toLowerCase(), hits = Object.entries(map).filter(([, v]) => String(v[0]).toLowerCase().includes(low));
+        if (hits.length !== 1) { addErr = hits.length ? `${hits.length} items match: type more of the name.` : "No item by that name."; return; }
+        it = { id: +hits[0][0] };
+      }
+      st.items = st.items || [];
+      if (!st.items.includes(it.id)) { st.items.push(it.id); save(); }
+    }
+    const lootX = () => 1 + 0.05 * ((res && res.me && res.me.loot) || 0);
+    const pctTxt = x => (Math.round(x * 1000) / 10) + "%";
+    const can = s => s.state === "Okay" && !s.fail && (!s.bs || s.bs <= res.lim);
+    function seenTxt(s) { if (!s.seen) return "—"; if (/online/i.test(s.seen)) return "now"; return (/idle/i.test(s.seen) ? "idle " : "") + (s.seenT ? ago(s.seenT) : ""); }
+    const L = (href, t, blank, cls) => `<a class="${cls || "lnk"}" data-a="link" href="${href}"${blank ? ' target="_blank" rel="noopener"' : ""}>${t}</a>`;
+    function detail(s) {
+      const x = lootX();
+      return `<div class="bzl"><table><thead><tr><th>Item</th><th>Qty</th><th>Each</th></tr></thead><tbody>
+        ${s.items.slice().sort((a, b) => a.p - b.p).map(i => `<tr><td>${H.esc(i.n)}</td><td>${H.fmt(i.q)}</td><td>${H.money(i.p)}</td></tr>`).join("")}</tbody></table>
+        <p class="msg">Buy it all, then mug: <b>${H.money(s.total * 0.05 * x)}–${H.money(s.total * 0.10 * x)}</b> back, plus the same share of any cash they already hold.</p>
+        <p class="msg">${s.bs ? `Stats ≈ ${bsTxt(s.bs)} (FF Scouter${s.bsT ? `, ${ago(s.bsT)} old` : ""})` : "No stat estimate"}${s.fac ? ` · ${H.esc(s.fac)}` : ""}${s.lvl ? ` · level ${s.lvl}` : ""}</p>
+        ${s.cloth ? `<p class="msg">👕 Works at a clothing store${s.job ? ` (${H.esc(s.job)})` : ""}: at 7★ they keep 75% of a mug.</p>` : ""}
+        <p class="msg">${L("https://www.torn.com/profiles.php?XID=" + s.id, "Profile", true)}</p></div>`;
+    }
+    function settings() {
+      const names = (st.items || []).map(id => [id, map && map[id] ? map[id][0] : "#" + id]);
+      return `<div class="card"><details data-k="mugset"${res ? "" : " open"}><summary><b>Settings</b></summary>
+        <div class="chips" style="margin-top:8px">${names.map(([id, n]) => `<span class="chip">${H.esc(n)} <button type="button" class="cmpb" data-a="unitem" data-id="${id}" aria-label="Remove ${H.esc(n)}">✕</button></span>`).join("") || '<span class="msg">No items yet</span>'}</div>
+        <div class="fg" style="margin-top:6px"><label for="tah-mi">Add an item<span class="h">Type its name</span></label><span><input id="tah-mi" type="text" list="tah-mil" autocomplete="off" style="width:140px"> <button type="button" class="cmpb" data-a="additem">Add</button></span></div>
+        ${addErr ? `<p class="msg err">${H.esc(addErr)}</p>` : ""}
+        <div class="fg">
+          <label for="tah-mm">Min spend ($m)<span class="h">Their listings at your price limit</span></label><input id="tah-mm" class="n" type="number" min="0" step="0.5" inputmode="decimal" data-f="min" value="${H.esc(+(st.min / 1e6).toFixed(2))}">
+          <label for="tah-mc">Price up to (% of market value)</label><input id="tah-mc" class="n" type="number" min="1" max="1000" inputmode="numeric" data-f="cap" value="${H.esc(st.cap)}">
+          <label for="tah-ms">Stats up to (% of yours)<span class="h">FF Scouter's estimate</span></label><input id="tah-ms" class="n" type="number" min="1" max="1000" inputmode="numeric" data-f="stats" value="${H.esc(st.stats)}">
+          <label for="tah-mt">Your total stats<span class="h">Blank = from Torn</span></label><input id="tah-mt" class="n" type="text" inputmode="numeric" data-f="mine" value="${H.esc(st.mine)}">
+          <label for="tah-mf">FF Scouter key<span class="h">Shared with War Radar; only sent to ffscouter.com${ffKey() ? "; 0 = remove" : ""}</span></label><input id="tah-mf" type="password" maxlength="16" autocapitalize="off" autocomplete="off" data-f="ffkey" value="" placeholder="${ffKey() ? "saved" : "16 letters and digits"}">
+        </div></details></div>`;
+    }
+    function render() {
+      const top = `${busy ? `<p class="msg">${busy.step}${busy.total ? ` ${busy.done}/${busy.total}` : ""}…</p>` : ""}${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}`;
+      if (!res) return `${top}${busy ? "" : '<p class="msg">Tap Refresh to search the bazaars.</p>'}${settings()}`;
+      const x = lootX(), R = res.rows, hit = R.filter(can).sort((a, b) => (!!b.bs - !!a.bs) || (/online/i.test(a.seen) - /online/i.test(b.seen)) || b.total - a.total);
+      const n = (k, t) => k ? `${k} ${t}` : "", away = R.filter(s => s.state && s.state !== "Okay" && s.state !== "Hospital").length;
+      const skip = [n(res.stronger || 0, "stronger"), n(R.filter(s => s.state === "Hospital").length, "in hospital"), n(away, "away or in jail"), n(R.filter(s => s.fail).length, "unreadable"), n(res.more || 0, "smaller sellers not checked")].filter(Boolean);
+      const unknown = hit.filter(s => !s.bs).length, mins = Math.round((Date.now() - res.ts) / 60e3);
+      const tr = s => `<tr class="bzr" data-a="row" data-id="${s.id}"><td>${openId === s.id ? "▾" : "▸"} ${H.esc(s.name || "#" + s.id)}${s.cloth ? " 👕" : ""}</td>
+        <td>${H.money(s.total)}</td><td>${s.bs ? Math.round(s.bs / res.me.total * 100) + "%" : "?"}</td><td>${seenTxt(s)}</td>
+        <td style="white-space:nowrap">${L("https://www.torn.com/bazaar.php?userId=" + s.id, "Buy", true, "go")} ${L(H.attackUrl(s.id), "Hit", false, "go red")}</td></tr>`
+        + (openId === s.id ? `<tr class="bzx"><td colspan="5">${detail(s)}</td></tr>` : "");
+      return `${top}
+        <div class="card"><p class="msg">You ≈ <b>${bsTxt(res.me.total)}</b> · a mug takes <b>${pctTxt(0.05 * x)}–${pctTxt(0.10 * x)}</b> of their cash · ${mins ? mins + " min ago" : "just now"}</p>
+          ${res.me.state && res.me.state !== "Okay" ? `<p class="msg err">You: ${H.esc(res.me.where || res.me.state)}</p>` : ""}
+          ${hit.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Seller</th><th>Selling</th><th>Stats</th><th>Seen</th><th></th></tr></thead><tbody>${hit.map(tr).join("")}</tbody></table></div>`
+            : `<p class="msg">No one to hit right now.</p>`}
+          ${skip.length ? `<p class="msg">Not shown: ${skip.join(", ")}.</p>` : ""}
+          ${res.wvFail ? `<p class="msg err">weav3r.dev didn't answer for ${res.wvFail} item${res.wvFail === 1 ? "" : "s"}.</p>` : ""}
+          ${res.ffErr ? `<p class="msg err">${H.esc(res.ffErr)}</p>` : unknown && res.keyless ? `<p class="msg">? = no stat estimate: add your FF Scouter key in Settings.</p>` : ""}</div>
+        ${settings()}`;
+    }
+
+    return {
+      id: "mug", name: "Mug finder", icon: "💰", desc: "Bazaar sellers you can beat, to buy from and then mug",
+      open() {
+        H.panel({ id: "mug", title: "Mug <b>Finder</b>", render, refresh: search, guide: "mug",
+          after() { // item names for Add (one list for the page, built once)
+            if (!map || document.getElementById("tah-mil")) return;
+            const dl = document.createElement("datalist"); dl.id = "tah-mil";
+            dl.innerHTML = Object.values(map).filter(v => Number(v[2]) > 0).map(v => `<option value="${H.esc(v[0])}">`).join("");
+            document.body.appendChild(dl);
+          },
+          onAction(act, el) {
+            if (act === "row") { const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("mug"); }
+            if (act === "unitem") { st.items = (st.items || []).filter(i => i !== Number(el.dataset.id)); save(); H.rerender("mug"); }
+            if (act === "additem") { const b = document.getElementById("tah-mi"); addItem(b && b.value); H.rerender("mug"); }
+          },
+          onChange(f, el) {
+            if (f === "ffkey") {
+              const v = el.value.trim();
+              if (/^[A-Za-z0-9]{16}$/.test(v)) { H.LS.set("twr_ffkey", v); Object.keys(localStorage).filter(k => k.startsWith("twr_ffat_")).forEach(k => H.LS.del(k)); }
+              else if (v === "0") H.LS.del("twr_ffkey");
+              el.value = ""; H.rerender("mug"); return;
+            }
+            if (f === "mine") st.mine = el.value.trim();
+            else { const v = Number(el.value); if (el.value !== "" && isFinite(v) && v >= 0) st[f] = f === "min" ? Math.round(v * 1e6) : Math.max(1, Math.round(v)); }
+            save(); H.rerender("mug");
+          } });
+        H.itemList().then(m => {
+          map = m;
+          if (!st.items) { st.items = DEFAULT_ITEMS.map(x => H.byName(m, x)).filter(Boolean).map(i => i.id); save(); }
+          H.rerender("mug");
+        }).catch(() => {});
+      },
+      status() {
+        try {
+          if (!res) return "Bazaar sellers you can beat, to buy from and then mug";
+          const n = res.rows.filter(can).length, h = Math.round((Date.now() - res.ts) / 36e5);
+          return `${n} seller${n === 1 ? "" : "s"} to hit · searched ${h ? h + "h" : Math.round((Date.now() - res.ts) / 60e3) + "m"} ago`;
+        } catch (e) { return "Bazaar sellers you can beat, to buy from and then mug"; }
+      },
+    };
+  })());
+  // =====================================================================
   // Gear value: on the Item Market, the price per point of every armor or weapon listing (armor; for weapons damage +
   // accuracy, damage or accuracy), tagged under each card on Torn's page, the best one in a banner, and the cheapest
   // listing at each level. Listings from Torn's API (v2 market itemmarket, public). Buys nothing.
@@ -7488,6 +7717,171 @@
       },
     };
   })());
+  // =====================================================================
+  // Stock payouts: what each stock's benefit block pays per $ a year, at today's share prices and market values, and the
+  // next block for stocks you hold (each one costs double). Your blocks, next payouts, and a banner when one is ready
+  // to collect (the next one doesn't start counting until you collect). You buy, sell and collect at the Stock Exchange yourself.
+  // =====================================================================
+  HUB.add((function () {
+    const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks";
+    const st = Object.assign({ alert: true }, H.LS.get("tah_stk", {}));
+    const save = () => H.LS.set("tah_stk", st);
+    let mkt = H.LS.get("tah_stk_mkt", null);   // { ts, s: [{ id, name, acr, price, type, freq, req, desc }] }
+    let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve }
+    let idx = null, pts = H.LS.get("tah_pts", null), err = "", busy = false, openId = null;
+
+    const list = raw => Array.isArray(raw) ? raw : Object.entries(raw || {}).map(([id, v]) => Object.assign({ stock_id: +id }, v));
+    function readMarket(d) {
+      return list(d && d.stocks).map(x => { const b = x.benefit || {};
+        return { id: Number(x.stock_id != null ? x.stock_id : x.id), name: String(x.name || ""), acr: String(x.acronym || ""), price: Number(x.current_price) || 0,
+          type: String(b.type || "").toLowerCase(), freq: Number(b.frequency) || 0, req: Number(b.requirement) || 0, desc: String(b.description || "") };
+      }).filter(x => x.id && x.acr && x.req > 0);
+    }
+    function readMine(d) {
+      const s = {};
+      list(d && d.stocks).forEach(x => { const id = Number(x.stock_id != null ? x.stock_id : x.id); if (!id) return;
+        const dv = x.dividend || x.benefit || null;
+        s[id] = { shares: Number(x.total_shares != null ? x.total_shares : x.shares) || 0, ready: !!(dv && Number(dv.ready)), prog: dv ? Number(dv.progress) || 0 : 0, freq: dv ? Number(dv.frequency) || 0 : 0 }; });
+      return s;
+    }
+    // Blocks held: the first takes the requirement, each next one twice the one before (1, 3, 7 … times it in all).
+    const blocksOf = (shares, req) => req > 0 && shares >= req ? Math.floor(Math.log2(shares / req + 1) + 1e-9) : 0;
+
+    const norm = s => String(s).toLowerCase().replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+    const loose = s => norm(s).split(" ").map(w => w.replace(/s$/, "")).join(" "); // "Lawyer Business Card" = "Lawyer's Business Card"
+    function index(map) {
+      idx = new Map();
+      Object.entries(map || {}).forEach(([id, v]) => { const e = { id: +id, name: v[0], mv: Number(v[2]) || 0 }; [norm(v[0]), "~" + loose(v[0])].forEach(k => { if (!idx.has(k)) idx.set(k, e); }); });
+    }
+    const item = name => idx ? idx.get(norm(name)) || idx.get("~" + loose(name)) || null : null;
+    // One payout in $: cash; an item at its market value; points at the points market; energy, nerve and happy at what
+    // buying them costs (≈): Xanax for energy (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD (2,500 happy).
+    function payout(desc) {
+      const t = String(desc).trim().replace(/\.$/, ""), num = s => Number(String(s).replace(/,/g, "")) || 0; let m;
+      if ((m = t.match(/\$\s*([\d,]+(?:\.\d+)?)\s*(k|m|b|thousand|million|billion)?\b/i))) {
+        const u = (m[2] || "").toLowerCase()[0]; return { v: num(m[1]) * ({ k: 1e3, t: 1e3, m: 1e6, b: 1e9 }[u] || 1), what: "cash" };
+      }
+      if ((m = t.match(/^([\d,]+)\s*(points?|energy|nerve|happy|happiness)\b/i))) {
+        const n = num(m[1]), k = m[2].toLowerCase();
+        if (/^point/.test(k)) return pts && pts.px ? { v: n * pts.px, what: `${H.fmt(n)} points` } : { v: 0, what: `${H.fmt(n)} points`, miss: true };
+        if (k === "energy") { const x = item("Xanax"); return x && x.mv ? { v: n * x.mv / 250, what: `${H.fmt(n)} energy`, est: true } : { v: 0, what: `${H.fmt(n)} energy`, miss: true }; }
+        if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
+        const e = item("Erotic DVD"); return e && e.mv ? { v: n * e.mv / 2500, what: `${H.fmt(n)} happy`, est: true } : { v: 0, what: `${H.fmt(n)} happy`, miss: true };
+      }
+      if ((m = t.match(/^(?:([\d,]+)\s*x\s*|an?\s+)?(.+)$/i))) {
+        const q = m[1] ? num(m[1]) : 1, it = item(m[2]);
+        if (it && it.mv) return { v: q * it.mv, what: `${q > 1 ? q + "× " : ""}${it.name}` };
+      }
+      return { v: 0, what: t, miss: true };
+    }
+    function rowsAll() {
+      const m = (mine && mine.s) || {};
+      return (mkt ? mkt.s : []).map(x => {
+        const h = m[x.id] || null, shares = h ? h.shares : 0, own = blocksOf(shares, x.req), active = x.type === "active";
+        const p = active ? payout(x.desc) : null, capped = x.acr === "MCS" && own >= 10; // MCS pays for 10 blocks at most
+        const cost = x.req * Math.pow(2, own) * x.price, perYear = p && p.v > 0 && x.freq > 0 ? p.v * 365 / x.freq : 0;
+        return { x, h, shares, own, active, p, capped, cost, perYear, roi: !capped && cost > 0 && perYear > 0 ? perYear / cost : 0,
+          more: Math.max(0, x.req * (Math.pow(2, own + 1) - 1) - shares) };
+      });
+    }
+    const pct = r => (r * 100 >= 10 ? Math.round(r * 100) : (r * 100).toFixed(1)) + "%";
+    const days = n => n >= 365 ? `${(n / 365).toFixed(1)} years` : `${Math.round(n)} day${Math.round(n) === 1 ? "" : "s"}`;
+    const readyOnes = () => rowsAll().filter(r => r.h && r.h.ready && r.active && r.own > 0);
+
+    async function loadMarket(force) {
+      if (!force && mkt && Date.now() - mkt.ts < 15 * 60e3) return;
+      let s = [];
+      try { s = readMarket(await H.api("torn/?selections=stocks", "low", "Stocks")); } catch (e) { if (e.code === 2 || e.code === -1) throw e; }
+      if (!s.length) s = readMarket(await H.api("v2/torn/stocks", "low", "Stocks"));
+      if (s.length) { mkt = { ts: Date.now(), s }; H.LS.set("tah_stk_mkt", mkt); }
+    }
+    async function loadMine() {
+      const d = await H.api("user/?selections=stocks,bars", "low", "Stocks");
+      mine = { ts: Date.now(), s: readMine(d), nerve: Number(d.nerve && d.nerve.maximum) || (mine && mine.nerve) || 0 };
+      H.LS.set("tah_stk_mine", mine); notify();
+    }
+    async function load(force) {
+      if (busy) return; busy = true; err = ""; H.rerender("stocks");
+      try {
+        index(await H.itemList(!!force));
+        if (force || !pts || Date.now() - pts.ts > 36e5) try {
+          const d = await H.api("market/?selections=pointsmarket", "low", "Stocks");
+          const c = Object.values(d.pointsmarket || {}).map(x => Number(x.cost) || 0).filter(x => x > 0);
+          if (c.length) { pts = { ts: Date.now(), px: Math.min(...c) }; H.LS.set("tah_pts", pts); }
+        } catch (e) {}
+        await loadMarket(force);
+        try { await loadMine(); } catch (e) { if (!mine) err = "Couldn't read your stocks: " + e.message; }
+        if (!mkt) err = err || "Torn didn't send the stock list.";
+      } catch (e) { err = e.message; }
+      busy = false; H.rerender("stocks");
+    }
+
+    // ---------- Payout ready: one banner per set of payouts; closed = stays closed for that set ----------
+    function notify() {
+      const r = st.alert && mkt ? readyOnes() : [];
+      if (!r.length) return H.banner("stk", null);
+      const sig = r.map(x => x.x.acr).sort().join(",") + "@" + new Date(mine.ts).toISOString().slice(0, 10);
+      if (H.LS.get("tah_stk_bn", "") === sig) return;
+      H.banner("stk", `<span class="t">📈 Stock payout ready: ${H.esc(r.map(x => x.x.acr).join(", "))}<small>Collect it at the <a href="${EX}">Stock Exchange</a>: the next one doesn't start until you do.</small></span>`,
+        { onDismiss: () => H.LS.set("tah_stk_bn", sig) });
+    }
+
+    function detail(r) {
+      const x = r.x, h = r.h;
+      return `<div class="bzl"><p class="msg">${H.esc(x.name)}: <b>${H.esc(x.desc)}</b>${x.freq ? ` every ${days(x.freq)}` : ""}.${r.p && r.p.est ? " Valued at what buying it costs." : ""}${r.p && r.p.miss ? " No market value found for it." : ""}</p>
+        <p class="msg">${r.own ? `You hold ${r.own} block${r.own === 1 ? "" : "s"} (${H.fmt(r.shares)} shares). ` : ""}${r.capped ? "Pays for 10 blocks at most, so no more." : `${r.own ? "Next block" : "One block"}: ${H.fmt(x.req * Math.pow(2, r.own))} shares at ${H.money(x.price)}${r.more && r.own ? ` (${H.fmt(r.more)} more needed)` : ""}. ${r.perYear ? `Pays for itself in ${days(r.cost / (r.perYear / 365))}.` : ""}`}</p>
+        ${h && h.freq && r.own ? `<p class="msg">${h.ready ? `<b>Ready to collect</b> at the <a href="${EX}">Stock Exchange</a>.` : `Next payout in ${days(Math.max(0, h.freq - h.prog))}.`}</p>` : ""}</div>`;
+    }
+    function render() {
+      if (!mkt) return err ? `<p class="msg err">${H.esc(err)}</p>` : `<p class="msg">${busy ? "Loading stocks…" : "Tap Refresh to load Torn's stocks."}</p>`;
+      const R = rowsAll(), act = R.filter(r => r.active).sort((a, b) => b.roi - a.roi || a.cost - b.cost), pas = R.filter(r => !r.active).sort((a, b) => a.cost - b.cost);
+      const best = act.find(r => r.roi > 0), ready = readyOnes(), held = R.filter(r => r.shares > 0).sort((a, b) => b.shares * b.x.price - a.shares * a.x.price);
+      const tr = r => `<tr class="bzr" data-a="row" data-id="${r.x.id}"><td>${openId === r.x.id ? "▾" : "▸"} ${H.esc(r.x.acr)}${r.own ? ` ×${r.own}` : ""}</td>
+        <td>${r.p && !r.p.miss ? `${r.p.est ? "≈" : ""}${H.money(r.p.v)}` : "—"}</td><td>${r.x.freq ? r.x.freq + "d" : "—"}</td><td>${r.capped ? "max" : H.money(r.cost)}</td>
+        <td class="${r.roi > 0 ? "pos" : ""}">${r.roi > 0 ? pct(r.roi) : "—"}</td></tr>` + (openId === r.x.id ? `<tr class="bzx"><td colspan="5">${detail(r)}</td></tr>` : "");
+      const pay = h => !h || !h.freq ? "—" : h.ready ? '<b style="color:var(--ok)">Ready</b>' : `in ${Math.max(0, h.freq - h.prog)}d`;
+      return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
+        ${ready.length ? `<div class="card"><p class="msg"><b style="color:var(--ok)">Payout ready:</b> ${H.esc(ready.map(r => r.x.acr).join(", "))}. <a class="go grn" href="${EX}">Stock Exchange ›</a></p></div>` : ""}
+        <div class="card">${best ? `<p class="msg">Best per $: <b>${H.esc(best.x.acr)}</b> ${pct(best.roi)} a year</p>` : ""}
+          <div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Pays</th><th>Every</th><th>Cost</th><th>A year</th></tr></thead><tbody>${act.map(tr).join("")}</tbody></table></div></div>
+        ${held.length ? `<div class="card"><b>Yours</b><div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Blocks</th><th>Payout</th><th>Worth</th></tr></thead><tbody>
+          ${held.map(r => `<tr><td>${H.esc(r.x.acr)}</td><td>${r.own}</td><td>${r.active ? pay(r.h) : r.own ? (r.h && r.h.ready ? "Perk on" : `Perk in ${Math.max(0, (r.h ? r.h.freq - r.h.prog : 7))}d`) : "—"}</td><td>${H.money(r.shares * r.x.price)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+        <div class="card"><details data-k="stkperks"><summary><b>Perks</b> <span class="msg">no payout</span></summary><div style="overflow-x:auto;margin-top:6px"><table><thead><tr><th>Stock</th><th>Perk</th><th>Cost</th></tr></thead><tbody>
+          ${pas.map(r => `<tr><td>${H.esc(r.x.acr)}${r.own ? " ✓" : ""}</td><td>${H.esc(r.x.desc)}</td><td>${H.money(r.x.req * r.x.price)}</td></tr>`).join("")}</tbody></table></div></details></div>
+        <div class="card"><details data-k="stkset"><summary><b>Settings</b></summary><div class="fg" style="margin-top:8px">
+          <label for="tah-sa">Alert when a payout is ready<span class="h">One banner; closed stays closed</span></label><input id="tah-sa" type="checkbox" data-f="alert"${st.alert ? " checked" : ""}>
+        </div></details></div>`;
+    }
+
+    return {
+      id: "stocks", name: "Stock payouts", icon: "📈", desc: "Which stocks pay the most per $ for their benefit block",
+      init() {
+        // Payouts become ready at Torn's midnight; check your stocks every few hours while Torn is open (1 call).
+        const tick = async () => {
+          if (!st.alert || document.hidden) return;
+          const held = mine && Object.values(mine.s || {}).some(h => h.shares > 0), every = (held || !mine ? 3 : 24) * 36e5;
+          if (!mine || Date.now() - mine.ts > every) { try { await loadMarket(false); await loadMine(); } catch (e) {} }
+          else notify();
+        };
+        setTimeout(tick, 9000); setInterval(tick, 10 * 60e3);
+      },
+      open() {
+        H.panel({ id: "stocks", title: "Stock <b>Payouts</b>", render, refresh: () => load(true), guide: "stocks",
+          onAction(act, el) { if (act === "row") { const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("stocks"); } },
+          onChange(f, el) { if (f === "alert") { st.alert = el.checked; save(); notify(); } } });
+        load(false);
+      },
+      status() {
+        try {
+          if (!mkt) return "Which stocks pay the most per $ for their benefit block";
+          if (!idx) { const a = H.LS.get("tah_items", null), b = H.LS.get("ttp_items", null), m = [a, b].filter(x => x && x.map).sort((x, y) => y.ts - x.ts)[0]; if (m) index(m.map); }
+          const r = readyOnes(); if (r.length) return `Payout ready: ${r.map(x => x.x.acr).join(", ")}`;
+          const best = rowsAll().filter(x => x.active && x.roi > 0).sort((a, b) => b.roi - a.roi)[0];
+          return best ? `Best per $: ${best.x.acr} ${pct(best.roi)} a year` : "Which stocks pay the most per $ for their benefit block";
+        } catch (e) { return "Which stocks pay the most per $ for their benefit block"; }
+      },
+    };
+  })());
   // ---------- Menu ----------
   const css = `
   #tah-btn{position:fixed;right:calc(12px + env(safe-area-inset-right,0px));bottom:calc(112px + env(safe-area-inset-bottom,0px));z-index:999990;
@@ -7655,7 +8049,7 @@
       intro: "Tap the round button on the right edge of any Torn page to open this menu. Each row is a tool: the grey line under its name is its live status, and a red number means something needs you.",
       s: [
         ["Your API key", gP("Torn PDA hands the tools its own key. In a browser, paste a 16-character key from Torn → Settings → API Keys. A <b>Limited</b> key unlocks every tool; <b>Public</b> works for some parts.")
-          + gP("The key is kept only in this browser and only sent to api.torn.com. YATA, Prombot, weav3r.dev and GitHub never see it.")],
+          + gP("The key is kept only in this browser and only sent to api.torn.com. YATA, Prombot, weav3r.dev, FF Scouter and GitHub never see it.")],
         ["What the tools never do", gP("No tool clicks, buys, attacks, travels, leases or lists anything for you. The shop and bazaar helpers only type a number into Torn's box; you press Torn's button.")],
         ["Reading the numbers", gT([["$900k", "$900,000. Money is rounded to keep it short; amounts under $10k are exact"], ["$1.1m", "$1,100,000"], ["Times", "Your phone's time, unless a tool says TCT (Torn time)"], ["—", "Not known, or doesn't apply"]])],
         ["API calls", gP("All tools share one queue and stay under 75 calls a minute. Torn allows 100 a minute per player, shared with Torn PDA. Settings → API use shows the last minute.")],
@@ -7838,6 +8232,22 @@
         ["Settings and key", gT([["Set price to", "Lowest − your undercut, or market value"], ["Undercut by", "Dollars under a listing for Set, Fill and the 5 lowest buttons. Default $1"], ["Warn under", "% of market value for the red box and banner"], ["Other bazaars", "weav3r.dev; sends item IDs only, never your key"], ["Check every 10 minutes", "Warns on any page if something is underpriced and keeps sales current"]])
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
+    { id: "mug", icon: "💰", name: "Mug finder",
+      intro: "Finds players selling the items you pick in their bazaars whose stats look like yours or less and who can be attacked now. What you pay lands on their hand, so after buying you can attack and mug some of it back. You buy and attack on Torn yourself.",
+      s: [
+        ["The table", gT([
+          ["Seller", "Tap for their listings, the mug estimate, stats, faction and profile. 👕 = works at a clothing store (at 7★ its staff keep 75% of a mug)"],
+          ["Selling", "What their listings of your items are worth at or under your price limit (Price up to, % of market value). Only sellers with at least Min spend show"],
+          ["Stats", "FF Scouter's estimate of their total battle stats, as a % of yours. ? = no estimate"],
+          ["Seen", "now = online, idle, or how long since their last action. Offline sellers can't bank what you pay before you hit"],
+          ["Buy · Hit", "Buy opens their bazaar in a new tab, Hit the attack page. You press Torn's buttons"],
+        ])],
+        ["The mug", gP("A mug takes 5–10% of their cash on hand (the higher end is rarer), plus 5% of that per Masterful Looting merit level (7.5–15% at 10). You have to win and choose Mug at the end, and an attack costs 25 energy.")
+          + gP("Less comes back if they were mugged recently (what they held then stays protected for a while; new money isn't), work at a 7★ clothing store (75% less), or bank it or go to hospital before you hit. Their faction may hit back.")],
+        ["Who shows", gP("Searched when you tap Refresh: weav3r.dev's listings for each item (seen in the last hour; asked with the item ID only, one at a time), FF Scouter's estimates, then the profiles of the 40 biggest sellers within your stats limit. Only players who are Okay (not in hospital, jail, flying or abroad) are listed; the rest are counted under Not shown. Statuses change fast: Refresh just before you buy.")],
+        ["Stats", gP("From FF Scouter: its cache on this phone if its script is installed, War Radar's saved estimates, or your FF Scouter key (shared with War Radar; only sent to ffscouter.com, along with the sellers' IDs). Your own total comes from Torn, or from Settings if you type one.")],
+        ["API use", gP("Per search: 1 call for you, 1 per seller checked (up to 40), and Torn's company list once a week.")],
+      ] },
     { id: "armv", icon: "🛡️", name: "Gear value",
       intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, and the best of the cards shown (after Torn's armor, price or other filters) is outlined and named in a banner. The panel covers all listings. You buy on Torn yourself.",
       s: [
@@ -7877,6 +8287,21 @@
         ["Not comparable", gP("Donator Pack, Lottery Voucher, Casino Pass, Resupply Box and the Arca Fortunae give things that can't be sold (donator days, lotto tickets, casino tokens, ammo, Halloween treats), so they're listed with what opening gives instead of a gain.")],
         ["Rewards", gP("What a referral reward (each time a player you referred reaches level 10, 20 … 100) and the monthly subscriber items are worth on average at today's prices. Packs among them count opened when that's worth more.")],
         ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Check live prices is 1 call per item.")],
+      ] },
+    { id: "stocks", icon: "📈", name: "Stock payouts",
+      intro: "Which stocks pay the most per $ for their benefit block, at today's share prices and market values, and when your payouts are ready. You buy, sell and collect at the Stock Exchange yourself.",
+      s: [
+        ["The table", gT([
+          ["Stock", "×N = benefit blocks you hold. Tap for what it pays, the shares needed and how long until it pays for itself"],
+          ["Pays", "One payout in $: cash, an item at its market value, or points at the points market. ≈ = energy, nerve or happy, valued at what buying them costs: Xanax for energy (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD for happy (2,500)"],
+          ["Every", "Days between payouts"],
+          ["Cost", "The next block: its shares × today's price. The first block costs the requirement; each one after costs double the one before, so its % halves"],
+          ["A year", "A year of payouts ÷ Cost, best first. Share prices move, and selling shares costs 0.1%"],
+        ])],
+        ["Yours", gP("Your blocks, when the next payout is due and what your shares are worth now. Ready = collect it at the Stock Exchange: payouts wait for you, and the next one doesn't start counting until you collect. A perk starts after you've held its shares for 7 days.")],
+        ["Perks", gP("Stocks whose block gives a lasting perk (a discount, bank interest, free courses …) instead of payouts, with what one block costs. ✓ = yours.")],
+        ["Alert", gP("Checks your stocks every 3 hours while Torn is open (1 call; once a day if you hold none) and shows one banner when a payout is ready. Closing it keeps it closed for those payouts.")],
+        ["API use", gP("Opening: Torn's stock list (kept 15 minutes), your stocks, the points market (hourly) and Torn's item list (shared, every 6 hours).")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
@@ -7985,7 +8410,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.89.1";
+  const GM_VERSION = "1.90.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
