@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.92.0
+// @version      1.93.0
 // @description  Torn tools in one: merit tracker, travel planner, gym coach, island leases, bazaar helper, mug finder, gear value, open or sell and stock payouts. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -7802,17 +7802,21 @@
     };
   })());
   // =====================================================================
-  // Stock payouts: what each stock's benefit block pays per $ a year, at today's share prices and market values, and the
-  // next block for stocks you hold (each one costs double). Your blocks, next payouts, and a banner when one is ready
-  // to collect (the next one doesn't start counting until you collect). You buy, sell and collect at the Stock Exchange yourself.
+  // Stock payouts: every benefit block you could buy, ranked by what it pays a year per $ (like the community "Stocks 3.0"
+  // sheet). Each next block of a stock takes twice the shares of the one before and pays the same, so it pays half as much
+  // per $. Running totals show what buying down the list costs and pays; Torn's bank at your merits is a row too. Your
+  // blocks, next payouts, and a banner when one is ready to collect (the next one doesn't start counting until you collect).
+  // You buy, sell and collect at the Stock Exchange yourself.
   // =====================================================================
   HUB.add((function () {
-    const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks";
-    const st = Object.assign({ alert: true }, H.LS.get("tah_stk", {}));
+    const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks", BANKURL = "https://www.torn.com/bank.php", CAP = 2e9, SHOW = 30;
+    const DESC = "Which stock blocks pay the most per $, next to the bank";
+    const st = Object.assign({ alert: true, nrg: "fhc", bm: "" }, H.LS.get("tah_stk", {}));
     const save = () => H.LS.set("tah_stk", st);
     let mkt = H.LS.get("tah_stk_mkt", null);   // { ts, s: [{ id, name, acr, price, type, freq, req, desc }] }
-    let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve }
-    let idx = null, pts = H.LS.get("tah_pts", null), err = "", busy = false, openId = null;
+    let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve, emax, bm }
+    let bank = H.LS.get("tah_stk_bank", null); // { ts, r: { "1w": APR %, … "3m": … } }, Torn's own rates
+    let idx = null, pts = H.LS.get("tah_pts", null), err = "", bankErr = false, busy = false, openId = null;
 
     const list = raw => Array.isArray(raw) ? raw : Object.entries(raw || {}).map(([id, v]) => Object.assign({ stock_id: +id }, v));
     function readMarket(d) {
@@ -7839,7 +7843,8 @@
     }
     const item = name => idx ? idx.get(norm(name)) || idx.get("~" + loose(name)) || null : null;
     // One payout in $: cash; an item at its market value; points at the points market; energy, nerve and happy at what
-    // buying them costs (≈): Xanax for energy (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD (2,500 happy).
+    // buying them costs (≈): energy like a Feathery Hotel Coupon (it refills your energy bar; the Stocks 3.0 sheet's way) or
+    // like Xanax (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD (2,500 happy).
     function payout(desc) {
       const t = String(desc).trim().replace(/\.$/, ""), num = s => Number(String(s).replace(/,/g, "")) || 0; let m;
       if ((m = t.match(/\$\s*([\d,]+(?:\.\d+)?)\s*(k|m|b|thousand|million|billion)?\b/i))) {
@@ -7848,7 +7853,11 @@
       if ((m = t.match(/^([\d,]+)\s*(points?|energy|nerve|happy|happiness)\b/i))) {
         const n = num(m[1]), k = m[2].toLowerCase();
         if (/^point/.test(k)) return pts && pts.px ? { v: n * pts.px, what: `${H.fmt(n)} points` } : { v: 0, what: `${H.fmt(n)} points`, miss: true };
-        if (k === "energy") { const x = item("Xanax"); return x && x.mv ? { v: n * x.mv / 250, what: `${H.fmt(n)} energy`, est: true } : { v: 0, what: `${H.fmt(n)} energy`, miss: true }; }
+        if (k === "energy") {
+          const f = item("Feathery Hotel Coupon"), x = item("Xanax"), bar = (mine && mine.emax) || 150;
+          const fhc = f && f.mv ? n * f.mv / bar : 0, xan = x && x.mv ? n * x.mv / 250 : 0, by = st.nrg === "xanax" ? (xan ? "xan" : "fhc") : (fhc ? "fhc" : "xan"), v = by === "fhc" ? fhc : xan;
+          return v ? { v, what: `${H.fmt(n)} energy`, est: true, nrg: { by, fhc, xan, bar } } : { v: 0, what: `${H.fmt(n)} energy`, miss: true };
+        }
         if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
         const e = item("Erotic DVD"); return e && e.mv ? { v: n * e.mv / 2500, what: `${H.fmt(n)} happy`, est: true } : { v: 0, what: `${H.fmt(n)} happy`, miss: true };
       }
@@ -7864,13 +7873,50 @@
         const h = m[x.id] || null, shares = h ? h.shares : 0, own = blocksOf(shares, x.req), active = x.type === "active";
         const p = active ? payout(x.desc) : null, capped = x.acr === "MCS" && own >= 10; // MCS pays for 10 blocks at most
         const cost = x.req * Math.pow(2, own) * x.price, perYear = p && p.v > 0 && x.freq > 0 ? p.v * 365 / x.freq : 0;
-        return { x, h, shares, own, active, p, capped, cost, perYear, roi: !capped && cost > 0 && perYear > 0 ? perYear / cost : 0,
-          more: Math.max(0, x.req * (Math.pow(2, own + 1) - 1) - shares) };
+        return { x, h, shares, own, active, p, capped, cost, perYear, roi: !capped && cost > 0 && perYear > 0 ? perYear / cost : 0 };
       });
     }
     const pct = r => (r * 100 >= 10 ? Math.round(r * 100) : (r * 100).toFixed(1)) + "%";
     const days = n => n >= 365 ? `${(n / 365).toFixed(1)} years` : `${Math.round(n)} day${Math.round(n) === 1 ? "" : "s"}`;
+    const ord = k => k + (k % 100 >= 11 && k % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][k % 10] || "th");
     const readyOnes = () => rowsAll().filter(r => r.h && r.h.ready && r.active && r.own > 0);
+
+    // Torn's bank: the best term's APR now (Torn's figure), +5% of it per Bank Interest merit, and the bank stock's perk
+    // (+10%, read from its text) on top if you hold that stock. Up to $2b in it ($3b with a 10★ Oil Rig job).
+    const TERM = { "1w": "1 week", "2w": "2 weeks", "1m": "1 month", "2m": "2 months", "3m": "3 months" };
+    const merits = () => mine && mine.bm != null ? mine.bm : Math.min(10, Math.max(0, Math.round(Number(st.bm) || 0)));
+    function bankInfo(R) {
+      const best = bank && bank.r ? Object.entries(bank.r).sort((a, b) => b[1] - a[1])[0] : null;
+      if (!best) return null;
+      const p = R.find(r => !r.active && /bank\s*interest/i.test(r.x.desc)) || null, m = merits();
+      const pp = p ? Number((p.x.desc.match(/(\d+(?:\.\d+)?)\s*%/) || [])[1]) || 10 : 0, own = !!(p && p.own > 0), base = best[1] / 100 * (1 + 0.05 * m);
+      return { term: best[0], apr: best[1], m, known: !!(mine && mine.bm != null), perk: p, pp, own, base, eff: base * (own ? 1 + pp / 100 : 1) };
+    }
+    // Every block you could buy next, best % first. Block k of a stock takes req × 2^(k−1) shares and pays the same as the
+    // first, so it pays half as much per $ as the block before. Blocks you hold are left out. The bank stock's perk counts as
+    // the extra interest on a full bank. Total and Overall: buying every block down to that row (the bank row not counted).
+    function ladder() {
+      const R = rowsAll(), b = bankInfo(R), out = [], miss = [];
+      R.forEach(r => {
+        const x = r.x;
+        if (r.active) {
+          if (!(r.perYear > 0)) { if (r.p && r.p.miss) miss.push(x.acr); return; }
+          for (let k = r.own + 1; k <= (x.acr === "MCS" ? 10 : 40); k++) {
+            const cost = x.req * Math.pow(2, k - 1) * x.price; if (!(cost > 0)) break;
+            out.push({ r, k, cost, perYear: r.perYear, roi: r.perYear / cost });
+            if (r.perYear / cost < 0.001) break;
+          }
+        } else if (b && r === b.perk && !b.own) {
+          const cost = x.req * x.price, perYear = CAP * b.base * b.pp / 100;
+          if (cost > 0 && perYear > 0) out.push({ r, k: 1, cost, perYear, roi: perYear / cost, perk: true });
+        }
+      });
+      if (b) out.push({ bank: b, cost: 0, roi: b.eff });
+      out.sort((a, z) => z.roi - a.roi || a.cost - z.cost);
+      let c = 0, y = 0;
+      out.forEach(o => { if (o.bank) return; c += o.cost; y += o.perYear; o.cum = c; o.cumRoi = y / c; });
+      return { out, miss, b };
+    }
 
     async function loadMarket(force) {
       if (!force && mkt && Date.now() - mkt.ts < 15 * 60e3) return;
@@ -7880,9 +7926,21 @@
       if (s.length) { mkt = { ts: Date.now(), s }; H.LS.set("tah_stk_mkt", mkt); }
     }
     async function loadMine() {
-      const d = await H.api("user/?selections=stocks,bars", "low", "Stocks");
-      mine = { ts: Date.now(), s: readMine(d), nerve: Number(d.nerve && d.nerve.maximum) || (mine && mine.nerve) || 0 };
+      let d; // merits for the bank row; a key that can't read them still gets your stocks
+      try { d = await H.api("user/?selections=stocks,bars,merits", "low", "Stocks"); }
+      catch (e) { if (e.code !== 16) throw e; d = await H.api("user/?selections=stocks,bars", "low", "Stocks"); }
+      const bi = d.merits ? Object.entries(d.merits).find(([k]) => /bank\s*interest/i.test(k)) : null;
+      mine = { ts: Date.now(), s: readMine(d), nerve: Number(d.nerve && d.nerve.maximum) || (mine && mine.nerve) || 0, emax: Number(d.energy && d.energy.maximum) || (mine && mine.emax) || 0,
+        bm: d.merits ? (bi ? Math.min(10, Number(bi[1]) || 0) : 0) : mine && mine.bm != null ? mine.bm : null };
       H.LS.set("tah_stk_mine", mine); notify();
+    }
+    async function loadBank(force) {
+      if (!force && bank && Date.now() - bank.ts < 6 * 36e5) return;
+      try {
+        const d = await H.api("torn/?selections=bank", "low", "Stocks"), r = {};
+        Object.entries((d && d.bank) || {}).forEach(([k, v]) => { const n = Number(v); if (/^\d+[wm]$/.test(k) && n > 0) r[k] = n; });
+        if (Object.keys(r).length) { bank = { ts: Date.now(), r }; H.LS.set("tah_stk_bank", bank); bankErr = false; } else bankErr = !bank;
+      } catch (e) { bankErr = !bank; }
     }
     async function load(force) {
       if (busy) return; busy = true; err = ""; H.rerender("stocks");
@@ -7894,6 +7952,7 @@
           if (c.length) { pts = { ts: Date.now(), px: Math.min(...c) }; H.LS.set("tah_pts", pts); }
         } catch (e) {}
         await loadMarket(force);
+        await loadBank(force);
         try { await loadMine(); } catch (e) { if (!mine) err = "Couldn't read your stocks: " + e.message; }
         if (!mkt) err = err || "Torn didn't send the stock list.";
       } catch (e) { err = e.message; }
@@ -7910,35 +7969,48 @@
         { onDismiss: () => H.LS.set("tah_stk_bn", sig) });
     }
 
-    function detail(r) {
-      const x = r.x, h = r.h;
-      return `<div class="bzl"><p class="msg">${H.esc(x.name)}: <b>${H.esc(x.desc)}</b>${x.freq ? ` every ${days(x.freq)}` : ""}.${r.p && r.p.est ? " Valued at what buying it costs." : ""}${r.p && r.p.miss ? " No market value found for it." : ""}</p>
-        <p class="msg">${r.own ? `You hold ${r.own} block${r.own === 1 ? "" : "s"} (${H.fmt(r.shares)} shares). ` : ""}${r.capped ? "Pays for 10 blocks at most, so no more." : `${r.own ? "Next block" : "One block"}: ${H.fmt(x.req * Math.pow(2, r.own))} shares at ${H.money(x.price)}${r.more && r.own ? ` (${H.fmt(r.more)} more needed)` : ""}. ${r.perYear ? `Pays for itself in ${days(r.cost / (r.perYear / 365))}.` : ""}`}</p>
-        ${h && h.freq && r.own ? `<p class="msg">${h.ready ? `<b>Ready to collect</b> at the <a href="${EX}">Stock Exchange</a>.` : `Next payout in ${days(Math.max(0, h.freq - h.prog))}.`}</p>` : ""}</div>`;
+    function worth(p) {
+      if (!p || p.miss) return " No market value found for it.";
+      if (p.nrg) { const e = p.nrg, f = `a Feathery Hotel Coupon's price (it refills your ${e.bar} energy)`, x = "Xanax's price (250 energy)";
+        return ` ≈ ${H.money(p.v)} at ${e.by === "fhc" ? f : x}${(e.by === "fhc" ? e.xan : e.fhc) ? `; at ${e.by === "fhc" ? "Xanax's" : "a Feathery Hotel Coupon's"}, ${H.money(e.by === "fhc" ? e.xan : e.fhc)}` : ""}.`; }
+      return p.what === "cash" ? "" : ` ${p.est ? "≈" : "="} ${H.money(p.v)}${p.est ? ", at what buying it costs" : ""}.`;
+    }
+    function detail(o) {
+      if (o.bank) { const b = o.bank;
+        return `<div class="bzl"><p class="msg">Torn's best term now: <b>${TERM[b.term] || H.esc(b.term)}</b> at ${b.apr}% a year${b.m ? `, +${b.m * 5}% of that from ${b.known ? "your" : ""} ${b.m} Bank Interest merit${b.m === 1 ? "" : "s"}` : ""}${b.own ? `, +${b.pp}% more from your ${H.esc(b.perk.x.acr)}` : ""}.
+          Up to $2b ($3b with a 10★ Oil Rig job). Blocks below it pay less than the bank while it has room. <a href="${BANKURL}">Bank ›</a></p></div>`; }
+      const r = o.r, x = r.x, day = o.perYear / 365, sh = x.req * Math.pow(2, o.k - 1), need = x.req * (Math.pow(2, o.k) - 1) - r.shares;
+      return `<div class="bzl"><p class="msg">${H.esc(x.name)}: <b>${H.esc(x.desc)}</b>${o.perk ? `. On a full $2b bank at your rate that's ${H.money(o.perYear)} more a year.` : ` every ${days(x.freq)}.${worth(r.p)}`}</p>
+        <p class="msg">${ord(o.k)} block: ${H.fmt(sh)} shares at ${H.money(x.price)}${o.k === r.own + 1 && need < sh ? ` (${H.fmt(need)} more than you hold)` : ""}. ${H.money(day)} a day; pays for itself in ${days(o.cost / day)}.</p></div>`;
     }
     function render() {
       if (!mkt) return err ? `<p class="msg err">${H.esc(err)}</p>` : `<p class="msg">${busy ? "Loading stocks…" : "Tap Refresh to load Torn's stocks."}</p>`;
-      const R = rowsAll(), act = R.filter(r => r.active).sort((a, b) => b.roi - a.roi || a.cost - b.cost), pas = R.filter(r => !r.active).sort((a, b) => a.cost - b.cost);
-      const best = act.find(r => r.roi > 0), ready = readyOnes(), held = R.filter(r => r.shares > 0).sort((a, b) => b.shares * b.x.price - a.shares * a.x.price);
-      const tr = r => `<tr class="bzr" data-a="row" data-id="${r.x.id}"><td>${openId === r.x.id ? "▾" : "▸"} ${H.esc(r.x.acr)}${r.own ? ` ×${r.own}` : ""}</td>
-        <td>${r.p && !r.p.miss ? `${r.p.est ? "≈" : ""}${H.money(r.p.v)}` : "—"}</td><td>${r.x.freq ? r.x.freq + "d" : "—"}</td><td>${r.capped ? "max" : H.money(r.cost)}</td>
-        <td class="${r.roi > 0 ? "pos" : ""}">${r.roi > 0 ? pct(r.roi) : "—"}</td></tr>` + (openId === r.x.id ? `<tr class="bzx"><td colspan="5">${detail(r)}</td></tr>` : "");
+      const R = rowsAll(), L = ladder(), top = L.out.slice(0, SHOW), rest = L.out.length - top.length, first = L.out.find(o => !o.bank);
+      const pas = R.filter(r => !r.active).sort((a, b) => a.cost - b.cost), ready = readyOnes(), held = R.filter(r => r.shares > 0).sort((a, b) => b.shares * b.x.price - a.shares * a.x.price);
+      const tr = o => { const k = o.bank ? "bank" : o.r.x.id + "-" + o.k, on = openId === k, est = o.perk || (o.r && o.r.p && o.r.p.est);
+        return (o.bank ? `<tr class="bzr" data-a="row" data-id="bank"><td>${on ? "▾" : "▸"} <b>🏦 Bank</b></td><td>≤ ${H.money(CAP)}</td><td class="pos">${pct(o.roi)}</td><td colspan="2">${TERM[o.bank.term] || ""}</td></tr>`
+          : `<tr class="bzr" data-a="row" data-id="${k}"><td>${on ? "▾" : "▸"} ${H.esc(o.r.x.acr)} ${ord(o.k)}</td><td>${H.money(o.cost)}</td><td class="pos">${est ? "≈" : ""}${pct(o.roi)}</td><td>${H.money(o.cum)}</td><td>${pct(o.cumRoi)}</td></tr>`)
+          + (on ? `<tr class="bzx"><td colspan="5">${detail(o)}</td></tr>` : ""); };
       const pay = h => !h || !h.freq ? "—" : h.ready ? '<b style="color:var(--ok)">Ready</b>' : `in ${Math.max(0, h.freq - h.prog)}d`;
       return `${err ? `<p class="msg err">${H.esc(err)}</p>` : ""}
         ${ready.length ? `<div class="card"><p class="msg"><b style="color:var(--ok)">Payout ready:</b> ${H.esc(ready.map(r => r.x.acr).join(", "))}. <a class="go grn" href="${EX}">Stock Exchange ›</a></p></div>` : ""}
-        <div class="card">${best ? `<p class="msg">Best per $: <b>${H.esc(best.x.acr)}</b> ${pct(best.roi)} a year</p>` : ""}
-          <div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Pays</th><th>Every</th><th>Cost</th><th>A year</th></tr></thead><tbody>${act.map(tr).join("")}</tbody></table></div></div>
+        <div class="card"><p class="msg">${first ? `Best buy: <b>${H.esc(first.r.x.acr)} ${ord(first.k)} block</b>, ${pct(first.roi)} a year` : "No stock with a known payout"}${L.b ? ` · bank ${pct(L.b.eff)}` : ""}</p>
+          <div style="overflow-x:auto"><table><thead><tr><th>Block</th><th>Cost</th><th>A year</th><th>Total</th><th>Overall</th></tr></thead><tbody>${top.map(tr).join("")}</tbody></table></div>
+          ${rest > 0 || L.miss.length || bankErr ? `<p class="msg">${rest > 0 ? `${rest} more, each under ${pct(top[top.length - 1].roi)}. ` : ""}${L.miss.length ? `No value found for ${H.esc(L.miss.join(", "))}. ` : ""}${bankErr ? "Torn didn't send its bank rates." : ""}</p>` : ""}</div>
         ${held.length ? `<div class="card"><b>Yours</b><div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Blocks</th><th>Payout</th><th>Worth</th></tr></thead><tbody>
           ${held.map(r => `<tr><td>${H.esc(r.x.acr)}</td><td>${r.own}</td><td>${r.active ? pay(r.h) : r.own ? (r.h && r.h.ready ? "Perk on" : `Perk in ${Math.max(0, (r.h ? r.h.freq - r.h.prog : 7))}d`) : "—"}</td><td>${H.money(r.shares * r.x.price)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
         <div class="card"><details data-k="stkperks"><summary><b>Perks</b> <span class="msg">no payout</span></summary><div style="overflow-x:auto;margin-top:6px"><table><thead><tr><th>Stock</th><th>Perk</th><th>Cost</th></tr></thead><tbody>
           ${pas.map(r => `<tr><td>${H.esc(r.x.acr)}${r.own ? " ✓" : ""}</td><td>${H.esc(r.x.desc)}</td><td>${H.money(r.x.req * r.x.price)}</td></tr>`).join("")}</tbody></table></div></details></div>
-        <div class="card"><details data-k="stkset"><summary><b>Settings</b></summary><div class="fg" style="margin-top:8px">
+        <div class="card"><details data-k="stkset"><summary><b>Settings</b></summary>
+          <p class="msg" style="margin:8px 0 4px">Value energy (MCS) like</p>${H.seg("nrg", st.nrg === "xanax" ? "xanax" : "fhc", [["fhc", "Feathery Hotel Coupon"], ["xanax", "Xanax"]])}
+          <div class="fg" style="margin-top:8px">
+          ${mine && mine.bm != null ? "" : `<label for="tah-sb">Bank Interest merits<span class="h">Torn didn't send yours</span></label><input id="tah-sb" class="n" type="number" min="0" max="10" inputmode="numeric" data-f="bm" value="${H.esc(st.bm)}">`}
           <label for="tah-sa">Alert when a payout is ready<span class="h">One banner; closed stays closed</span></label><input id="tah-sa" type="checkbox" data-f="alert"${st.alert ? " checked" : ""}>
         </div></details></div>`;
     }
 
     return {
-      id: "stocks", name: "Stock payouts", icon: "📈", desc: "Which stocks pay the most per $ for their benefit block",
+      id: "stocks", name: "Stock payouts", icon: "📈", desc: "Which stock blocks pay the most per $, next to the bank",
       init() {
         // Payouts become ready at Torn's midnight; check your stocks every few hours while Torn is open (1 call).
         const tick = async () => {
@@ -7951,18 +8023,24 @@
       },
       open() {
         H.panel({ id: "stocks", title: "Stock <b>Payouts</b>", render, refresh: () => load(true), guide: "stocks",
-          onAction(act, el) { if (act === "row") { const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("stocks"); } },
-          onChange(f, el) { if (f === "alert") { st.alert = el.checked; save(); notify(); } } });
+          onAction(act, el) {
+            if (act === "row") { const id = String(el.dataset.id); openId = openId === id ? null : id; H.rerender("stocks"); }
+            if (act === "seg" && el.dataset.f === "nrg") { st.nrg = el.dataset.v; save(); H.rerender("stocks"); }
+          },
+          onChange(f, el) {
+            if (f === "alert") { st.alert = el.checked; save(); notify(); }
+            if (f === "bm") { st.bm = el.value === "" ? "" : String(Math.min(10, Math.max(0, Math.round(Number(el.value) || 0)))); save(); H.rerender("stocks"); }
+          } });
         load(false);
       },
       status() {
         try {
-          if (!mkt) return "Which stocks pay the most per $ for their benefit block";
+          if (!mkt) return DESC;
           if (!idx) { const a = H.LS.get("tah_items", null), b = H.LS.get("ttp_items", null), m = [a, b].filter(x => x && x.map).sort((x, y) => y.ts - x.ts)[0]; if (m) index(m.map); }
           const r = readyOnes(); if (r.length) return `Payout ready: ${r.map(x => x.x.acr).join(", ")}`;
-          const best = rowsAll().filter(x => x.active && x.roi > 0).sort((a, b) => b.roi - a.roi)[0];
-          return best ? `Best per $: ${best.x.acr} ${pct(best.roi)} a year` : "Which stocks pay the most per $ for their benefit block";
-        } catch (e) { return "Which stocks pay the most per $ for their benefit block"; }
+          const f = ladder().out.find(o => !o.bank);
+          return f ? `Best buy: ${f.r.x.acr} ${ord(f.k)} block, ${pct(f.roi)} a year` : DESC;
+        } catch (e) { return DESC; }
       },
     };
   })());
@@ -8375,19 +8453,21 @@
         ["API use", gP("Torn's item list (shared with the other tools, every 6 hours), the points market every hour and collectible circulation once a day (3 calls). Check live prices is 1 call per item.")],
       ] },
     { id: "stocks", icon: "📈", name: "Stock payouts",
-      intro: "Which stocks pay the most per $ for their benefit block, at today's share prices and market values, and when your payouts are ready. You buy, sell and collect at the Stock Exchange yourself.",
+      intro: "Every stock block you could buy, ranked by what it pays a year per $ at today's share prices and market values (like the community Stocks 3.0 sheet), with Torn's bank as a yardstick, and when your payouts are ready. You buy, sell and collect at the Stock Exchange yourself.",
       s: [
-        ["The table", gT([
-          ["Stock", "×N = benefit blocks you hold. Tap for what it pays, the shares needed and how long until it pays for itself"],
-          ["Pays", "One payout in $: cash, an item at its market value, or points at the points market. ≈ = energy, nerve or happy, valued at what buying them costs: Xanax for energy (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD for happy (2,500)"],
-          ["Every", "Days between payouts"],
-          ["Cost", "The next block: its shares × today's price. The first block costs the requirement; each one after costs double the one before, so its % halves"],
-          ["A year", "A year of payouts ÷ Cost, best first. Share prices move, and selling shares costs 0.1%"],
+        ["The list", gT([
+          ["Block", "MCS 2nd = MCS's second benefit block. Each next block takes twice the shares of the one before and pays the same, so it pays half as much per $. Blocks you hold are left out. Tap a row for what it pays, the shares, $ a day and how long it takes to pay for itself"],
+          ["Cost", "That block's shares × today's price"],
+          ["A year", "A year of its payouts ÷ Cost, best first. ≈ = valued at what buying it costs: energy like a Feathery Hotel Coupon (it refills your energy bar) or like Xanax (250 each; see Settings), nerve at a refill (30 points fills your nerve bar), happy at an Erotic DVD (2,500). Items count at their market value, points at the points market"],
+          ["Total, Overall", "Buying every block from the top down to that row costs Total and pays Overall a year on it (the bank row not counted)"],
+          ["🏦 Bank", "Torn's best bank term now, +5% of its rate per Bank Interest merit, and +10% more if you hold the bank stock. Blocks below it pay less than the bank while it has room: up to $2b ($3b with a 10★ Oil Rig job), locked in for the term. The bank stock's own row is the extra interest it adds on a full $2b"],
         ])],
+        ["Energy", gP("MCS pays 100 energy a week. Valued like a Feathery Hotel Coupon (the Stocks 3.0 sheet's way, and about what energy drinks cost per energy) it tops the list; valued like Xanax it's worth about 25 times less. Xanax is cheaper energy, but the drug cooldown limits it, so pick what you'd really buy for more energy.")],
+        ["Good to know", gP("Payouts count as collected on time: they wait for you, and the next one doesn't start counting until you collect. Share prices move, and selling shares costs 0.1%. MCS pays for 10 blocks at most. Payouts with no market value yet (a random property, an ammo pack …) are named under the list.")],
         ["Yours", gP("Your blocks, when the next payout is due and what your shares are worth now. Ready = collect it at the Stock Exchange: payouts wait for you, and the next one doesn't start counting until you collect. A perk starts after you've held its shares for 7 days.")],
         ["Perks", gP("Stocks whose block gives a lasting perk (a discount, bank interest, free courses …) instead of payouts, with what one block costs. ✓ = yours.")],
         ["Alert", gP("Checks your stocks every 3 hours while Torn is open (1 call; once a day if you hold none) and shows one banner when a payout is ready. Closing it keeps it closed for those payouts.")],
-        ["API use", gP("Opening: Torn's stock list (kept 15 minutes), your stocks, the points market (hourly) and Torn's item list (shared, every 6 hours).")],
+        ["API use", gP("Opening: Torn's stock list (kept 15 minutes), your stocks and merits, Torn's bank rates (every 6 hours), the points market (hourly) and Torn's item list (shared, every 6 hours).")],
       ] },
     { id: "radar", icon: "🎯", name: "War Radar",
       intro: "A separate script for wars. On the war page, faction pages and enemy profiles it covers Torn's Status column with live timers, and adds alerts. It never attacks for you.",
@@ -8496,7 +8576,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.92.0";
+  const GM_VERSION = "1.93.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
