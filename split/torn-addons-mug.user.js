@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Mug finder
 // @namespace    torn-addons-alan
-// @version      1.90.0
+// @version      1.91.0
 // @description  Bazaar sellers you can beat, to buy from and then mug. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-mug.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-mug.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.90.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.91.0";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -26,14 +26,17 @@
     if (core.version && newer(TOOL_VERSION, core.version) && core.LS.get("tah_coreup", "") !== TOOL_VERSION)
       core.banner("coreup", `<span class="t">Torn Addons Core ${core.version} is older than Mug finder ${TOOL_VERSION}.<small>Update Torn Addons Core in your userscripts.</small></span>`, { onDismiss: () => core.LS.set("tah_coreup", TOOL_VERSION) });
   // =====================================================================
-  // Mug finder: players selling the items you pick in their bazaars, worth at least your Min spend at your price limit,
+  // Mug finder: players selling items worth at least your price each (bazaars from Torn's bazaar directory), or the
+  // items you pick (bazaars on weav3r.dev), worth at least your Min spend at your price limit,
   // whose battle stats look like yours or less (FF Scouter's estimates) and who can be attacked now. What you pay lands
   // on their hand, and a mug takes 5–10% of their cash (+5% of that per Masterful Looting level). You buy and attack
   // on Torn yourself: the tool only finds them and links to their bazaar and the attack page.
   // =====================================================================
   HUB.add((function () {
     const H = HUB, DEFAULT_ITEMS = ["Xanax", "Feathery Hotel Coupon", "Erotic DVD"];
-    const st = Object.assign({ items: null, min: 5000000, cap: 100, stats: 100, mine: "" }, H.LS.get("tah_mug", {}));
+    const st = Object.assign({ mode: "any", over: 1000000, items: null, min: 5000000, cap: 100, stats: 100, mine: "" }, H.LS.get("tah_mug", {}));
+    // Torn's bazaar directory lists, bazaars with the most money coming in first.
+    const LISTS = ["top_grossing", "bulk", "advanced_item", "busiest", "most_popular", "trending", "bargain", "dollar_sale"];
     const save = () => H.LS.set("tah_mug", st);
     let map = null, res = H.LS.get("tah_mug_res", null), busy = null, err = "", addErr = "", ffErr = "", openId = null;
     let ffs = H.LS.get("tah_mug_ffs", {}); // FF Scouter estimates: { id: { bs, t (its update, s) } }
@@ -102,7 +105,8 @@
       try {
         map = await H.itemList();
         if (!st.items) { st.items = DEFAULT_ITEMS.map(n => H.byName(map, n)).filter(Boolean).map(i => i.id); save(); }
-        if (!st.items.length) throw new Error("Add an item to look for in Settings.");
+        const any = st.mode !== "items";
+        if (!any && !st.items.length) throw new Error("Add an item to look for in Settings.");
         let u = null; // a key that can't read merits or stats still searches (Masterful Looting 0; your total typed in Settings)
         for (const sel of ["profile,battlestats,merits", "profile,battlestats", "profile"]) {
           try { u = await H.api("user/?selections=" + sel, "normal", "MugFinder"); break; } catch (e) { if (e.code !== 16) throw e; }
@@ -111,10 +115,20 @@
         const me = { id: Number(u.player_id) || 0, total: typed || ["strength", "defense", "speed", "dexterity"].reduce((a, k) => a + (Number(u[k]) || 0), 0),
           loot: ml ? Number(ml[1]) || 0 : 0, state: String((u.status && u.status.state) || ""), where: String((u.status && u.status.description) || "") };
         if (!me.total) throw new Error("Couldn't read your battle stats: enter your total in Settings.");
-        // Their bazaars, from weav3r.dev (asked with the item ID only): listings seen in the last hour at your price limit.
-        const sellers = {}, fresh = Date.now() / 1000 - 3600; let wvFail = 0;
-        Object.assign(busy, { step: "Bazaars", done: 0, total: st.items.length }); H.rerender("mug");
-        for (const id of st.items) {
+        // Who sells. Anything: Torn's bazaar directory (its weekly lists; open bazaars), each bazaar read with the profile
+        // below. These items: weav3r.dev's listings (asked with the item ID only), seen in the last hour at your price limit.
+        const sellers = {}, order = [], fresh = Date.now() / 1000 - 3600; let wvFail = 0; // order: the directory's (keys sort by number)
+        if (any) {
+          Object.assign(busy, { step: "Bazaar directory", done: 0, total: 0 }); H.rerender("mug");
+          const b = ((await H.api("v2/market/bazaar", "low", "MugFinder")) || {}).bazaar || {};
+          LISTS.forEach(k => (Array.isArray(b[k]) ? b[k] : []).forEach(x => {
+            const pid = Number(x && x.id) || 0;
+            if (pid && pid !== me.id && x.is_open !== false && !sellers[pid]) order.push(sellers[pid] = { id: pid, name: String(x.name || ""), total: 0, items: [] });
+          }));
+          if (!Object.keys(sellers).length) throw new Error("Torn's bazaar directory came back empty.");
+        }
+        Object.assign(busy, { step: "Bazaars", done: 0, total: any ? 0 : st.items.length }); H.rerender("mug");
+        if (!any) for (const id of st.items) {
           const it = map[id], mv = it ? Number(it[2]) || 0 : 0, cap = mv > 0 ? mv * st.cap / 100 : Infinity;
           await wvSlot();
           let w = null; try { w = await timed(H.crossGet("https://weav3r.dev/api/marketplace/" + id), 10000); } catch (e) { wvFail++; }
@@ -126,9 +140,9 @@
           });
           busy.done++; H.rerender("mug");
         }
-        const pool = Object.values(sellers).filter(s => s.total >= st.min).sort((a, b) => b.total - a.total).slice(0, 200);
-        // Stats first (one FF Scouter call for all), so players stronger than your limit aren't looked up; then the 40
-        // biggest of the rest get their profile read (1 call each).
+        const pool = (any ? order : Object.values(sellers).filter(s => s.total >= st.min).sort((a, b) => b.total - a.total)).slice(0, 200);
+        // Stats first (one FF Scouter call for all), so players stronger than your limit aren't looked up; then the first 40
+        // of the rest get their profile read, with their bazaar for Anything (1 call each).
         Object.assign(busy, { step: "Stats", done: 0, total: 0 }); H.rerender("mug");
         await loadFF(pool.map(s => s.id));
         const lim = me.total * st.stats / 100;
@@ -137,14 +151,20 @@
         Object.assign(busy, { step: "Players", done: 0, total: look.length }); H.rerender("mug");
         await Promise.all(look.map(async s => {
           try {
-            const p = await H.api(`user/${s.id}?selections=profile`, "low", "MugFinder"), ss = p.status || {}, la = p.last_action || {}, f = p.faction || {}, j = p.job || {};
+            const p = await H.api(`user/${s.id}?selections=profile${any ? ",bazaar" : ""}`, "low", "MugFinder"), ss = p.status || {}, la = p.last_action || {}, f = p.faction || {}, j = p.job || {};
             Object.assign(s, { name: p.name || s.name, lvl: Number(p.level) || 0, state: String(ss.state || ""), desc: String(ss.description || ""),
               seen: String(la.status || ""), seenT: Number(la.timestamp) || 0, fac: Number(f.faction_id) ? String(f.faction_name || "") : "",
               cloth: !!(ct && Number(j.company_type) === ct), job: String(j.company_name || "") });
+            if (any) { // their items worth at least your price each, at or under your price limit
+              const its = bazOf(p).filter(x => x.qty > 0 && x.price >= st.over && x.price <= (x.mv || (map && map[x.id] ? Number(map[x.id][2]) : 0) || Infinity) * st.cap / 100);
+              s.items = its.map(x => ({ id: x.id, n: x.name || (map && map[x.id] ? map[x.id][0] : "#" + x.id), p: x.price, q: x.qty }));
+              s.total = its.reduce((a, x) => a + x.price * x.qty, 0);
+              if (p.bazaar_is_open === false || p.bazaar_is_open === 0) s.closed = true;
+            }
           } catch (e) { s.fail = e.message || "failed"; if (e.code === 2 || e.code === -1) throw e; }
           busy.done++; H.rerender("mug");
         }));
-        res = { ts: Date.now(), me, lim, wvFail, ffErr, keyless: !/^[A-Za-z0-9]{16}$/.test(ffKey()), rows: look, stronger: pool.length - fit.length, more: fit.length - look.length };
+        res = { ts: Date.now(), me, lim, any, min: st.min, over: st.over, wvFail, ffErr, keyless: !/^[A-Za-z0-9]{16}$/.test(ffKey()), rows: look, stronger: pool.length - fit.length, more: fit.length - look.length };
         H.LS.set("tah_mug_res", res);
       } catch (e) { err = e.message; }
       busy = null; H.rerender("mug");
@@ -162,9 +182,14 @@
       st.items = st.items || [];
       if (!st.items.includes(it.id)) { st.items.push(it.id); save(); }
     }
+    function bazOf(d) { // a bazaar from Torn's API (v1 or v2)
+      const raw = d && d.bazaar, arr = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? Object.values(raw) : [];
+      return arr.map(x => ({ id: Number(x.ID != null ? x.ID : x.id), name: String(x.name || ""), qty: Number(x.quantity) || 0, price: Number(x.price) || 0, mv: Number(x.market_price) || 0 })).filter(x => x.id);
+    }
     const lootX = () => 1 + 0.05 * ((res && res.me && res.me.loot) || 0);
     const pctTxt = x => (Math.round(x * 1000) / 10) + "%";
-    const can = s => s.state === "Okay" && !s.fail && (!s.bs || s.bs <= res.lim);
+    const enough = s => s.total >= (res.min != null ? res.min : st.min);
+    const can = s => s.state === "Okay" && !s.fail && !s.closed && enough(s) && (!s.bs || s.bs <= res.lim);
     function seenTxt(s) { if (!s.seen) return "—"; if (/online/i.test(s.seen)) return "now"; return (/idle/i.test(s.seen) ? "idle " : "") + (s.seenT ? ago(s.seenT) : ""); }
     const L = (href, t, blank, cls) => `<a class="${cls || "lnk"}" data-a="link" href="${href}"${blank ? ' target="_blank" rel="noopener"' : ""}>${t}</a>`;
     function detail(s) {
@@ -178,11 +203,15 @@
     }
     function settings() {
       const names = (st.items || []).map(id => [id, map && map[id] ? map[id][0] : "#" + id]);
+      const any = st.mode !== "items";
       return `<div class="card"><details data-k="mugset"${res ? "" : " open"}><summary><b>Settings</b></summary>
+        <div style="margin-top:8px">${H.seg("mode", any ? "any" : "items", [["any", "Anything over a price"], ["items", "These items"]])}</div>
+        ${any ? "" : `
         <div class="chips" style="margin-top:8px">${names.map(([id, n]) => `<span class="chip">${H.esc(n)} <button type="button" class="cmpb" data-a="unitem" data-id="${id}" aria-label="Remove ${H.esc(n)}">✕</button></span>`).join("") || '<span class="msg">No items yet</span>'}</div>
         <div class="fg" style="margin-top:6px"><label for="tah-mi">Add an item<span class="h">Type its name</span></label><span><input id="tah-mi" type="text" list="tah-mil" autocomplete="off" style="width:140px"> <button type="button" class="cmpb" data-a="additem">Add</button></span></div>
-        ${addErr ? `<p class="msg err">${H.esc(addErr)}</p>` : ""}
-        <div class="fg">
+        ${addErr ? `<p class="msg err">${H.esc(addErr)}</p>` : ""}`}
+        <div class="fg" style="margin-top:6px">
+          ${any ? `<label for="tah-mo">Each worth at least ($m)<span class="h">Any item in their bazaar</span></label><input id="tah-mo" class="n" type="number" min="0" step="0.5" inputmode="decimal" data-f="over" value="${H.esc(+(st.over / 1e6).toFixed(2))}">` : ""}
           <label for="tah-mm">Min spend ($m)<span class="h">Their listings at your price limit</span></label><input id="tah-mm" class="n" type="number" min="0" step="0.5" inputmode="decimal" data-f="min" value="${H.esc(+(st.min / 1e6).toFixed(2))}">
           <label for="tah-mc">Price up to (% of market value)</label><input id="tah-mc" class="n" type="number" min="1" max="1000" inputmode="numeric" data-f="cap" value="${H.esc(st.cap)}">
           <label for="tah-ms">Stats up to (% of yours)<span class="h">FF Scouter's estimate</span></label><input id="tah-ms" class="n" type="number" min="1" max="1000" inputmode="numeric" data-f="stats" value="${H.esc(st.stats)}">
@@ -195,7 +224,9 @@
       if (!res) return `${top}${busy ? "" : '<p class="msg">Tap Refresh to search the bazaars.</p>'}${settings()}`;
       const x = lootX(), R = res.rows, hit = R.filter(can).sort((a, b) => (!!b.bs - !!a.bs) || (/online/i.test(a.seen) - /online/i.test(b.seen)) || b.total - a.total);
       const n = (k, t) => k ? `${k} ${t}` : "", away = R.filter(s => s.state && s.state !== "Okay" && s.state !== "Hospital").length;
-      const skip = [n(res.stronger || 0, "stronger"), n(R.filter(s => s.state === "Hospital").length, "in hospital"), n(away, "away or in jail"), n(R.filter(s => s.fail).length, "unreadable"), n(res.more || 0, "smaller sellers not checked")].filter(Boolean);
+      const skip = [n(res.stronger || 0, "stronger"), n(R.filter(s => s.state === "Hospital").length, "in hospital"), n(away, "away or in jail"), n(R.filter(s => s.fail).length, "unreadable"),
+        n(R.filter(s => !s.fail && s.closed).length, "closed"), n(R.filter(s => !s.fail && !s.closed && !enough(s)).length, `with under ${H.money(res.min || 0)} to buy`),
+        n(res.more || 0, res.any ? "more not checked" : "smaller sellers not checked")].filter(Boolean);
       const unknown = hit.filter(s => !s.bs).length, mins = Math.round((Date.now() - res.ts) / 60e3);
       const tr = s => `<tr class="bzr" data-a="row" data-id="${s.id}"><td>${openId === s.id ? "▾" : "▸"} ${H.esc(s.name || "#" + s.id)}${s.cloth ? " 👕" : ""}</td>
         <td>${H.money(s.total)}</td><td>${s.bs ? Math.round(s.bs / res.me.total * 100) + "%" : "?"}</td><td>${seenTxt(s)}</td>
@@ -224,6 +255,7 @@
           },
           onAction(act, el) {
             if (act === "row") { const id = Number(el.dataset.id); openId = openId === id ? null : id; H.rerender("mug"); }
+            if (act === "seg") { st[el.dataset.f] = el.dataset.v; save(); H.rerender("mug"); }
             if (act === "unitem") { st.items = (st.items || []).filter(i => i !== Number(el.dataset.id)); save(); H.rerender("mug"); }
             if (act === "additem") { const b = document.getElementById("tah-mi"); addItem(b && b.value); H.rerender("mug"); }
           },
@@ -235,7 +267,7 @@
               el.value = ""; H.rerender("mug"); return;
             }
             if (f === "mine") st.mine = el.value.trim();
-            else { const v = Number(el.value); if (el.value !== "" && isFinite(v) && v >= 0) st[f] = f === "min" ? Math.round(v * 1e6) : Math.max(1, Math.round(v)); }
+            else { const v = Number(el.value); if (el.value !== "" && isFinite(v) && v >= 0) st[f] = f === "min" || f === "over" ? Math.round(v * 1e6) : Math.max(1, Math.round(v)); }
             save(); H.rerender("mug");
           } });
         H.itemList().then(m => {

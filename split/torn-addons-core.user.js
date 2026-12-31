@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons Core
 // @namespace    torn-addons-alan
-// @version      1.90.0
+// @version      1.91.0
 // @description  The base for the separate Torn Addons tools: API key, shared API budget, menu, Guide and Settings. Install it plus the tools you want.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-core.user.js
@@ -591,20 +591,21 @@
           + gP("Your bazaar and events need a Limited key; a Public key sees a copy of your bazaar up to ~3 days old.")],
       ] },
     { id: "mug", icon: "💰", name: "Mug finder",
-      intro: "Finds players selling the items you pick in their bazaars whose stats look like yours or less and who can be attacked now. What you pay lands on their hand, so after buying you can attack and mug some of it back. You buy and attack on Torn yourself.",
+      intro: "Finds players selling items worth at least your price each (or the items you pick) whose stats look like yours or less and who can be attacked now. What you pay lands on their hand, so after buying you can attack and mug some of it back. You buy and attack on Torn yourself.",
       s: [
         ["The table", gT([
           ["Seller", "Tap for their listings, the mug estimate, stats, faction and profile. 👕 = works at a clothing store (at 7★ its staff keep 75% of a mug)"],
-          ["Selling", "What their listings of your items are worth at or under your price limit (Price up to, % of market value). Only sellers with at least Min spend show"],
+          ["Selling", "What their items over your price each (or your items) add up to, at or under Price up to (% of market value). Only sellers with at least Min spend show"],
           ["Stats", "FF Scouter's estimate of their total battle stats, as a % of yours. ? = no estimate"],
           ["Seen", "now = online, idle, or how long since their last action. Offline sellers can't bank what you pay before you hit"],
           ["Buy · Hit", "Buy opens their bazaar in a new tab, Hit the attack page. You press Torn's buttons"],
         ])],
         ["The mug", gP("A mug takes 5–10% of their cash on hand (the higher end is rarer), plus 5% of that per Masterful Looting merit level (7.5–15% at 10). You have to win and choose Mug at the end, and an attack costs 25 energy.")
           + gP("Less comes back if they were mugged recently (what they held then stays protected for a while; new money isn't), work at a 7★ clothing store (75% less), or bank it or go to hospital before you hit. Their faction may hit back.")],
-        ["Who shows", gP("Searched when you tap Refresh: weav3r.dev's listings for each item (seen in the last hour; asked with the item ID only, one at a time), FF Scouter's estimates, then the profiles of the 40 biggest sellers within your stats limit. Only players who are Okay (not in hospital, jail, flying or abroad) are listed; the rest are counted under Not shown. Statuses change fast: Refresh just before you buy.")],
+        ["Who shows", gP("Searched when you tap Refresh. Anything over a price: the open bazaars in Torn's bazaar directory (its weekly lists: top grossing, bulk, advanced items, busiest, most popular, trending, bargains, $1 sales), FF Scouter's estimates, then the first 40 within your stats limit get their profile and bazaar read from Torn. These items: weav3r.dev's listings for each item (only bazaars whose owners signed up there; seen in the last hour; asked with the item ID only, one at a time), FF Scouter's estimates, then the profiles of the 40 biggest sellers within your stats limit.")
+          + gP("Only players who are Okay (not in hospital, jail, flying or abroad) are listed; the rest are counted under Not shown. Statuses change fast: Refresh just before you buy.")],
         ["Stats", gP("From FF Scouter: its cache on this phone if its script is installed, War Radar's saved estimates, or your FF Scouter key (shared with War Radar; only sent to ffscouter.com, along with the sellers' IDs). Your own total comes from Torn, or from Settings if you type one.")],
-        ["API use", gP("Per search: 1 call for you, 1 per seller checked (up to 40), and Torn's company list once a week.")],
+        ["API use", gP("Per search: 1 call for you, 1 for the directory (Anything), 1 per seller checked (up to 40), and Torn's company list once a week.")],
       ] },
     { id: "armv", icon: "🛡️", name: "Gear value",
       intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, and the best of the cards shown (after Torn's armor, price or other filters) is outlined and named in a banner. The panel covers all listings. You buy on Torn yourself.",
@@ -768,7 +769,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.90.0";
+  const GM_VERSION = "1.91.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
