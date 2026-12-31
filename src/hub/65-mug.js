@@ -1,6 +1,6 @@
   // =====================================================================
-  // Mug finder: players selling items worth at least your price each (bazaars from Torn's bazaar directory), or the
-  // items you pick (bazaars on weav3r.dev), worth at least your Min spend at your price limit,
+  // Mug finder: players selling items worth at least your price each, or the items you pick, found through both Torn's
+  // bazaar directory and weav3r.dev, worth at least your Min spend at your price limit,
   // whose battle stats look like yours or less (FF Scouter's estimates) and who can be attacked now. What you pay lands
   // on their hand, and a mug takes 5–10% of their cash (+5% of that per Masterful Looting level). You buy and attack
   // on Torn yourself: the tool only finds them and links to their bazaar and the attack page.
@@ -88,56 +88,107 @@
         const me = { id: Number(u.player_id) || 0, total: typed || ["strength", "defense", "speed", "dexterity"].reduce((a, k) => a + (Number(u[k]) || 0), 0),
           loot: ml ? Number(ml[1]) || 0 : 0, state: String((u.status && u.status.state) || ""), where: String((u.status && u.status.description) || "") };
         if (!me.total) throw new Error("Couldn't read your battle stats: enter your total in Settings.");
-        // Who sells. Anything: Torn's bazaar directory (its weekly lists; open bazaars), each bazaar read with the profile
-        // below. These items: weav3r.dev's listings (asked with the item ID only), seen in the last hour at your price limit.
-        const sellers = {}, order = [], fresh = Date.now() / 1000 - 3600; let wvFail = 0; // order: the directory's (keys sort by number)
-        if (any) {
-          Object.assign(busy, { step: "Bazaar directory", done: 0, total: 0 }); H.rerender("mug");
-          const b = ((await H.api("v2/market/bazaar", "low", "MugFinder")) || {}).bazaar || {};
-          LISTS.forEach(k => (Array.isArray(b[k]) ? b[k] : []).forEach(x => {
-            const pid = Number(x && x.id) || 0;
-            if (pid && pid !== me.id && x.is_open !== false && !sellers[pid]) order.push(sellers[pid] = { id: pid, name: String(x.name || ""), total: 0, items: [] });
+        const lim = me.total * st.stats / 100, set = new Set(st.items || []), fresh = Date.now() / 1000 - 3600;
+        const nameOf = id => map && map[id] ? map[id][0] : "#" + id;
+        // What counts: items worth at least your price each (Anything) or your items, at or under your price limit.
+        const ok = (id, p, mv) => p > 0 && (any ? p >= st.over : set.has(id)) && p <= ((mv || (map && map[id] ? Number(map[id][2]) : 0)) || Infinity) * st.cap / 100;
+        const all = new Map(); let wvFail = 0, ct = null;
+        const add = (id, name, via) => {
+          if (!id || id === me.id) return null;
+          let x = all.get(id); if (!x) all.set(id, x = { id, name: "", via: [], wv: 0, wvItems: [], total: 0, items: [] });
+          if (!x.name && name) x.name = String(name); if (!x.via.includes(via)) x.via.push(via);
+          return x;
+        };
+        // Torn's bazaar directory: the weekly lists, or one item's sellers. Open bazaars, in the directory's order.
+        const directory = async (path, keys) => {
+          const b = ((await H.api(path, "low", "MugFinder")) || {}).bazaar || {}, out = [];
+          [...keys, ...Object.keys(b).filter(k => !keys.includes(k))].forEach(k => (Array.isArray(b[k]) ? b[k] : []).forEach(e => {
+            if (!e || e.is_open === false) return; const x = add(Number(e.id) || 0, e.name, "dir"); if (x && !out.includes(x)) out.push(x);
           }));
-          if (!Object.keys(sellers).length) throw new Error("Torn's bazaar directory came back empty.");
+          return out;
+        };
+        // weav3r.dev's listings for these items (asked with the item ID only, one at a time), seen in the last hour.
+        const weav3r = async ids => {
+          const out = [];
+          Object.assign(busy, { step: "weav3r", done: 0, total: ids.length }); H.rerender("mug");
+          for (const id of ids) {
+            await wvSlot();
+            let w = null; try { w = await timed(H.crossGet("https://weav3r.dev/api/marketplace/" + id), 10000); } catch (e) { wvFail++; }
+            (w && Array.isArray(w.listings) ? w.listings : []).forEach(l => {
+              const p = Number(l.price) || 0, q = Number(l.quantity) || 0, t = l.last_checked ? secs(l.last_checked) : 0;
+              if (q <= 0 || (t && t <= fresh) || !ok(id, p, 0)) return;
+              const x = add(Number(l.player_id != null ? l.player_id : l.user_id) || 0, l.player_name, "wv"); if (!x) return;
+              x.wv += p * q; x.wvItems.push({ id, n: nameOf(id), p, q }); if (!out.includes(x)) out.push(x);
+            });
+            busy.done++; H.rerender("mug");
+          }
+          return out;
+        };
+        // Stats first (one FF Scouter call per batch), so players stronger than your limit aren't read.
+        let stronger = 0;
+        const rate = async list => { // each seller is rated (and counted as stronger) once, whichever source found them
+          const neu = list.filter(x => !x.rated);
+          if (neu.length) {
+            Object.assign(busy, { step: "Stats", done: 0, total: 0 }); H.rerender("mug");
+            await loadFF(neu.map(x => x.id));
+            neu.forEach(x => { const f = ffs[x.id]; x.bs = f ? f.bs : 0; x.bsT = f ? f.t : 0; x.rated = true; });
+            stronger += neu.filter(x => x.bs && x.bs > lim).length;
+          }
+          return list.filter(x => !x.bs || x.bs <= lim);
+        };
+        // Each one's profile and bazaar from Torn (1 call): status, and what of theirs counts at Torn's prices.
+        const read = async list => {
+          if (!list.length) return;
+          if (ct === null) ct = await clothingType();
+          Object.assign(busy, { step: "Players", done: 0, total: list.length }); H.rerender("mug");
+          await Promise.all(list.map(async x => {
+            try {
+              let p = null;
+              try { p = await H.api(`user/${x.id}?selections=profile,bazaar`, "low", "MugFinder"); }
+              catch (e) { if (e.code !== 16 && e.code !== 4) throw e; p = await H.api(`user/${x.id}?selections=profile`, "low", "MugFinder"); x.noBaz = true; }
+              const ss = p.status || {}, la = p.last_action || {}, f = p.faction || {}, j = p.job || {};
+              Object.assign(x, { name: p.name || x.name, lvl: Number(p.level) || 0, state: String(ss.state || ""), desc: String(ss.description || ""),
+                seen: String(la.status || ""), seenT: Number(la.timestamp) || 0, fac: Number(f.faction_id) ? String(f.faction_name || "") : "",
+                cloth: !!(ct && Number(j.company_type) === ct), job: String(j.company_name || "") });
+              if (x.noBaz) { x.items = x.wvItems; x.total = x.wv; } // Torn wouldn't show the bazaar: weav3r's listings, if any
+              else {
+                const its = bazOf(p).filter(i => i.qty > 0 && ok(i.id, i.price, i.mv));
+                x.items = its.map(i => ({ id: i.id, n: i.name || nameOf(i.id), p: i.price, q: i.qty }));
+                x.total = its.reduce((a, i) => a + i.price * i.qty, 0);
+                if (p.bazaar_is_open === false || p.bazaar_is_open === 0) x.closed = true;
+              }
+            } catch (e) { x.fail = e.message || "failed"; if (e.code === 2 || e.code === -1) throw e; }
+            x.read = true; busy.done++; H.rerender("mug");
+          }));
+        };
+        let rows = [], more = 0;
+        if (any) {
+          // Torn's weekly lists first; the items over your price found in those bazaars (the 15 most listed by value) then
+          // get weav3r's sellers too. Up to 40 sellers are read in all, half from each where both have enough.
+          Object.assign(busy, { step: "Bazaar directory", done: 0, total: 0 }); H.rerender("mug");
+          const D = await directory("v2/market/bazaar", LISTS);
+          if (!D.length) throw new Error("Torn's bazaar directory came back empty.");
+          const D1 = await rate(D), r1 = D1.slice(0, 20); await read(r1);
+          const v = {}; r1.forEach(x => { if (!x.noBaz) x.items.forEach(i => { v[i.id] = (v[i.id] || 0) + i.p * i.q; }); });
+          const top = Object.keys(v).sort((a, b) => v[b] - v[a]).slice(0, 15).map(Number);
+          const W = (await weav3r(top)).filter(x => !x.read && x.wv >= st.min).sort((a, b) => b.wv - a.wv);
+          const W1 = W.length ? await rate(W) : [], left = [...new Set([...W1, ...D1.slice(20)])], r2 = left.slice(0, 40 - r1.length);
+          await read(r2); rows = [...r1, ...r2]; more = left.length - r2.length;
+        } else {
+          // Your items: weav3r's sellers (biggest first) and Torn's directory for each item, up to 40 read.
+          const W = (await weav3r(st.items)).filter(x => x.wv >= st.min).sort((a, b) => b.wv - a.wv);
+          Object.assign(busy, { step: "Bazaar directory", done: 0, total: st.items.length }); H.rerender("mug");
+          const T = [];
+          for (const id of st.items) {
+            try { (await directory(`v2/market/${id}/bazaar`, ["specialized"])).forEach(x => { if (!W.includes(x) && !x.wv && !T.includes(x)) T.push(x); }); }
+            catch (e) { if (e.code === 2 || e.code === -1) throw e; }
+            busy.done++; H.rerender("mug");
+          }
+          const W1 = await rate(W), T1 = T.length ? await rate(T) : [], q = [...W1.slice(0, 25), ...T1, ...W1.slice(25)], r = q.slice(0, 40);
+          await read(r); rows = r; more = q.length - r.length;
         }
-        Object.assign(busy, { step: "Bazaars", done: 0, total: any ? 0 : st.items.length }); H.rerender("mug");
-        if (!any) for (const id of st.items) {
-          const it = map[id], mv = it ? Number(it[2]) || 0 : 0, cap = mv > 0 ? mv * st.cap / 100 : Infinity;
-          await wvSlot();
-          let w = null; try { w = await timed(H.crossGet("https://weav3r.dev/api/marketplace/" + id), 10000); } catch (e) { wvFail++; }
-          (w && Array.isArray(w.listings) ? w.listings : []).forEach(l => {
-            const pid = Number(l.player_id != null ? l.player_id : l.user_id) || 0, p = Number(l.price) || 0, q = Number(l.quantity) || 0, t = l.last_checked ? secs(l.last_checked) : 0;
-            if (!pid || pid === me.id || p <= 0 || q <= 0 || p > cap || (t && t <= fresh)) return;
-            const s = sellers[pid] = sellers[pid] || { id: pid, name: String(l.player_name || ""), total: 0, items: [] };
-            s.total += p * q; s.items.push({ id, n: it ? it[0] : "#" + id, p, q });
-          });
-          busy.done++; H.rerender("mug");
-        }
-        const pool = (any ? order : Object.values(sellers).filter(s => s.total >= st.min).sort((a, b) => b.total - a.total)).slice(0, 200);
-        // Stats first (one FF Scouter call for all), so players stronger than your limit aren't looked up; then the first 40
-        // of the rest get their profile read, with their bazaar for Anything (1 call each).
-        Object.assign(busy, { step: "Stats", done: 0, total: 0 }); H.rerender("mug");
-        await loadFF(pool.map(s => s.id));
-        const lim = me.total * st.stats / 100;
-        pool.forEach(s => { const f = ffs[s.id]; s.bs = f ? f.bs : 0; s.bsT = f ? f.t : 0; });
-        const fit = pool.filter(s => !s.bs || s.bs <= lim), look = fit.slice(0, 40), ct = look.length ? await clothingType() : 0;
-        Object.assign(busy, { step: "Players", done: 0, total: look.length }); H.rerender("mug");
-        await Promise.all(look.map(async s => {
-          try {
-            const p = await H.api(`user/${s.id}?selections=profile${any ? ",bazaar" : ""}`, "low", "MugFinder"), ss = p.status || {}, la = p.last_action || {}, f = p.faction || {}, j = p.job || {};
-            Object.assign(s, { name: p.name || s.name, lvl: Number(p.level) || 0, state: String(ss.state || ""), desc: String(ss.description || ""),
-              seen: String(la.status || ""), seenT: Number(la.timestamp) || 0, fac: Number(f.faction_id) ? String(f.faction_name || "") : "",
-              cloth: !!(ct && Number(j.company_type) === ct), job: String(j.company_name || "") });
-            if (any) { // their items worth at least your price each, at or under your price limit
-              const its = bazOf(p).filter(x => x.qty > 0 && x.price >= st.over && x.price <= (x.mv || (map && map[x.id] ? Number(map[x.id][2]) : 0) || Infinity) * st.cap / 100);
-              s.items = its.map(x => ({ id: x.id, n: x.name || (map && map[x.id] ? map[x.id][0] : "#" + x.id), p: x.price, q: x.qty }));
-              s.total = its.reduce((a, x) => a + x.price * x.qty, 0);
-              if (p.bazaar_is_open === false || p.bazaar_is_open === 0) s.closed = true;
-            }
-          } catch (e) { s.fail = e.message || "failed"; if (e.code === 2 || e.code === -1) throw e; }
-          busy.done++; H.rerender("mug");
-        }));
-        res = { ts: Date.now(), me, lim, any, min: st.min, over: st.over, wvFail, ffErr, keyless: !/^[A-Za-z0-9]{16}$/.test(ffKey()), rows: look, stronger: pool.length - fit.length, more: fit.length - look.length };
+        res = { ts: Date.now(), me, lim, any, min: st.min, over: st.over, wvFail, ffErr, keyless: !/^[A-Za-z0-9]{16}$/.test(ffKey()),
+          rows: rows.map(x => { const o = Object.assign({}, x); delete o.wvItems; delete o.rated; delete o.read; return o; }), stronger, more };
         H.LS.set("tah_mug_res", res);
       } catch (e) { err = e.message; }
       busy = null; H.rerender("mug");
@@ -171,6 +222,7 @@
         ${s.items.slice().sort((a, b) => a.p - b.p).map(i => `<tr><td>${H.esc(i.n)}</td><td>${H.fmt(i.q)}</td><td>${H.money(i.p)}</td></tr>`).join("")}</tbody></table>
         <p class="msg">Buy it all, then mug: <b>${H.money(s.total * 0.05 * x)}–${H.money(s.total * 0.10 * x)}</b> back, plus the same share of any cash they already hold.</p>
         <p class="msg">${s.bs ? `Stats ≈ ${bsTxt(s.bs)} (FF Scouter${s.bsT ? `, ${ago(s.bsT)} old` : ""})` : "No stat estimate"}${s.fac ? ` · ${H.esc(s.fac)}` : ""}${s.lvl ? ` · level ${s.lvl}` : ""}</p>
+        <p class="msg">Found ${(s.via || []).map(v => v === "wv" ? "on weav3r" : "in Torn's bazaar directory").join(" and ")}${s.noBaz ? " (Torn didn't show their bazaar, so these are weav3r's listings)" : ""}</p>
         ${s.cloth ? `<p class="msg">👕 Works at a clothing store${s.job ? ` (${H.esc(s.job)})` : ""}: at 7★ they keep 75% of a mug.</p>` : ""}
         <p class="msg">${L("https://www.torn.com/profiles.php?XID=" + s.id, "Profile", true)}</p></div>`;
     }

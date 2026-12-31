@@ -202,10 +202,11 @@
         ])],
         ["The mug", gP("A mug takes 5–10% of their cash on hand (the higher end is rarer), plus 5% of that per Masterful Looting merit level (7.5–15% at 10). You have to win and choose Mug at the end, and an attack costs 25 energy.")
           + gP("Less comes back if they were mugged recently (what they held then stays protected for a while; new money isn't), work at a 7★ clothing store (75% less), or bank it or go to hospital before you hit. Their faction may hit back.")],
-        ["Who shows", gP("Searched when you tap Refresh. Anything over a price: the open bazaars in Torn's bazaar directory (its weekly lists: top grossing, bulk, advanced items, busiest, most popular, trending, bargains, $1 sales), FF Scouter's estimates, then the first 40 within your stats limit get their profile and bazaar read from Torn. These items: weav3r.dev's listings for each item (only bazaars whose owners signed up there; seen in the last hour; asked with the item ID only, one at a time), FF Scouter's estimates, then the profiles of the 40 biggest sellers within your stats limit.")
+        ["Who shows", gP("Searched when you tap Refresh, through both Torn and weav3r.dev (which only has bazaars whose owners signed up there; asked with item IDs only, one at a time). Anything over a price: the open bazaars in Torn's bazaar directory (its weekly lists: top grossing, bulk, advanced items, busiest, most popular, trending, bargains, $1 sales); the first 20 within your stats limit are read, then the 15 items over your price listed most in them get weav3r's sellers too. These items: weav3r's sellers of each item (biggest first) and Torn's directory for each item.")
+          + gP("Either way, up to 40 sellers within your stats limit (FF Scouter's estimates) get their profile and bazaar read from Torn, so prices and totals are Torn's. Tap a seller to see where they were found.")
           + gP("Only players who are Okay (not in hospital, jail, flying or abroad) are listed; the rest are counted under Not shown. Statuses change fast: Refresh just before you buy.")],
         ["Stats", gP("From FF Scouter: its cache on this phone if its script is installed, War Radar's saved estimates, or your FF Scouter key (shared with War Radar; only sent to ffscouter.com, along with the sellers' IDs). Your own total comes from Torn, or from Settings if you type one.")],
-        ["API use", gP("Per search: 1 call for you, 1 for the directory (Anything), 1 per seller checked (up to 40), and Torn's company list once a week.")],
+        ["API use", gP("Per search: 1 call for you, the directory (1 call, or 1 per item for These items), 1 per seller read (up to 40) and Torn's company list once a week. weav3r: up to 15 items (Anything) or 1 per item; FF Scouter: 1 or 2 calls.")],
       ] },
     { id: "armv", icon: "🛡️", name: "Gear value",
       intro: "Open an armor or weapon on the Item Market: each listing card gets its price per point under it, and the best of the cards shown (after Torn's armor, price or other filters) is outlined and named in a banner. The panel covers all listings. You buy on Torn yourself.",
@@ -369,7 +370,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.91.0";
+  const GM_VERSION = "1.92.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
