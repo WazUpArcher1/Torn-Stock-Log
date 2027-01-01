@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons: Stock payouts
 // @namespace    torn-addons-alan
-// @version      1.93.0
+// @version      1.93.1
 // @description  Which stock blocks pay the most per $, next to the bank. Needs Torn Addons Core (or the all-in-one Torn Addons).
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-stocks.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/split/torn-addons-stocks.user.js
@@ -16,7 +16,7 @@
 */
 (function () {
   "use strict";
-  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.93.0";
+  const PDA_KEY = "###PDA-APIKEY###", TOOL_VERSION = "1.93.1";
   const W = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
   const newer = (a, b) => { const x = String(a).split(".").map(Number), y = String(b).split(".").map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
   function start(core) {
@@ -35,10 +35,10 @@
   HUB.add((function () {
     const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks", BANKURL = "https://www.torn.com/bank.php", CAP = 2e9, SHOW = 30;
     const DESC = "Which stock blocks pay the most per $, next to the bank";
-    const st = Object.assign({ alert: true, nrg: "fhc", bm: "" }, H.LS.get("tah_stk", {}));
+    const st = Object.assign({ alert: true, bm: "" }, H.LS.get("tah_stk", {})); delete st.nrg;
     const save = () => H.LS.set("tah_stk", st);
     let mkt = H.LS.get("tah_stk_mkt", null);   // { ts, s: [{ id, name, acr, price, type, freq, req, desc }] }
-    let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve, emax, bm }
+    let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve, bm }
     let bank = H.LS.get("tah_stk_bank", null); // { ts, r: { "1w": APR %, … "3m": … } }, Torn's own rates
     let idx = null, pts = H.LS.get("tah_pts", null), err = "", bankErr = false, busy = false, openId = null;
 
@@ -67,8 +67,8 @@
     }
     const item = name => idx ? idx.get(norm(name)) || idx.get("~" + loose(name)) || null : null;
     // One payout in $: cash; an item at its market value; points at the points market; energy, nerve and happy at what
-    // buying them costs (≈): energy like a Feathery Hotel Coupon (it refills your energy bar; the Stocks 3.0 sheet's way) or
-    // like Xanax (250 each), a nerve refill (30 points fills your nerve bar), an Erotic DVD (2,500 happy).
+    // buying them costs (≈): Xanax (250 energy), a nerve refill (30 points fills your nerve bar), an Erotic DVD (2,500 happy).
+    // Not a Feathery Hotel Coupon, as the Stocks 3.0 sheet does: it costs far more per energy than Xanax.
     function payout(desc) {
       const t = String(desc).trim().replace(/\.$/, ""), num = s => Number(String(s).replace(/,/g, "")) || 0; let m;
       if ((m = t.match(/\$\s*([\d,]+(?:\.\d+)?)\s*(k|m|b|thousand|million|billion)?\b/i))) {
@@ -78,12 +78,10 @@
         const n = num(m[1]), k = m[2].toLowerCase();
         if (/^point/.test(k)) return pts && pts.px ? { v: n * pts.px, what: `${H.fmt(n)} points` } : { v: 0, what: `${H.fmt(n)} points`, miss: true };
         if (k === "energy") {
-          const f = item("Feathery Hotel Coupon"), x = item("Xanax"), bar = (mine && mine.emax) || 150;
-          const fhc = f && f.mv ? n * f.mv / bar : 0, xan = x && x.mv ? n * x.mv / 250 : 0, by = st.nrg === "xanax" ? (xan ? "xan" : "fhc") : (fhc ? "fhc" : "xan"), v = by === "fhc" ? fhc : xan;
-          return v ? { v, what: `${H.fmt(n)} energy`, est: true, nrg: { by, fhc, xan, bar } } : { v: 0, what: `${H.fmt(n)} energy`, miss: true };
+          const x = item("Xanax"); return x && x.mv ? { v: n * x.mv / 250, what: `${H.fmt(n)} energy`, est: true, how: `${+(n / 250).toFixed(2)} Xanax` } : { v: 0, what: `${H.fmt(n)} energy`, miss: true };
         }
-        if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
-        const e = item("Erotic DVD"); return e && e.mv ? { v: n * e.mv / 2500, what: `${H.fmt(n)} happy`, est: true } : { v: 0, what: `${H.fmt(n)} happy`, miss: true };
+        if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true, how: `${H.fmt(n)}/${H.fmt(nb)} of a nerve refill (30 points)` } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
+        const e = item("Erotic DVD"); return e && e.mv ? { v: n * e.mv / 2500, what: `${H.fmt(n)} happy`, est: true, how: `${+(n / 2500).toFixed(2)} Erotic DVD` } : { v: 0, what: `${H.fmt(n)} happy`, miss: true };
       }
       if ((m = t.match(/^(?:([\d,]+)\s*x\s*|an?\s+)?(.+)$/i))) {
         const q = m[1] ? num(m[1]) : 1, it = item(m[2]);
@@ -154,7 +152,7 @@
       try { d = await H.api("user/?selections=stocks,bars,merits", "low", "Stocks"); }
       catch (e) { if (e.code !== 16) throw e; d = await H.api("user/?selections=stocks,bars", "low", "Stocks"); }
       const bi = d.merits ? Object.entries(d.merits).find(([k]) => /bank\s*interest/i.test(k)) : null;
-      mine = { ts: Date.now(), s: readMine(d), nerve: Number(d.nerve && d.nerve.maximum) || (mine && mine.nerve) || 0, emax: Number(d.energy && d.energy.maximum) || (mine && mine.emax) || 0,
+      mine = { ts: Date.now(), s: readMine(d), nerve: Number(d.nerve && d.nerve.maximum) || (mine && mine.nerve) || 0,
         bm: d.merits ? (bi ? Math.min(10, Number(bi[1]) || 0) : 0) : mine && mine.bm != null ? mine.bm : null };
       H.LS.set("tah_stk_mine", mine); notify();
     }
@@ -195,9 +193,7 @@
 
     function worth(p) {
       if (!p || p.miss) return " No market value found for it.";
-      if (p.nrg) { const e = p.nrg, f = `a Feathery Hotel Coupon's price (it refills your ${e.bar} energy)`, x = "Xanax's price (250 energy)";
-        return ` ≈ ${H.money(p.v)} at ${e.by === "fhc" ? f : x}${(e.by === "fhc" ? e.xan : e.fhc) ? `; at ${e.by === "fhc" ? "Xanax's" : "a Feathery Hotel Coupon's"}, ${H.money(e.by === "fhc" ? e.xan : e.fhc)}` : ""}.`; }
-      return p.what === "cash" ? "" : ` ${p.est ? "≈" : "="} ${H.money(p.v)}${p.est ? ", at what buying it costs" : ""}.`;
+      return p.what === "cash" ? "" : ` ${p.est ? "≈" : "="} ${H.money(p.v)}${p.how ? `, the price of ${p.how}` : ""}.`;
     }
     function detail(o) {
       if (o.bank) { const b = o.bank;
@@ -226,7 +222,6 @@
         <div class="card"><details data-k="stkperks"><summary><b>Perks</b> <span class="msg">no payout</span></summary><div style="overflow-x:auto;margin-top:6px"><table><thead><tr><th>Stock</th><th>Perk</th><th>Cost</th></tr></thead><tbody>
           ${pas.map(r => `<tr><td>${H.esc(r.x.acr)}${r.own ? " ✓" : ""}</td><td>${H.esc(r.x.desc)}</td><td>${H.money(r.x.req * r.x.price)}</td></tr>`).join("")}</tbody></table></div></details></div>
         <div class="card"><details data-k="stkset"><summary><b>Settings</b></summary>
-          <p class="msg" style="margin:8px 0 4px">Value energy (MCS) like</p>${H.seg("nrg", st.nrg === "xanax" ? "xanax" : "fhc", [["fhc", "Feathery Hotel Coupon"], ["xanax", "Xanax"]])}
           <div class="fg" style="margin-top:8px">
           ${mine && mine.bm != null ? "" : `<label for="tah-sb">Bank Interest merits<span class="h">Torn didn't send yours</span></label><input id="tah-sb" class="n" type="number" min="0" max="10" inputmode="numeric" data-f="bm" value="${H.esc(st.bm)}">`}
           <label for="tah-sa">Alert when a payout is ready<span class="h">One banner; closed stays closed</span></label><input id="tah-sa" type="checkbox" data-f="alert"${st.alert ? " checked" : ""}>
@@ -249,7 +244,6 @@
         H.panel({ id: "stocks", title: "Stock <b>Payouts</b>", render, refresh: () => load(true), guide: "stocks",
           onAction(act, el) {
             if (act === "row") { const id = String(el.dataset.id); openId = openId === id ? null : id; H.rerender("stocks"); }
-            if (act === "seg" && el.dataset.f === "nrg") { st.nrg = el.dataset.v; save(); H.rerender("stocks"); }
           },
           onChange(f, el) {
             if (f === "alert") { st.alert = el.checked; save(); notify(); }
