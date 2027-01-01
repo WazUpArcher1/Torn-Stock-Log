@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.95.0
+// @version      1.96.0
 // @description  Torn tools in one: merit tracker, travel planner, gym coach, island leases, bazaar helper, mug finder, gear value, open or sell and stock payouts. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -7821,7 +7821,7 @@
   HUB.add((function () {
     const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks", BANKURL = "https://www.torn.com/bank.php", CAP = 2e9, SHOW = 30;
     const DESC = "Which stock blocks pay the most per $, next to the bank";
-    const st = Object.assign({ alert: true, bm: "", en: "xan", hp: "edvd", sell: true }, H.LS.get("tah_stk", {})); delete st.nrg;
+    const st = Object.assign({ alert: true, bm: "", en: "xan", hp: "edvd", sell: true, bamt: "", bterm: "", brate: {} }, H.LS.get("tah_stk", {})); delete st.nrg;
     const save = () => H.LS.set("tah_stk", st);
     let mkt = H.LS.get("tah_stk_mkt", null);   // { ts, s: [{ id, name, acr, price, type, freq, req, desc }] }
     let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve, emax, bm }
@@ -7902,16 +7902,21 @@
     const ord = k => k + (k % 100 >= 11 && k % 100 <= 13 ? "th" : ["th", "st", "nd", "rd"][k % 10] || "th");
     const readyOnes = () => rowsAll().filter(r => r.h && r.h.ready && r.active && r.own > 0);
 
-    // Torn's bank: the best term's APR now (Torn's figure), +5% of it per Bank Interest merit, and the bank stock's perk
-    // (+10%, read from its text) on top if you hold that stock. Up to $2b in it ($3b with a 10★ Oil Rig job).
-    const TERM = { "1w": "1 week", "2w": "2 weeks", "1m": "1 month", "2m": "2 months", "3m": "3 months" };
+    // Torn's bank: each term's APR (Torn's figure) +5% of it per Bank Interest merit, and the bank stock's perk (+10%, read
+    // from its text) on top if you hold that stock; or the rates typed in Settings, used as typed. The term you lock your
+    // money for (Best = the best rate now) and how much you have in it come from Settings too. Up to $2b ($3b, 10★ Oil Rig).
+    const TERM = { "1w": "1 week", "2w": "2 weeks", "1m": "1 month", "2m": "2 months", "3m": "3 months" }, TERMS = Object.keys(TERM);
+    const TDAYS = { "1w": 7, "2w": 14, "1m": 30, "2m": 60, "3m": 90 };
     const merits = () => mine && mine.bm != null ? mine.bm : Math.min(10, Math.max(0, Math.round(Number(st.bm) || 0)));
     function bankInfo(R) {
-      const best = bank && bank.r ? Object.entries(bank.r).sort((a, b) => b[1] - a[1])[0] : null;
-      if (!best) return null;
       const p = R.find(r => !r.active && /bank\s*interest/i.test(r.x.desc)) || null, m = merits();
-      const pp = p ? Number((p.x.desc.match(/(\d+(?:\.\d+)?)\s*%/) || [])[1]) || 10 : 0, own = !!(p && p.own > 0), base = best[1] / 100 * (1 + 0.05 * m);
-      return { term: best[0], apr: best[1], m, known: !!(mine && mine.bm != null), perk: p, pp, own, base, eff: base * (own ? 1 + pp / 100 : 1) };
+      const pp = p ? Number((p.x.desc.match(/(\d+(?:\.\d+)?)\s*%/) || [])[1]) || 10 : 0, own = !!(p && p.own > 0), perk = own ? 1 + pp / 100 : 1;
+      const torn = t => bank && bank.r && bank.r[t] > 0 ? bank.r[t] / 100 * (1 + 0.05 * m) * perk : 0;
+      const typed = t => Number((st.brate || {})[t]) > 0 ? Number(st.brate[t]) / 100 : 0, rate = t => typed(t) || torn(t), ok = TERMS.filter(t => rate(t) > 0);
+      if (!ok.length) return null;
+      const term = ok.includes(st.bterm) ? st.bterm : ok.slice().sort((a, b) => rate(b) - rate(a))[0], eff = rate(term);
+      return { term, apr: (bank && bank.r && bank.r[term]) || 0, typed: !!typed(term), m, known: !!(mine && mine.bm != null), perk: p, pp, own,
+        base: eff / perk, eff, amt: Number(st.bamt) > 0 ? Number(st.bamt) * 1e6 : 0, torn };
     }
     // Every block you could buy next, best % first. Block k of a stock takes req × 2^(k−1) shares and pays the same as the
     // first, so it pays half as much per $ as the block before. Blocks you hold are left out. The bank stock's perk counts as
@@ -7930,8 +7935,8 @@
             if (r.perYear / cost < 0.001) break;
           }
         } else if (b && r === b.perk && !b.own) {
-          const cost = x.req * x.price, perYear = CAP * b.base * b.pp / 100;
-          if (cost > 0 && perYear > 0) out.push({ r, k: 1, cost, perYear, roi: perYear / cost, perk: true });
+          const cost = x.req * x.price, perYear = (b.amt || CAP) * b.base * b.pp / 100;
+          if (cost > 0 && perYear > 0) out.push({ r, k: 1, cost, perYear, roi: perYear / cost, perk: true, bk: b });
         }
       });
       if (b) out.push({ bank: b, cost: 0, roi: b.eff });
@@ -7997,11 +8002,11 @@
       return p.what === "cash" ? "" : ` ${p.est ? "≈" : "="} ${H.money(p.v)}${p.how ? `, the price of ${p.how}` : ""}.`;
     }
     function detail(o) {
-      if (o.bank) { const b = o.bank;
-        return `<div class="bzl"><p class="msg">Torn's best term now: <b>${TERM[b.term] || H.esc(b.term)}</b> at ${b.apr}% a year${b.m ? `, +${b.m * 5}% of that from ${b.known ? "your" : ""} ${b.m} Bank Interest merit${b.m === 1 ? "" : "s"}` : ""}${b.own ? `, +${b.pp}% more from your ${H.esc(b.perk.x.acr)}` : ""}.
+      if (o.bank) { const b = o.bank, d = TDAYS[b.term] || 90;
+        return `<div class="bzl"><p class="msg"><b>${TERM[b.term]}</b>${st.bterm === b.term ? "" : " (the best term now)"} at ${pct(b.eff)} a year${b.typed ? ", your rate" : `: Torn's ${b.apr}%${b.m ? `, +${b.m * 5}% of that from ${b.known ? "your " : ""}${b.m} Bank Interest merit${b.m === 1 ? "" : "s"}` : ""}${b.own ? `, +${b.pp}% more from your ${H.esc(b.perk.x.acr)}` : ""}`}.${b.amt ? ` Your ${H.money(b.amt)} makes ${H.money(b.amt * b.eff * d / 365)} every ${d} days, ${H.money(b.amt * b.eff)} a year.` : ""}
           Up to $2b ($3b with a 10★ Oil Rig job). Blocks below it pay less than the bank while it has room. <a href="${BANKURL}">Bank ›</a></p></div>`; }
       const r = o.r, x = r.x, day = o.perYear / 365, sh = x.req * Math.pow(2, o.k - 1), need = x.req * (Math.pow(2, o.k) - 1) - r.shares;
-      return `<div class="bzl"><p class="msg">${H.esc(x.name)}: <b>${H.esc(x.desc)}</b>${o.perk ? `. On a full $2b bank at your rate that's ${H.money(o.perYear)} more a year.` : ` every ${days(x.freq)}.${worth(r.p)}`}</p>
+      return `<div class="bzl"><p class="msg">${H.esc(x.name)}: <b>${H.esc(x.desc)}</b>${o.perk ? `. On ${o.bk.amt ? `your ${H.money(o.bk.amt)}` : "a full $2b"} in the bank (${TERM[o.bk.term]} at ${pct(o.bk.base)}) that's ${H.money(o.perYear)} more a year.` : ` every ${days(x.freq)}.${worth(r.p)}`}</p>
         <p class="msg">${ord(o.k)} block: ${H.fmt(sh)} shares at ${H.money(x.price)}${o.k === r.own + 1 && need < sh ? ` (${H.fmt(need)} more than you hold)` : ""}. ${H.money(day)} a day; pays for itself in ${days(o.cost / day)}.</p></div>`;
     }
     function render() {
@@ -8009,7 +8014,7 @@
       const R = rowsAll(), L = ladder(), top = L.out.slice(0, SHOW), rest = L.out.length - top.length, first = L.out.find(o => !o.bank);
       const pas = R.filter(r => !r.active).sort((a, b) => a.cost - b.cost), ready = readyOnes(), held = R.filter(r => r.shares > 0).sort((a, b) => b.shares * b.x.price - a.shares * a.x.price);
       const tr = o => { const k = o.bank ? "bank" : o.r.x.id + "-" + o.k, on = openId === k, est = o.perk || (o.r && o.r.p && o.r.p.est);
-        return (o.bank ? `<tr class="bzr" data-a="row" data-id="bank"><td>${on ? "▾" : "▸"} <b>🏦 Bank</b></td><td>≤ ${H.money(CAP)}</td><td class="pos">${pct(o.roi)}</td><td colspan="2">${TERM[o.bank.term] || ""}</td></tr>`
+        return (o.bank ? `<tr class="bzr" data-a="row" data-id="bank"><td>${on ? "▾" : "▸"} <b>🏦 Bank</b></td><td>${o.bank.amt ? H.money(o.bank.amt) : `≤ ${H.money(CAP)}`}</td><td class="pos">${pct(o.roi)}</td><td colspan="2">${TERM[o.bank.term] || ""}</td></tr>`
           : `<tr class="bzr" data-a="row" data-id="${k}"><td>${on ? "▾" : "▸"} ${H.esc(o.r.x.acr)} ${ord(o.k)}</td><td>${H.money(o.cost)}</td><td class="pos">${est ? "≈" : ""}${pct(o.roi)}</td><td>${H.money(o.cum)}</td><td>${pct(o.cumRoi)}</td></tr>`)
           + (on ? `<tr class="bzx"><td colspan="5">${detail(o)}</td></tr>` : ""); };
       const pay = h => !h || !h.freq ? "—" : h.ready ? '<b style="color:var(--ok)">Ready</b>' : `in ${Math.max(0, h.freq - h.prog)}d`;
@@ -8027,6 +8032,11 @@
           <label for="tah-ss">Only payouts you can sell<span class="h">Leaves out energy, nerve and happy</span></label><input id="tah-ss" type="checkbox" data-f="sell"${st.sell ? " checked" : ""}>
           <label style="grid-column:1/-1">Energy priced at<span class="h">Xanax gives 250, an FHC refills your bar</span></label><div style="grid-column:1/-1">${H.seg("en", enBy(), [["xan", "Xanax"], ["fhc", "FHC"]])}</div>
           <label style="grid-column:1/-1">Happy priced at<span class="h">${hpBy() !== "mix" ? "eDVD 2,500, FHC 500, Xanax 75, or your boosts in Gym → Happy jump" : mixRate() ? `Your boosts in Gym → Happy jump: ${H.money(mixRate())} a happy` : "No boosts set in Gym → Happy jump yet, so eDVD"}</span></label><div style="grid-column:1/-1">${H.seg("hp", hpBy(), [["edvd", "eDVD"], ["fhc", "FHC"], ["xan", "Xanax"], ["mix", "Jump mix"]])}</div>
+          <label for="tah-bamt">In the bank ($m)<span class="h">What you keep in Torn's bank</span></label><input id="tah-bamt" class="n" type="number" min="0" step="any" inputmode="decimal" data-f="bamt" value="${H.esc(st.bamt)}">
+          <label style="grid-column:1/-1">Locked for<span class="h">Best = the best rate now</span></label><div style="grid-column:1/-1">${H.seg("bterm", TERMS.includes(st.bterm) ? st.bterm : "", [["", "Best"]].concat(TERMS.map(t => [t, t])))}</div>
+          <label style="grid-column:1/-1">Bank interest, % a year<span class="h">As Torn's bank shows you; blank = Torn's rate with your merits (grey)</span></label>
+          <div style="grid-column:1/-1"><table style="width:100%;table-layout:fixed"><thead><tr>${TERMS.map(t => `<th>${t}</th>`).join("")}</tr></thead><tbody><tr>${TERMS.map(t => { const g = L.b ? L.b.torn(t) : 0;
+            return `<td><input class="n" style="width:100%;min-width:0;padding:7px 4px;text-align:left" type="number" min="0" step="any" inputmode="decimal" data-f="brate" data-t="${t}" placeholder="${g ? (g * 100).toFixed(1) : "%"}" value="${H.esc((st.brate || {})[t] || "")}" aria-label="${TERM[t]} % a year"></td>`; }).join("")}</tr></tbody></table></div>
           ${mine && mine.bm != null ? "" : `<label for="tah-sb">Bank Interest merits<span class="h">Torn didn't send yours</span></label><input id="tah-sb" class="n" type="number" min="0" max="10" inputmode="numeric" data-f="bm" value="${H.esc(st.bm)}">`}
           <label for="tah-sa">Alert when a payout is ready<span class="h">One banner; closed stays closed</span></label><input id="tah-sa" type="checkbox" data-f="alert"${st.alert ? " checked" : ""}>
         </div></details></div>`;
@@ -8048,11 +8058,13 @@
         H.panel({ id: "stocks", title: "Stock <b>Payouts</b>", render, refresh: () => load(true), guide: "stocks",
           onAction(act, el) {
             if (act === "row") { const id = String(el.dataset.id); openId = openId === id ? null : id; H.rerender("stocks"); }
-            if (act === "seg" && (el.dataset.f === "en" || el.dataset.f === "hp")) { st[el.dataset.f] = el.dataset.v; save(); H.rerender("stocks"); }
+            if (act === "seg" && ["en", "hp", "bterm"].includes(el.dataset.f)) { st[el.dataset.f] = el.dataset.v; save(); H.rerender("stocks"); }
           },
           onChange(f, el) {
             if (f === "alert") { st.alert = el.checked; save(); notify(); }
             if (f === "sell") { st.sell = el.checked; save(); H.rerender("stocks"); }
+            if (f === "bamt") { const v = Number(el.value); st.bamt = v > 0 ? String(v) : ""; save(); H.rerender("stocks"); }
+            if (f === "brate") { const v = Number(el.value); st.brate = Object.assign({}, st.brate); if (v > 0) st.brate[el.dataset.t] = String(v); else delete st.brate[el.dataset.t]; save(); H.rerender("stocks"); }
             if (f === "bm") { st.bm = el.value === "" ? "" : String(Math.min(10, Math.max(0, Math.round(Number(el.value) || 0)))); save(); H.rerender("stocks"); }
           } });
         load(false);
@@ -8484,7 +8496,8 @@
           ["Cost", "That block's shares × today's price"],
           ["A year", "A year of its payouts ÷ Cost, best first. ≈ = valued at what buying it costs: energy and happy at the item picked in Settings (see Prices), nerve at a refill (30 points fills your nerve bar). Items count at their market value, points at the points market"],
           ["Total, Overall", "Buying every block from the top down to that row costs Total and pays Overall a year on it (the bank row not counted)"],
-          ["🏦 Bank", "Torn's best bank term now, +5% of its rate per Bank Interest merit, and +10% more if you hold the bank stock. Blocks below it pay less than the bank while it has room: up to $2b ($3b with a 10★ Oil Rig job), locked in for the term. The bank stock's own row is the extra interest it adds on a full $2b"],
+          ["🏦 Bank", "The term you lock your money for (Settings → Locked for; Best = the best rate now) at Torn's rate, +5% of it per Bank Interest merit and +10% more if you hold the bank stock, or at the rate you type in Settings for that term (used as typed). With In the bank set, its details say what your money makes, and the bank stock's row counts its +10% on that amount instead of a full $2b. Blocks below it pay less than the bank while it has room: up to $2b ($3b with a 10★ Oil Rig job), locked in for the term"],
+
         ])],
         ["Prices", gP("Energy and happy have no market price, so Settings prices each at an item that gives it: the item's whole price ÷ what it gives. Energy: Xanax (250, the default) or a Feathery Hotel Coupon (refills your energy bar, 150 for donators). Happy: an Erotic DVD (2,500, the default), an FHC (500), Xanax (75), or Jump mix: the candy and eDVDs set in Gym → Happy jump, their market value ÷ the happy they give (eDVD until you set some). Only payouts you can sell (on to start) leaves out the stocks that pay energy, nerve or happy (MCS, CBD, EVL), so the list only counts cash, items at their market value, and points. Xanax's price is mostly for its energy and an FHC's for its refill, so pricing happy with them makes happy stocks (EVL) look far better. The Stocks 3.0 sheet prices MCS's energy at an FHC, which puts MCS at the top.")],
         ["Good to know", gP("Payouts count as collected on time: they wait for you, and the next one doesn't start counting until you collect. Share prices move, and selling shares costs 0.1%. MCS pays for 10 blocks at most. Payouts with no market value yet (a random property, an ammo pack …) are named under the list.")],
@@ -8600,7 +8613,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.95.0";
+  const GM_VERSION = "1.96.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
