@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Addons
 // @namespace    torn-addons-alan
-// @version      1.94.0
+// @version      1.95.0
 // @description  Torn tools in one: merit tracker, travel planner, gym coach, island leases, bazaar helper, mug finder, gear value, open or sell and stock payouts. One button, one shared API budget.
 // @downloadURL  https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
 // @updateURL    https://raw.githubusercontent.com/WazUpArcher1/torn-stock-log/main/torn-addons.user.js
@@ -5198,8 +5198,18 @@
     // weav3r's terms changed on Nov 30: the fee is 6, 10 or 12 Xanax and both payouts come in Xanax.
     if (!saved.insTab) { st.insTab = JSON.parse(JSON.stringify(DEF.insTab)); st.insFee = 6; }
     if (saved.insV !== 3) { st.insFeeE = "auto"; st.insV = 3; } // 1.41.0: the Ecstasy cover size follows your jump unless you pick one
-    const save = () => H.LS.set("tah_jump", st);
+    const save = () => { H.LS.set("tah_jump", st); pubMix(); };
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
+    // Your happy boosts (candy and eDVDs set below) for Stock payouts' "Happy priced at: Jump mix": name, count, happy each.
+    function pubMix() {
+      try {
+        const items = ((cat && cat.candy) || []).filter(x => Number(st.candy[x.id]) > 0 && x.amt > 0).map(x => ({ name: x.name, n: Number(st.candy[x.id]), amt: x.amt }));
+        if (Number(st.edvd) > 0) items.push({ name: "Erotic DVD", n: Number(st.edvd), amt: (cat && cat.edvd && cat.edvd.amt) || 2500 });
+        const old = H.LS.get("tah_hmix", null);
+        if (!old || JSON.stringify(old.items) !== JSON.stringify(items)) H.LS.set("tah_hmix", { ts: Date.now(), items });
+      } catch (e) {}
+    }
+    pubMix();
     let pts = H.LS.get("tah_pts", null); // points market: { ts, px } (cheapest listing)
     let cmp = H.LS.get("tah_jump_cmp", []); // saved setups: [{ k: "A", cfg }]
     const SC = ["stat", "gym", "eStart", "xanax", "drinks", "eOther", "baseHappy", "candy", "edvd", "ecstasy", "hOther", "refill", "ins", "insFeeE"];
@@ -5255,7 +5265,7 @@
           const eIt = happy.find(x => /erotic dvd/i.test(x.name)) || null;
           const drinks = all && all.some(i => i.type === "Energy Drink") ? all.filter(i => i.type === "Energy Drink") : await list("Energy Drink");
           cat = { v: 2, ts: Date.now(), candy: happy.filter(x => x !== eIt), drinks: drinks.map(i => parseItem(i, "drink")).filter(x => x.amt > 0), edvd: eIt };
-          H.LS.set("tah_jump_items", cat);
+          H.LS.set("tah_jump_items", cat); pubMix();
         }
         map = await H.itemList(false);
         // Today's refill used? And the points price, for the refill after the stack.
@@ -7811,7 +7821,7 @@
   HUB.add((function () {
     const H = HUB, EX = "https://www.torn.com/page.php?sid=stocks", BANKURL = "https://www.torn.com/bank.php", CAP = 2e9, SHOW = 30;
     const DESC = "Which stock blocks pay the most per $, next to the bank";
-    const st = Object.assign({ alert: true, bm: "", en: "xan", hp: "edvd" }, H.LS.get("tah_stk", {})); delete st.nrg;
+    const st = Object.assign({ alert: true, bm: "", en: "xan", hp: "edvd", sell: true }, H.LS.get("tah_stk", {})); delete st.nrg;
     const save = () => H.LS.set("tah_stk", st);
     let mkt = H.LS.get("tah_stk_mkt", null);   // { ts, s: [{ id, name, acr, price, type, freq, req, desc }] }
     let mine = H.LS.get("tah_stk_mine", null); // { ts, s: { id: { shares, ready, prog, freq } }, nerve, emax, bm }
@@ -7845,10 +7855,18 @@
     // Energy and happy are priced at an item that gives them (Settings): its whole price ÷ what it gives. Xanax: 250 energy,
     // 75 happy. A Feathery Hotel Coupon: refills your energy bar, 500 happy. An Erotic DVD: 2,500 happy.
     const GIVES = { xan: ["Xanax", "Xanax", { energy: 250, happy: 75 }], fhc: ["Feathery Hotel Coupon", "FHC", { happy: 500 }], edvd: ["Erotic DVD", "Erotic DVD", { happy: 2500 }] };
-    const enBy = () => st.en === "fhc" ? "fhc" : "xan", hpBy = () => st.hp === "fhc" || st.hp === "xan" ? st.hp : "edvd";
+    const enBy = () => st.en === "fhc" ? "fhc" : "xan", hpBy = () => ["fhc", "xan", "mix"].includes(st.hp) ? st.hp : "edvd";
+    // Jump mix: the candy and eDVDs set in Gym → Happy jump (it saves them as tah_hmix), at today's market values.
+    function mixRate() {
+      let c = 0, h = 0;
+      ((H.LS.get("tah_hmix", null) || {}).items || []).forEach(x => { const it = item(x.name), n = Number(x.n) || 0, a = Number(x.amt) || 0; if (it && it.mv && n > 0 && a > 0) { c += n * it.mv; h += n * a; } });
+      return h > 0 ? c / h : 0;
+    }
     function priced(n, kind) {
-      const by = kind === "energy" ? enBy() : hpBy(), g = GIVES[by], it = item(g[0]), per = kind === "energy" && by === "fhc" ? (mine && mine.emax) || 150 : g[2][kind], q = per ? n / per : 0;
-      return it && it.mv && q ? { v: q * it.mv, what: `${H.fmt(n)} ${kind}`, est: true, how: `${+q.toFixed(2)} ${g[1]}${q > 1 && by !== "xan" ? "s" : ""}` } : { v: 0, what: `${H.fmt(n)} ${kind}`, miss: true };
+      const r = kind === "happy" && hpBy() === "mix" ? mixRate() : 0;
+      if (r) return { v: n * r, what: `${H.fmt(n)} happy`, est: true, nosell: true, how: `${H.fmt(n)} happy from your happy jump mix (${H.money(r)} each)` };
+      const by = kind === "energy" ? enBy() : hpBy() === "mix" ? "edvd" : hpBy(), g = GIVES[by], it = item(g[0]), per = kind === "energy" && by === "fhc" ? (mine && mine.emax) || 150 : g[2][kind], q = per ? n / per : 0;
+      return it && it.mv && q ? { v: q * it.mv, what: `${H.fmt(n)} ${kind}`, est: true, nosell: true, how: `${+q.toFixed(2)} ${g[1]}${q > 1 && by !== "xan" ? "s" : ""}` } : { v: 0, what: `${H.fmt(n)} ${kind}`, miss: true };
     }
     // One payout in $: cash; an item at its market value; points at the points market; energy, nerve and happy at what
     // buying them costs (≈): energy and happy as above, nerve at a refill (30 points fills your nerve bar).
@@ -7861,7 +7879,7 @@
         const n = num(m[1]), k = m[2].toLowerCase();
         if (/^point/.test(k)) return pts && pts.px ? { v: n * pts.px, what: `${H.fmt(n)} points` } : { v: 0, what: `${H.fmt(n)} points`, miss: true };
         if (k === "energy") return priced(n, "energy");
-        if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true, how: `${H.fmt(n)}/${H.fmt(nb)} of a nerve refill (30 points)` } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
+        if (k === "nerve") { const nb = mine && mine.nerve; return nb && pts && pts.px ? { v: n * 30 * pts.px / nb, what: `${H.fmt(n)} nerve`, est: true, nosell: true, how: `${H.fmt(n)}/${H.fmt(nb)} of a nerve refill (30 points)` } : { v: 0, what: `${H.fmt(n)} nerve`, miss: true }; }
         return priced(n, "happy");
       }
       if ((m = t.match(/^(?:([\d,]+)\s*x\s*|an?\s+)?(.+)$/i))) {
@@ -7898,11 +7916,13 @@
     // Every block you could buy next, best % first. Block k of a stock takes req × 2^(k−1) shares and pays the same as the
     // first, so it pays half as much per $ as the block before. Blocks you hold are left out. The bank stock's perk counts as
     // the extra interest on a full bank. Total and Overall: buying every block down to that row (the bank row not counted).
+    // Only payouts you can sell (Settings): stocks paying energy, nerve or happy are left out and named under the list.
     function ladder() {
-      const R = rowsAll(), b = bankInfo(R), out = [], miss = [];
+      const R = rowsAll(), b = bankInfo(R), out = [], miss = [], unsold = [];
       R.forEach(r => {
         const x = r.x;
         if (r.active) {
+          if (st.sell && r.p && (r.p.nosell || (r.p.miss && /energy|nerve|happ/i.test(r.p.what)))) { unsold.push(x.acr); return; }
           if (!(r.perYear > 0)) { if (r.p && r.p.miss) miss.push(x.acr); return; }
           for (let k = r.own + 1; k <= (x.acr === "MCS" ? 10 : 40); k++) {
             const cost = x.req * Math.pow(2, k - 1) * x.price; if (!(cost > 0)) break;
@@ -7918,7 +7938,7 @@
       out.sort((a, z) => z.roi - a.roi || a.cost - z.cost);
       let c = 0, y = 0;
       out.forEach(o => { if (o.bank) return; c += o.cost; y += o.perYear; o.cum = c; o.cumRoi = y / c; });
-      return { out, miss, b };
+      return { out, miss, unsold, b };
     }
 
     async function loadMarket(force) {
@@ -7997,15 +8017,16 @@
         ${ready.length ? `<div class="card"><p class="msg"><b style="color:var(--ok)">Payout ready:</b> ${H.esc(ready.map(r => r.x.acr).join(", "))}. <a class="go grn" href="${EX}">Stock Exchange ›</a></p></div>` : ""}
         <div class="card"><p class="msg">${first ? `Best buy: <b>${H.esc(first.r.x.acr)} ${ord(first.k)} block</b>, ${pct(first.roi)} a year` : "No stock with a known payout"}${L.b ? ` · bank ${pct(L.b.eff)}` : ""}</p>
           <div style="overflow-x:auto"><table><thead><tr><th>Block</th><th>Cost</th><th>A year</th><th>Total</th><th>Overall</th></tr></thead><tbody>${top.map(tr).join("")}</tbody></table></div>
-          ${rest > 0 || L.miss.length || bankErr ? `<p class="msg">${rest > 0 ? `${rest} more, each under ${pct(top[top.length - 1].roi)}. ` : ""}${L.miss.length ? `No value found for ${H.esc(L.miss.join(", "))}. ` : ""}${bankErr ? "Torn didn't send its bank rates." : ""}</p>` : ""}</div>
+          ${rest > 0 || L.miss.length || L.unsold.length || bankErr ? `<p class="msg">${rest > 0 ? `${rest} more, each under ${pct(top[top.length - 1].roi)}. ` : ""}${L.unsold.length ? `Left out (can't be sold): ${H.esc(L.unsold.join(", "))}. ` : ""}${L.miss.length ? `No value found for ${H.esc(L.miss.join(", "))}. ` : ""}${bankErr ? "Torn didn't send its bank rates." : ""}</p>` : ""}</div>
         ${held.length ? `<div class="card"><b>Yours</b><div style="overflow-x:auto"><table><thead><tr><th>Stock</th><th>Blocks</th><th>Payout</th><th>Worth</th></tr></thead><tbody>
           ${held.map(r => `<tr><td>${H.esc(r.x.acr)}</td><td>${r.own}</td><td>${r.active ? pay(r.h) : r.own ? (r.h && r.h.ready ? "Perk on" : `Perk in ${Math.max(0, (r.h ? r.h.freq - r.h.prog : 7))}d`) : "—"}</td><td>${H.money(r.shares * r.x.price)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
         <div class="card"><details data-k="stkperks"><summary><b>Perks</b> <span class="msg">no payout</span></summary><div style="overflow-x:auto;margin-top:6px"><table><thead><tr><th>Stock</th><th>Perk</th><th>Cost</th></tr></thead><tbody>
           ${pas.map(r => `<tr><td>${H.esc(r.x.acr)}${r.own ? " ✓" : ""}</td><td>${H.esc(r.x.desc)}</td><td>${H.money(r.x.req * r.x.price)}</td></tr>`).join("")}</tbody></table></div></details></div>
         <div class="card"><details data-k="stkset"><summary><b>Settings</b></summary>
           <div class="fg" style="margin-top:8px">
-          <label>Energy priced at<span class="h">Xanax gives 250, an FHC refills your bar</span></label>${H.seg("en", enBy(), [["xan", "Xanax"], ["fhc", "FHC"]])}
-          <label>Happy priced at<span class="h">eDVD 2,500, FHC 500, Xanax 75</span></label>${H.seg("hp", hpBy(), [["edvd", "eDVD"], ["fhc", "FHC"], ["xan", "Xanax"]])}
+          <label for="tah-ss">Only payouts you can sell<span class="h">Leaves out energy, nerve and happy</span></label><input id="tah-ss" type="checkbox" data-f="sell"${st.sell ? " checked" : ""}>
+          <label style="grid-column:1/-1">Energy priced at<span class="h">Xanax gives 250, an FHC refills your bar</span></label><div style="grid-column:1/-1">${H.seg("en", enBy(), [["xan", "Xanax"], ["fhc", "FHC"]])}</div>
+          <label style="grid-column:1/-1">Happy priced at<span class="h">${hpBy() !== "mix" ? "eDVD 2,500, FHC 500, Xanax 75, or your boosts in Gym → Happy jump" : mixRate() ? `Your boosts in Gym → Happy jump: ${H.money(mixRate())} a happy` : "No boosts set in Gym → Happy jump yet, so eDVD"}</span></label><div style="grid-column:1/-1">${H.seg("hp", hpBy(), [["edvd", "eDVD"], ["fhc", "FHC"], ["xan", "Xanax"], ["mix", "Jump mix"]])}</div>
           ${mine && mine.bm != null ? "" : `<label for="tah-sb">Bank Interest merits<span class="h">Torn didn't send yours</span></label><input id="tah-sb" class="n" type="number" min="0" max="10" inputmode="numeric" data-f="bm" value="${H.esc(st.bm)}">`}
           <label for="tah-sa">Alert when a payout is ready<span class="h">One banner; closed stays closed</span></label><input id="tah-sa" type="checkbox" data-f="alert"${st.alert ? " checked" : ""}>
         </div></details></div>`;
@@ -8031,6 +8052,7 @@
           },
           onChange(f, el) {
             if (f === "alert") { st.alert = el.checked; save(); notify(); }
+            if (f === "sell") { st.sell = el.checked; save(); H.rerender("stocks"); }
             if (f === "bm") { st.bm = el.value === "" ? "" : String(Math.min(10, Math.max(0, Math.round(Number(el.value) || 0)))); save(); H.rerender("stocks"); }
           } });
         load(false);
@@ -8464,7 +8486,7 @@
           ["Total, Overall", "Buying every block from the top down to that row costs Total and pays Overall a year on it (the bank row not counted)"],
           ["🏦 Bank", "Torn's best bank term now, +5% of its rate per Bank Interest merit, and +10% more if you hold the bank stock. Blocks below it pay less than the bank while it has room: up to $2b ($3b with a 10★ Oil Rig job), locked in for the term. The bank stock's own row is the extra interest it adds on a full $2b"],
         ])],
-        ["Prices", gP("Energy and happy have no market price, so Settings prices each at an item that gives it: the item's whole price ÷ what it gives. Energy: Xanax (250, the default) or a Feathery Hotel Coupon (refills your energy bar, 150 for donators). Happy: an Erotic DVD (2,500, the default), an FHC (500) or Xanax (75). Xanax's price is mostly for its energy and an FHC's for its refill, so pricing happy with them makes happy stocks (EVL) look far better. The Stocks 3.0 sheet prices MCS's energy at an FHC, which puts MCS at the top.")],
+        ["Prices", gP("Energy and happy have no market price, so Settings prices each at an item that gives it: the item's whole price ÷ what it gives. Energy: Xanax (250, the default) or a Feathery Hotel Coupon (refills your energy bar, 150 for donators). Happy: an Erotic DVD (2,500, the default), an FHC (500), Xanax (75), or Jump mix: the candy and eDVDs set in Gym → Happy jump, their market value ÷ the happy they give (eDVD until you set some). Only payouts you can sell (on to start) leaves out the stocks that pay energy, nerve or happy (MCS, CBD, EVL), so the list only counts cash, items at their market value, and points. Xanax's price is mostly for its energy and an FHC's for its refill, so pricing happy with them makes happy stocks (EVL) look far better. The Stocks 3.0 sheet prices MCS's energy at an FHC, which puts MCS at the top.")],
         ["Good to know", gP("Payouts count as collected on time: they wait for you, and the next one doesn't start counting until you collect. Share prices move, and selling shares costs 0.1%. MCS pays for 10 blocks at most. Payouts with no market value yet (a random property, an ammo pack …) are named under the list.")],
         ["Yours", gP("Your blocks, when the next payout is due and what your shares are worth now. Ready = collect it at the Stock Exchange: payouts wait for you, and the next one doesn't start counting until you collect. A perk starts after you've held its shares for 7 days.")],
         ["Perks", gP("Stocks whose block gives a lasting perk (a discount, bank interest, free courses …) instead of payouts, with what one block costs. ✓ = yours.")],
@@ -8578,7 +8600,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.94.0";
+  const GM_VERSION = "1.95.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {

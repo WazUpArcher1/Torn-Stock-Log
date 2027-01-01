@@ -15,8 +15,18 @@
     // weav3r's terms changed on Nov 30: the fee is 6, 10 or 12 Xanax and both payouts come in Xanax.
     if (!saved.insTab) { st.insTab = JSON.parse(JSON.stringify(DEF.insTab)); st.insFee = 6; }
     if (saved.insV !== 3) { st.insFeeE = "auto"; st.insV = 3; } // 1.41.0: the Ecstasy cover size follows your jump unless you pick one
-    const save = () => H.LS.set("tah_jump", st);
+    const save = () => { H.LS.set("tah_jump", st); pubMix(); };
     let me = null, gyms = H.LS.get("tah_gyms", null), cat = H.LS.get("tah_jump_items", null), map = null, err = "", busy = false;
+    // Your happy boosts (candy and eDVDs set below) for Stock payouts' "Happy priced at: Jump mix": name, count, happy each.
+    function pubMix() {
+      try {
+        const items = ((cat && cat.candy) || []).filter(x => Number(st.candy[x.id]) > 0 && x.amt > 0).map(x => ({ name: x.name, n: Number(st.candy[x.id]), amt: x.amt }));
+        if (Number(st.edvd) > 0) items.push({ name: "Erotic DVD", n: Number(st.edvd), amt: (cat && cat.edvd && cat.edvd.amt) || 2500 });
+        const old = H.LS.get("tah_hmix", null);
+        if (!old || JSON.stringify(old.items) !== JSON.stringify(items)) H.LS.set("tah_hmix", { ts: Date.now(), items });
+      } catch (e) {}
+    }
+    pubMix();
     let pts = H.LS.get("tah_pts", null); // points market: { ts, px } (cheapest listing)
     let cmp = H.LS.get("tah_jump_cmp", []); // saved setups: [{ k: "A", cfg }]
     const SC = ["stat", "gym", "eStart", "xanax", "drinks", "eOther", "baseHappy", "candy", "edvd", "ecstasy", "hOther", "refill", "ins", "insFeeE"];
@@ -72,7 +82,7 @@
           const eIt = happy.find(x => /erotic dvd/i.test(x.name)) || null;
           const drinks = all && all.some(i => i.type === "Energy Drink") ? all.filter(i => i.type === "Energy Drink") : await list("Energy Drink");
           cat = { v: 2, ts: Date.now(), candy: happy.filter(x => x !== eIt), drinks: drinks.map(i => parseItem(i, "drink")).filter(x => x.amt > 0), edvd: eIt };
-          H.LS.set("tah_jump_items", cat);
+          H.LS.set("tah_jump_items", cat); pubMix();
         }
         map = await H.itemList(false);
         // Today's refill used? And the points price, for the refill after the stack.
