@@ -254,11 +254,12 @@
         ["The list", gT([
           ["Block", "MCS 2nd = MCS's second benefit block. Each next block takes twice the shares of the one before and pays the same, so it pays half as much per $. Blocks you hold are left out. Tap a row for what it pays, the shares, $ a day and how long it takes to pay for itself"],
           ["Cost", "That block's shares × today's price"],
-          ["A year", "A year of its payouts ÷ Cost, best first. ≈ = valued at what buying it costs: energy at Xanax (250 each), nerve at a refill (30 points fills your nerve bar), happy at an Erotic DVD (2,500). Items count at their market value, points at the points market"],
+          ["A year", "A year of its payouts ÷ Cost, best first. ≈ = valued at what buying it costs: energy and happy at the item picked in Settings (see Prices), nerve at a refill (30 points fills your nerve bar). Items count at their market value, points at the points market"],
           ["Total, Overall", "Buying every block from the top down to that row costs Total and pays Overall a year on it (the bank row not counted)"],
           ["🏦 Bank", "Torn's best bank term now, +5% of its rate per Bank Interest merit, and +10% more if you hold the bank stock. Blocks below it pay less than the bank while it has room: up to $2b ($3b with a 10★ Oil Rig job), locked in for the term. The bank stock's own row is the extra interest it adds on a full $2b"],
         ])],
-        ["Good to know", gP("Payouts count as collected on time: they wait for you, and the next one doesn't start counting until you collect. Share prices move, and selling shares costs 0.1%. MCS pays for 10 blocks at most. The Stocks 3.0 sheet values MCS's energy like a Feathery Hotel Coupon, which costs far more per energy than Xanax, so MCS ranks much lower here. Payouts with no market value yet (a random property, an ammo pack …) are named under the list.")],
+        ["Prices", gP("Energy and happy have no market price, so Settings prices each at an item that gives it: the item's whole price ÷ what it gives. Energy: Xanax (250, the default) or a Feathery Hotel Coupon (refills your energy bar, 150 for donators). Happy: an Erotic DVD (2,500, the default), an FHC (500) or Xanax (75). Xanax's price is mostly for its energy and an FHC's for its refill, so pricing happy with them makes happy stocks (EVL) look far better. The Stocks 3.0 sheet prices MCS's energy at an FHC, which puts MCS at the top.")],
+        ["Good to know", gP("Payouts count as collected on time: they wait for you, and the next one doesn't start counting until you collect. Share prices move, and selling shares costs 0.1%. MCS pays for 10 blocks at most. Payouts with no market value yet (a random property, an ammo pack …) are named under the list.")],
         ["Yours", gP("Your blocks, when the next payout is due and what your shares are worth now. Ready = collect it at the Stock Exchange: payouts wait for you, and the next one doesn't start counting until you collect. A perk starts after you've held its shares for 7 days.")],
         ["Perks", gP("Stocks whose block gives a lasting perk (a discount, bank interest, free courses …) instead of payouts, with what one block costs. ✓ = yours.")],
         ["Alert", gP("Checks your stocks every 3 hours while Torn is open (1 call; once a day if you hold none) and shows one banner when a payout is ready. Closing it keeps it closed for those payouts.")],
@@ -371,7 +372,7 @@
     banner("tokexp", `<span class="t">🔑 ${days > 0 ? `Your GitHub token for the stock and war logs expires in <b>${days} day${days === 1 ? "" : "s"}</b>` : days === 0 ? "Your GitHub token for the stock and war logs <b>expires today</b>" : "Your GitHub token for the stock and war logs <b>has expired</b>: the logs have stopped"}.<small>Make a new one on GitHub, paste it into cron-job.org, then set the new date in Settings.</small></span>`,
       { onDismiss: () => LS.set("tah_tokexp_shut", d) });
   }
-  const GM_VERSION = "1.93.1";
+  const GM_VERSION = "1.94.0";
   function openMenu() {
     panel({ id: "menu", title: "Torn <b>Addons</b>", render: menuHTML,
       onAction(act, el) {
